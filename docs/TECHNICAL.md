@@ -1197,6 +1197,9 @@ tools/uploadprobe.c     # a POST big enough to fill that buffer, in-memory body 
 tools/bigbufprobe.c     # the sizes a direct Secure Transport caller may pass and CFNetwork never
                         # does: a megabyte through one SSLWrite, and an SSLRead buffer whose
                         # length does not fit in an int
+tools/tls-fixtures.sh   # local TLS servers under two test CAs -- valid, expired, wrong name,
+                        # self-signed, untrusted, TLS 1.0 only, renegotiating, and the chains
+                        # 0.9.8's own checks are about -- for the OpenSSL 0.9.8 bridge's cases
 ```
 
 To exercise the patch end-to-end without installing it, point one process at a patched copy of
