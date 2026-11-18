@@ -26,14 +26,22 @@ extern int  tf_flag(const char *name);
 // reference to _kCFTypeArrayCallBacks in lazy loaded dylib". So the one callbacks struct we
 // need is looked up by name instead of referenced directly.
 //
-// Only ever reached from inside a hook, which means from a process that is already using
-// CoreFoundation, so the lookup always succeeds there. The racing initialisation is benign:
-// both threads resolve the same address.
+// A hook can be reached from a process that has not loaded CoreFoundation at all: one that
+// speaks TLS through OpenSSL 0.9.8 and nothing else, whose first CoreFoundation call is the one
+// the engine is about to make. The lookup would find nothing there, and an array created with
+// no callbacks retains nothing -- its certificates are freed under it, and the trust evaluation
+// that reads them crashes (measured on 10.9.5, a plain 0.9.8 client). So a call into
+// CoreFoundation comes first, which is what loads a lazily linked library; after it the lookup
+// cannot miss. Callers still treat NULL as failure rather than build an array that does not
+// retain. The racing initialisation is benign: both threads resolve the same address.
 static double tf_now_ms(void);
 
 static const CFArrayCallBacks *cf_type_array_cb(void) {
     static const CFArrayCallBacks *cb = NULL;
-    if (!cb) cb = (const CFArrayCallBacks *)dlsym(RTLD_DEFAULT, "kCFTypeArrayCallBacks");
+    if (!cb) {
+        (void)CFArrayGetTypeID();
+        cb = (const CFArrayCallBacks *)dlsym(RTLD_DEFAULT, "kCFTypeArrayCallBacks");
+    }
     return cb;
 }
 
@@ -657,7 +665,9 @@ static int verify_chain(X509_STORE_CTX *sctx, void *arg) {
         return 1;
     }
     double vt0 = tf_debug() ? tf_now_ms() : 0;
-    CFMutableArrayRef arr = CFArrayCreateMutable(NULL, 0, cf_type_array_cb());
+    const CFArrayCallBacks *cb = cf_type_array_cb();
+    CFMutableArrayRef arr = cb ? CFArrayCreateMutable(NULL, 0, cb) : NULL;
+    if (!arr) return 0;
     for (int i = 0; i < sk_X509_num(chain); i++) {
         unsigned char *der = NULL; int dl = i2d_X509(sk_X509_value(chain, i), &der);
         if (dl > 0 && der) {
@@ -699,7 +709,8 @@ CFArrayRef sh_cert_array(Shadow *s) {
     STACK_OF(X509) *chain=SSL_get_peer_cert_chain(s->ssl);
     X509 *leaf=SSL_get0_peer_certificate(s->ssl);
     if(!leaf) return NULL;
-    CFMutableArrayRef arr=CFArrayCreateMutable(NULL,0,cf_type_array_cb());
+    const CFArrayCallBacks *cb=cf_type_array_cb();
+    CFMutableArrayRef arr=cb ? CFArrayCreateMutable(NULL,0,cb) : NULL;
     if(!arr) return NULL;
     int count=chain ? sk_X509_num(chain) : 0;
     for(int i=-1;i<count;i++) {
