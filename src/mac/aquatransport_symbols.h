@@ -18,6 +18,7 @@ struct tf_hook_group tf_rewrite_hooks(void);
 struct tf_hook_group tf_trust_hooks(void);
 struct tf_hook_group tf_maps_hooks(void);
 struct tf_hook_group tf_airdrop_hooks(void);
+struct tf_hook_group tf_openssl098_hooks(void);
 
 #define TF_PROVIDERS(name, ...) \
     static const char *const name[] __attribute__((unused)) = { __VA_ARGS__, NULL }

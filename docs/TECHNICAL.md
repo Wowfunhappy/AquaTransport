@@ -228,12 +228,13 @@ explicit exclusion mechanism.
 ### Flags
 
 `flags.txt` in `/usr/share/aquatransport/` holds one flag name per line, read at runtime by
-every loaded copy of the library. Two flags are recognised:
+every loaded copy of the library. These flags are recognised:
 
 ```
 disable-mtls   # hand client-certificate connections back to the system stack
 debug           # log handshakes to /tmp/aquatransport-<uid>.log
 allow-legacy-tls # allow TLS 1.0/1.1 and their cipher suites
+disable-openssl098 # leave Apple's OpenSSL 0.9.8 (/usr/lib/libssl.0.9.8.dylib) unhooked
 ```
 
 `allow-legacy-tls` is read per connection rather than once per process, so it applies to connections
@@ -1082,6 +1083,29 @@ that check is throttled to once a second. Unthrottled it costs a `stat()` for ea
 every HTTP request and a full open/read of `flags.txt` on every connection presenting a client
 certificate; a second is far below the granularity at which anyone edits these files.
 
+## OpenSSL 0.9.8 bridge
+
+Apple's OpenSSL 0.9.8, `/usr/lib/libssl.0.9.8.dylib`, is a TLS stack of its own beside Secure
+Transport, and nothing above reaches it. 10.6 – 10.8's `/usr/bin/curl` speaks through it, and
+so do Python's and Ruby's SSL modules through 10.9. It negotiates TLS 1.0 at most, which most
+hosts now refuse: stock 10.6.8 curl gets `tlsv1 alert protocol version` from github.com.
+`src/mac/aquatransport_openssl098.c` hooks its client entry points, as a group of their own.
+
+### Scope
+
+The group's one import provider is `/usr/lib/libssl.0.9.8.dylib`, exactly, so fishhook rebinds
+only calls bound to Apple's copy by two-level namespace. A program on an OpenSSL of its own —
+MacPorts', Homebrew's, a private copy of 0.9.8 under another install name, one linked
+statically — is never rebound, and neither is the engine's own OpenSSL 3.5, which is static and
+hidden. `tools/openssl098-selftest.sh` shows it with a counter: in a process with the engine
+loaded, a probe on a private 0.9.8 and one on a static 3.5 reach no hook. The originals, and
+the 0.9.8 functions the group asks about the caller's configuration, are resolved only through
+libssl.0.9.8's and libcrypto.0.9.8's own exports; if any is missing, the whole group passes
+through.
+
+`disable-openssl098` in `flags.txt` leaves the group out, so 0.9.8 runs as stock in every
+process; `disabled.txt` excludes a process from it along with everything else.
+
 ## Platform notes
 
 **Trust is the OS's job.** OpenSSL does the crypto; `SecTrustEvaluate` or CFNetwork makes
@@ -1200,6 +1224,11 @@ tools/bigbufprobe.c     # the sizes a direct Secure Transport caller may pass an
 tools/tls-fixtures.sh   # local TLS servers under two test CAs -- valid, expired, wrong name,
                         # self-signed, untrusted, TLS 1.0 only, renegotiating, and the chains
                         # 0.9.8's own checks are about -- for the OpenSSL 0.9.8 bridge's cases
+tools/ssl098probe.c     # an OpenSSL 0.9.8 client with the knobs callers turn: verify modes and
+                        # callbacks, threads, reuse, sessions; built on Apple's 0.9.8, a private
+                        # copy and the static 3.5, so scope can be shown
+tools/openssl098-selftest.sh
+                        # the bridge's cases, compared with stock where stock reaches the server
 ```
 
 To exercise the patch end-to-end without installing it, point one process at a patched copy of

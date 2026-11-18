@@ -104,6 +104,7 @@ done
 echo "==> building aquatransport.dylib (min $MIN)"
 SRCS=("$DIR/src/aquatransport_engine.c" "$DIR/src/mac/aquatransport_hooks_mac.c" "$DIR/src/mac/aquatransport_config.c"
       "$DIR/src/mac/aquatransport_airdrop.c" "$DIR/src/mac/aquatransport_maps.c" "$DIR/src/mac/aquatransport_safari.c" "$DIR/src/mac/aquatransport_rewrite.c" "$DIR/src/mac/aquatransport_trust_mac.c" "$DIR/src/mac/aquatransport_cfhook.c"
+      "$DIR/src/mac/aquatransport_openssl098.c"
       "$DIR/deps/fishhook/fishhook.c")
 OBJDIR="$BUILD/obj"; rm -rf "$OBJDIR"; mkdir -p "$OBJDIR"
 : > "$BUILD/nothing.exp"
@@ -227,6 +228,26 @@ cp "$DIR/src/mac/cloudtabs/org.aquatransport.cloudtabs.plist" "$ST/cloudtabs/"
 
 # AirDrop is a separate Mavericks-only image, loaded after the C eligibility gate.
 bash "$DIR/tools/build-airdrop.sh"
+
+# The OpenSSL 0.9.8 hooks' probes, for tools/openssl098-selftest.sh: one client, three OpenSSLs.
+# Only the first is Apple's /usr/lib/libssl.0.9.8.dylib; the hooks must leave the other two alone.
+# The private pair are this system's own 0.9.8 dylibs under @executable_path install names, so
+# they are byte-for-byte the same code as Apple's and differ only in where they are found.
+echo "==> building the OpenSSL 0.9.8 probes"
+P098="$BUILD/private098"; rm -rf "$P098"; mkdir -p "$P098"
+for lib in libssl libcrypto; do
+  cp "/usr/lib/$lib.0.9.8.dylib" "$P098/"
+  chmod u+w "$P098/$lib.0.9.8.dylib"
+  install_name_tool -id "@executable_path/private098/$lib.0.9.8.dylib" "$P098/$lib.0.9.8.dylib"
+done
+install_name_tool -change /usr/lib/libcrypto.0.9.8.dylib @executable_path/private098/libcrypto.0.9.8.dylib \
+  "$P098/libssl.0.9.8.dylib"
+PROBE_FLAGS=(-arch x86_64 -arch i386 -mmacosx-version-min="$MIN" -O2 -Wall -Wno-deprecated-declarations)
+clang "${PROBE_FLAGS[@]}" -o "$BUILD/ssl098probe" "$DIR/tools/ssl098probe.c" -lssl -lcrypto
+clang "${PROBE_FLAGS[@]}" -o "$BUILD/ssl098private" "$DIR/tools/ssl098probe.c" \
+  "$P098/libssl.0.9.8.dylib" "$P098/libcrypto.0.9.8.dylib"
+clang "${PROBE_FLAGS[@]}" -I"$LS_OUT/include" -o "$BUILD/ssl35probe" "$DIR/tools/ssl098probe.c" \
+  "$LS_OUT/lib/libssl.a" "$LS_OUT/lib/libcrypto.a"
 
 
 # The URL rewriter is pure C compiled into the dylib above (src/mac/aquatransport_rewrite.c),
