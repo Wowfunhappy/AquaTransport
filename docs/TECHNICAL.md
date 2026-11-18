@@ -10,7 +10,7 @@ Two independent subsystems in one package:
 
 | Subsystem | What it does | Where it runs |
 |---|---|---|
-| TLS engine | Routes Secure Transport through OpenSSL: TLS 1.0–1.3, modern ciphers, OS-delegated trust | every process that loads Security |
+| TLS engine | Routes Secure Transport, and Apple's OpenSSL 0.9.8 client connections, through OpenSSL: TLS 1.0–1.3, modern ciphers, OS-delegated trust (0.9.8's as stock 10.6 decides it) | every process that loads Security |
 | URL rewriter | Applies `redirects.txt` and `headers.txt` at the request layer | apps only (see gating) |
 
 Verified on 10.9.5 (51/51 local tests) and 10.6.8 (`NSURLSession` is 10.9+ and is
@@ -1089,7 +1089,9 @@ Apple's OpenSSL 0.9.8, `/usr/lib/libssl.0.9.8.dylib`, is a TLS stack of its own 
 Transport, and nothing above reaches it. 10.6 – 10.8's `/usr/bin/curl` speaks through it, and
 so do Python's and Ruby's SSL modules through 10.9. It negotiates TLS 1.0 at most, which most
 hosts now refuse: stock 10.6.8 curl gets `tlsv1 alert protocol version` from github.com.
-`src/mac/aquatransport_openssl098.c` hooks its client entry points, as a group of their own.
+`src/mac/aquatransport_openssl098.c` hooks its client entry points and runs each connection it
+can on the engine instead, over the caller's own socket, while the caller keeps its genuine
+0.9.8 objects. The file's comments carry the detail; this is the shape.
 
 ### Scope
 
@@ -1105,6 +1107,69 @@ through.
 
 `disable-openssl098` in `flags.txt` leaves the group out, so 0.9.8 runs as stock in every
 process; `disabled.txt` excludes a process from it along with everything else.
+
+### A connection on the engine
+
+At the first `SSL_connect`, or `SSL_do_handshake` in connect state, the bridge reads what the
+handshake needs from the 0.9.8 SSL through 0.9.8's own accessors — the socket (`SSL_get_fd`),
+the SNI name (`SSL_get_servername`), the verify mode — and opens an engine connection, a
+Shadow, whose read and write callbacks are that socket, behaving as 0.9.8's socket BIO does.
+From then on the hooks answer for that SSL from the Shadow: the handshake, `SSL_read`,
+`SSL_peek`, `SSL_write`, `SSL_pending`, `SSL_get_error`, `SSL_shutdown`, the peer's
+certificates and the verify result. The 0.9.8 SSL never handshakes and never touches the
+socket. Its callers read 0.9.8's structures directly (curl does), so the `SSL_CTX`, `SSL` and
+`X509`s stay 0.9.8's own; the peer's certificates are 0.9.8 `X509`s made from the engine's DER.
+
+A side table keyed on the SSL's address owns each Shadow. It never enters the engine's own
+table, which is keyed on Secure Transport contexts and evicts under pressure. An entry goes
+with `SSL_clear`, with an `SSL_connect` that starts a new connection on a finished SSL, when
+the SSL's descriptor is no longer the one decided on, and with `SSL_free` however it is called:
+0.9.8 frees an SSL itself in places, past the hook, so each SSL the bridge decides about
+carries an ex_data mark whose free callback drops its entry.
+
+Errors go onto 0.9.8's own queue as 0.9.8 would have put them there. A refused chain is 0.9.8's
+`14090086`, "certificate verify failed", which curl reports as its exit 60; an SSL reason that
+means the same in both keeps its number, so a received alert reads as stock's would; anything
+else carries the engine's text, under a library of its own, "Aqua Transport".
+
+Protocol policy is the engine's, unchanged: TLS 1.2 and 1.3, and 1.0/1.1 only with
+`allow-legacy-tls`, as for every Secure Transport connection it carries. A TLS 1.0/1.1-only
+server that stock 0.9.8 reaches is refused through the bridge until that flag is set. A
+renegotiation the server starts is followed, as stock follows it.
+
+A connection that asks for peer verification (`SSL_VERIFY_PEER`, which `curl` sets unless
+`-k`) stays stock 0.9.8's until the next commit, which checks a chain as stock 10.6 does: it is
+stepped aside, so 0.9.8's own check decides its chain. An `SSL_VERIFY_NONE` connection is
+bridged and goes ahead whatever the chain, as in 0.9.8; `SSL_get_verify_result` never reports
+its chain good, but 27, "certificate not trusted".
+
+The decision is made once per connection, before a byte is sent. A connection the bridge cannot
+carry as 0.9.8 would is left to 0.9.8 whole — stepped aside — and every later call for it goes
+to the original (`b098_decide` lists the cases): not the start of a client handshake, being a
+server's SSL or one 0.9.8 has begun; a transport other than one socket through `SSL_set_fd`; a
+client certificate, set or obtainable through a callback; peer verification; an info callback or
+session callbacks, which expect to watch 0.9.8's own handshake; an SSL not laid out as 0.9.8y's;
+an SSL that will not take the ex_data mark that reclaims its entry; or, before 10.9, a process
+without CoreFoundation handshaking off the main thread. 10.6's CoreFoundation initialises only
+on the main thread, and the engine's first trust evaluation would be what loads it (measured on
+10.6.8: SIGTRAP in `__CFInitialize`). 10.7 and 10.8 are held to 10.6's rule, untested. Once the
+engine has started a handshake there is no going back: a failure is a failure, never retried on
+0.9.8, since a downgrade an attacker can provoke is a downgrade.
+
+A message callback (`SSL_CTX_set_msg_callback`, which `curl -v` sets) is no reason to step
+aside: it is never called for a bridged connection, which has no 0.9.8 records to show it.
+Two ways in never reach the decision, and stay 0.9.8's whole. A handshake started implicitly,
+by `SSL_read`, `SSL_peek` or `SSL_write` on an SSL nothing has called `SSL_connect` or
+`SSL_do_handshake` on, runs on 0.9.8, as stock. `BIO_f_ssl`'s reads and writes call `SSL_read`
+and `SSL_write` inside libssl, where no hook sees them, so on an SSL the bridge carries they
+reach a 0.9.8 SSL that never handshook, which tries a handshake mid-stream and fails: closed,
+never in the clear.
+
+`SSL_do_handshake` on an SSL with no role yet is left to 0.9.8, which refuses it ("connection
+type not set"), as stock. `SSL_connect` on an SSL with no role yet first makes it a client's, as
+0.9.8's own `SSL_connect` does, before the bridge asks it anything. Ruby 1.8 calls it on a fresh
+`SSLv23_method` SSL, which 0.9.8 starts out as a server's, and 10.6.8's 0.9.8 answers some
+questions differently for a server: its `SSL_get_certificate` crashed there.
 
 ## Platform notes
 

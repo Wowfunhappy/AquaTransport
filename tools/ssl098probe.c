@@ -7,23 +7,40 @@
 //                  private098/), which the hooks must never touch
 //   ssl35probe     against the build's own OpenSSL 3.5, statically, which they must never touch
 //
-//   ssl098probe [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-b bufsize] URL [URL...]
+//   ssl098probe [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-N | -F] [-H] [-E] [-S] [-b bufsize]
+//               [-T] [-G] [-h] URL [URL...]
 //     -n  non-blocking socket: the handshake and I/O wait out SSL_ERROR_WANT_READ/WRITE
 //     -k  SSL_VERIFY_NONE; by default SSL_VERIFY_PEER, against -C or the default verify paths
 //     -C  a CA file, through SSL_CTX_load_verify_locations
-//     -j  threads, all sharing one SSL_CTX (default 1)
+//     -j  threads, all sharing one SSL_CTX (default 1: the requests run on the main thread)
 //     -r  requests per thread (default 1), all on one SSL reset with SSL_clear between them;
 //         request i goes to URL i modulo the number given
+//     -N  with -r: no SSL_clear between requests, only a new SSL_set_fd -- legal, since 0.9.8's
+//         SSL_connect clears an SSL that has finished a handshake by itself
+//     -F  with -r: a new SSL for each request, the old one freed inside libssl (through a
+//         BIO_f_ssl with BIO_CLOSE, so SSL_free is never called by name); up to 16 are made
+//         to land one at the old one's address, and "ssl at the same address" says when one did
+//     -H  SSL_do_handshake again once SSL_connect has finished: a no-op on a finished connection
+//     -E  leave an error on the thread's queue before each connect (a PEM read of junk), as a
+//         failed load does in real programs; SSL_connect clears the queue, so nothing changes
+//     -S  SSL_set_fd again, with the same descriptor, once the handshake is done: the same socket
 //     -b  the SSL_read buffer size (default 16384)
+//     -T  SSL_set_connect_state before each SSL_connect, as curl and Python do
+//     -G  the generic SSLv23_method, which both connects and accepts, and no SSL_set_connect_state:
+//         each SSL starts as a server's until SSL_connect makes it a client's, as Ruby 1.8's do
+//     -h  SSL_do_handshake in place of SSL_connect: with -T, on an SSL in connect state; without,
+//         on one given no role, which 0.9.8 refuses ("connection type not set")
 //
 // Each request prints its status line, body bytes, the body's sha256, SSL_get_version, the
-// cipher, the peer's subject and SSL_get_verify_result. Exits 0 only when every request was
-// answered 2xx or 3xx.
+// cipher, the peer's subject, SSL_get_verify_result, and how the stream ended: the last
+// SSL_read's return value and SSL_get_error (6 is a close_notify, 5 with rv 0 a bare hang-up).
+// Exits 0 only when every request was answered 2xx or 3xx.
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
+#include <openssl/pem.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -38,7 +55,8 @@
 
 #define LEGACY_API (OPENSSL_VERSION_NUMBER < 0x10100000L)
 
-static int opt_nonblock, opt_insecure, opt_threads = 1, opt_repeats = 1, opt_bufsize = 16384;
+static int opt_nonblock, opt_insecure, opt_noclear, opt_biofree, opt_rehandshake, opt_staleerr, opt_resetfd, opt_threads = 1, opt_repeats = 1, opt_bufsize = 16384;
+static int opt_connstate, opt_generic, opt_dohandshake;
 static const char *opt_cafile;
 static char **urls;
 static int nurls;
@@ -105,8 +123,20 @@ static int request(SSL *ssl, const struct url *u, int tag) {
     if (inet_pton(AF_INET, u->host, &a4) != 1 && inet_pton(AF_INET6, u->host, &a6) != 1)
         SSL_set_tlsext_host_name(ssl, u->host);
 #endif
-    while ((rv = SSL_connect(ssl)) <= 0)
-        if (!again(ssl, fd, rv, &err)) { report_error("SSL_connect", err); goto out; }
+    if (opt_staleerr) {
+        BIO *junk = BIO_new_mem_buf((void *)"not a certificate", -1);
+        X509 *x = junk ? PEM_read_bio_X509(junk, NULL, NULL, NULL) : NULL;
+        if (x) X509_free(x);
+        if (junk) BIO_free(junk);
+        if (!ERR_peek_error()) fprintf(stderr, "-E: no error left on the queue\n");
+    }
+    if (opt_connstate) SSL_set_connect_state(ssl);
+    while ((rv = opt_dohandshake ? SSL_do_handshake(ssl) : SSL_connect(ssl)) <= 0)
+        if (!again(ssl, fd, rv, &err)) { report_error(opt_dohandshake ? "SSL_do_handshake" : "SSL_connect", err); goto out; }
+    if (opt_resetfd && !SSL_set_fd(ssl, fd)) { report_error("SSL_set_fd", 0); goto out; }
+    if (opt_rehandshake)
+        while ((rv = SSL_do_handshake(ssl)) <= 0)
+            if (!again(ssl, fd, rv, &err)) { report_error("SSL_do_handshake", err); goto out; }
 
     char req[1400];
     int reqlen = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: ssl098probe\r\n"
@@ -124,6 +154,7 @@ static int request(SSL *ssl, const struct url *u, int tag) {
     char *buf = malloc((size_t)opt_bufsize), head[8192] = "", status[256];
     if (!buf) { fprintf(stderr, "cannot allocate a %d-byte buffer\n", opt_bufsize); exit(2); }
     size_t hlen = 0; long body = -1;
+    int end_rv = 1, end_err = -1;
     SHA256_CTX sha; SHA256_Init(&sha);
     for (;;) {
         // As curl does: wait on the socket only when SSL_pending says nothing is buffered.
@@ -135,6 +166,7 @@ static int request(SSL *ssl, const struct url *u, int tag) {
         rv = SSL_read(ssl, buf, opt_bufsize);
         if (rv <= 0) {
             if (again(ssl, fd, rv, &err)) continue;
+            end_rv = rv; end_err = err;
             // The end of the response: a close_notify, or a peer that just hangs up.
             if (err != SSL_ERROR_ZERO_RETURN && !(err == SSL_ERROR_SYSCALL && rv == 0))
                 report_error("SSL_read", err);
@@ -168,10 +200,11 @@ static int request(SSL *ssl, const struct url *u, int tag) {
     pthread_mutex_lock(&out_lock);
     char pre[16] = "";
     if (opt_threads > 1 || opt_repeats > 1) snprintf(pre, sizeof pre, "[%d] ", tag);
-    printf("%sstatus: %s\n%sbytes: %ld\n%ssha256: %s\n%sversion: %s\n%scipher: %s\n%speer: %s\n%sverify: %ld %s\n",
+    printf("%sstatus: %s\n%sbytes: %ld\n%ssha256: %s\n%sversion: %s\n%scipher: %s\n%speer: %s\n%sverify: %ld %s\n"
+           "%send: rv=%d err=%d\n",
            pre, status, pre, body < 0 ? 0 : body, pre, hex, pre, SSL_get_version(ssl),
            pre, cipher ? SSL_CIPHER_get_name(cipher) : "(none)", pre, subject,
-           pre, vr, X509_verify_cert_error_string(vr));
+           pre, vr, X509_verify_cert_error_string(vr), pre, end_rv, end_err);
     pthread_mutex_unlock(&out_lock);
 
     while ((rv = SSL_shutdown(ssl)) < 0)
@@ -185,12 +218,24 @@ static void *worker(void *arg) {
     int t = (int)(long)arg, ok = 0;
     SSL *ssl = SSL_new(ctx);
     for (int i = 0; i < opt_repeats; i++) {
-        if (i) SSL_clear(ssl);
+        if (i && opt_biofree) {
+            void *was = ssl;
+            BIO *b = BIO_new(BIO_f_ssl());
+            BIO_set_ssl(b, ssl, BIO_CLOSE);
+            BIO_free(b);
+            // Allocate until one lands where the old one was, which is the case worth testing,
+            // and free the others; the last is kept if none does.
+            SSL *spare[16]; int n = 0;
+            while ((ssl = SSL_new(ctx)) && (void *)ssl != was && n < 16) spare[n++] = ssl;
+            for (int k = 0; k < n; k++) if (spare[k] != ssl) SSL_free(spare[k]);
+            if (!ssl) { fprintf(stderr, "SSL_new failed\n"); break; }
+            if ((void *)ssl == was) fprintf(stderr, "[%d] ssl at the same address\n", t * opt_repeats + i);
+        } else if (i && !opt_noclear) SSL_clear(ssl);
         struct url u;
         if (parse_url(urls[i % nurls], &u)) { fprintf(stderr, "not an https URL: %s\n", urls[i % nurls]); continue; }
         ok += request(ssl, &u, t * opt_repeats + i);
     }
-    SSL_free(ssl);
+    if (ssl) SSL_free(ssl);
     pthread_mutex_lock(&out_lock); n_ok += ok; pthread_mutex_unlock(&out_lock);
     return NULL;
 }
@@ -207,21 +252,30 @@ static unsigned long id_cb(void) { return (unsigned long)pthread_self(); }
 
 int main(int argc, char **argv) {
     int c;
-    while ((c = getopt(argc, argv, "nkC:j:r:b:")) != -1) {
+    while ((c = getopt(argc, argv, "nkC:j:r:NFHESb:TGh")) != -1) {
         switch (c) {
         case 'n': opt_nonblock = 1; break;
         case 'k': opt_insecure = 1; break;
         case 'C': opt_cafile = optarg; break;
         case 'j': opt_threads = atoi(optarg); break;
         case 'r': opt_repeats = atoi(optarg); break;
+        case 'N': opt_noclear = 1; break;
+        case 'F': opt_biofree = 1; break;
+        case 'H': opt_rehandshake = 1; break;
+        case 'E': opt_staleerr = 1; break;
+        case 'S': opt_resetfd = 1; break;
         case 'b': opt_bufsize = atoi(optarg); break;
+        case 'T': opt_connstate = 1; break;
+        case 'G': opt_generic = 1; break;
+        case 'h': opt_dohandshake = 1; break;
         default: goto usage;
         }
     }
     urls = argv + optind; nurls = argc - optind;
     if (nurls < 1 || opt_threads < 1 || opt_repeats < 1 || opt_bufsize < 1) {
     usage:
-        fprintf(stderr, "usage: %s [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-b bufsize] URL [URL...]\n", argv[0]);
+        fprintf(stderr, "usage: %s [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-N | -F] [-H] [-E] [-S] [-b bufsize]"
+                " [-T] [-G] [-h] URL [URL...]\n", argv[0]);
         return 2;
     }
 
@@ -233,7 +287,7 @@ int main(int argc, char **argv) {
     CRYPTO_set_locking_callback(lock_cb);
     CRYPTO_set_id_callback(id_cb);
 #endif
-    ctx = SSL_CTX_new(SSLv23_client_method());
+    ctx = SSL_CTX_new(opt_generic ? SSLv23_method() : SSLv23_client_method());
     if (opt_cafile && !SSL_CTX_load_verify_locations(ctx, opt_cafile, NULL)) {
         fprintf(stderr, "cannot load %s\n", opt_cafile);
         return 2;
@@ -241,9 +295,14 @@ int main(int argc, char **argv) {
     if (!opt_cafile) SSL_CTX_set_default_verify_paths(ctx);
     SSL_CTX_set_verify(ctx, opt_insecure ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, NULL);
 
-    pthread_t *th = calloc((size_t)opt_threads, sizeof *th);
-    for (int t = 0; t < opt_threads; t++) pthread_create(&th[t], NULL, worker, (void *)(long)t);
-    for (int t = 0; t < opt_threads; t++) pthread_join(th[t], NULL);
+    // One thread is the main thread, as in most clients; more are threads of their own.
+    if (opt_threads == 1) worker((void *)0L);
+    else {
+        pthread_t *th = calloc((size_t)opt_threads, sizeof *th);
+        for (int t = 0; t < opt_threads; t++) pthread_create(&th[t], NULL, worker, (void *)(long)t);
+        for (int t = 0; t < opt_threads; t++) pthread_join(th[t], NULL);
+        free(th);
+    }
     SSL_CTX_free(ctx);
     int total = opt_threads * opt_repeats;
     printf("ok: %d/%d\n", n_ok, total);
