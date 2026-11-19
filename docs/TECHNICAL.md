@@ -174,7 +174,7 @@ If a patched Security ever stops the machine from booting, the original is a har
 it. From another volume or single-user mode:
 
 ```
-ln -f /System/Library/Frameworks/Security.framework/Versions/A/Security.aquatransport-original \
+ln -f /System/Library/Frameworks/Security.framework/Versions/A/Security.original \
       /System/Library/Frameworks/Security.framework/Versions/A/Security
 ```
 
