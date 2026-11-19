@@ -31,7 +31,7 @@ DYLIB="$LIBDIR/aquatransport.dylib"
 ENGINE="$LIBDIR/aquatransport_engine.dylib"
 SEC="${AQ_SECURITY_PATH:-/System/Library/Frameworks/Security.framework/Versions/A/Security}"
 BACKUP="$SEC.original"
-INSERT="${AQ_INSERT_DYLIB:-/usr/local/bin/insert_dylib}"
+INSERT="${AQ_INSERT_DYLIB:-$DIR/packaging/insert_dylib}"
 
 case "${1:-}" in install) ;; *) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;; esac
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
