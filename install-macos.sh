@@ -14,12 +14,16 @@
 # exports SSLHandshake and the rest, so those are exactly the processes that could use Secure
 # Transport. The optional Mavericks AirDrop adapter uses a socket-activated radio helper.
 #
+# /usr/lib/libssl.0.9.8.dylib gets the same load command, for Apple's OpenSSL 0.9.8 clients
+# that never load Security (Python, Ruby), and the same hard-linked .original beside it.
+#
 # The flip side is that a library which crashes in its constructor takes down everything that
 # loads Security, loginwindow included. If that happens, boot from another volume or into
 # single-user mode (Cmd-S, then `mount -uw /`) and put the original back:
 #
 #   ln -f /System/Library/Frameworks/Security.framework/Versions/A/Security.original \
 #         /System/Library/Frameworks/Security.framework/Versions/A/Security
+#   ln -f /usr/lib/libssl.0.9.8.dylib.original /usr/lib/libssl.0.9.8.dylib
 
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -31,6 +35,7 @@ DYLIB="$LIBDIR/aquatransport.dylib"
 ENGINE="$LIBDIR/aquatransport_engine.dylib"
 SEC="${AQ_SECURITY_PATH:-/System/Library/Frameworks/Security.framework/Versions/A/Security}"
 BACKUP="$SEC.original"
+LIBSSL="${AQ_LIBSSL_PATH:-/usr/lib/libssl.0.9.8.dylib}"
 INSERT="${AQ_INSERT_DYLIB:-$DIR/packaging/insert_dylib}"
 
 case "${1:-}" in install) ;; *) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;; esac
@@ -41,6 +46,10 @@ if [ -e "$BACKUP" ]; then
   # backup/patch pair before changing anything, retaining the recovery original.
   LC_ALL=C grep -q -a -F "$DYLIB" "$SEC" ||
     { echo "Security backup exists but the AquaTransport load command is missing"; exit 1; }
+fi
+if [ -e "$LIBSSL.original" ]; then
+  LC_ALL=C grep -q -a -F "$DYLIB" "$LIBSSL" ||
+    { echo "libssl backup exists but the AquaTransport load command is missing"; exit 1; }
 fi
 # Require the complete payload before replacing any library. Package installations
 # can supply it in LIBDIR instead of the build stage.
@@ -127,7 +136,7 @@ if [ -f "$SRC/aquatransport-bootstrap" ]; then
   install -o root -g wheel -m 755 "$SRC/aquatransport-bootstrap" "$LIBDIR/"
   install -o root -g wheel -m 644 "$DIR/build/stage/Library/LaunchDaemons/org.aquatransport.bootstrap.plist" /Library/LaunchDaemons/
 fi
-AQ_SECURITY_PATH="$SEC" AQ_INSERT_DYLIB="$INSERT" bash "$DIR/packaging/postinstall.sh"
+AQ_SECURITY_PATH="$SEC" AQ_LIBSSL_PATH="$LIBSSL" AQ_INSERT_DYLIB="$INSERT" bash "$DIR/packaging/postinstall.sh"
 
 # Safari's worker runs in the signed-in user's session. Setup creates its
 # private state under that user's Library directory.

@@ -10,7 +10,7 @@ Two independent subsystems in one package:
 
 | Subsystem | What it does | Where it runs |
 |---|---|---|
-| TLS engine | Routes Secure Transport, and Apple's OpenSSL 0.9.8 client connections, through OpenSSL: TLS 1.0–1.3, modern ciphers, OS-delegated trust (0.9.8's as stock 10.6 decides it) | every process that loads Security |
+| TLS engine | Routes Secure Transport, and Apple's OpenSSL 0.9.8 client connections, through OpenSSL: TLS 1.0–1.3, modern ciphers, OS-delegated trust (0.9.8's as stock 10.6 decides it) | every process that loads Security or Apple's libssl 0.9.8 |
 | URL rewriter | Applies `redirects.txt` and `headers.txt` at the request layer | apps only (see gating) |
 
 Verified on 10.9.5 (51/51 local tests) and 10.6.8 (`NSURLSession` is 10.9+ and is
@@ -101,6 +101,19 @@ processes that will never open a socket. Measured on 10.9.5, 46 of 60 sampled ru
 load Security, so this is not much narrower than "everything" in practice; what it buys is
 exactness and timing, not a smaller number.
 
+`/usr/lib/libssl.0.9.8.dylib` names the dylib too, the same way, because Security is the set
+for Secure Transport and not for TLS. Apple's OpenSSL 0.9.8 is a library of its own, and the
+0.9.8 hooks (`aquatransport_openssl098.c`) need the engine in every process that speaks through
+it. Some of those load Security anyway — 10.6's curl does, through Kerberos — but Python's and
+Ruby's SSL modules never do: measured on 10.6.8, `python -c 'import urllib2; …'` and
+`ruby -rnet/https` map `libssl.0.9.8` and not Security, and on a Security-only install both
+still fail with stock's TLS 1.0 alert. libssl is exact for the same reason Security is:
+`SSL_connect` is its export. The library is then loaded when libssl is — at launch for a
+program that links it, or when a module that links it is first imported, on whichever thread
+imports it. Nothing is circular here: the library links only libc, and the engine's own OpenSSL
+3.5 is static. Everything below — weak, compatibility version 0, the hard link, every slice, the
+signature stripped, the shared cache — applies to libssl exactly as to Security.
+
 Three details make the difference between a load command that works and one that appears to:
 
 - **The compatibility version must be 0.** dyld refuses a dependency whose compatibility
@@ -135,6 +148,17 @@ floor rather than the figure for a real application — an image outside the cac
 prebound cross-image pointers dyld ships in it, and that loss grows with the number of loaded
 images importing Security, which was two here.
 
+Rebuilding the cache does not put the patched file back in it, and does not stop at the file:
+`update_dyld_shared_cache` leaves out any library that depends on one outside the cache, as
+`/usr/share/aquatransport/aquatransport.dylib` is, and then everything that depends on that, and
+says so in the cache's map (`/var/db/dyld/dyld_shared_cache_<arch>.map`, `# can't put … because
+it depends on …`). Measured on 10.6.8 (x86_64): with Security patched the cache holds 55 images,
+since most of the system sits above Security; with libssl.0.9.8 patched too, 53 — libssl itself
+and LDAP.framework, the rest of libssl's dependents being above Security already. On 10.9.5 the
+map names the same two as left out for libssl. An uninstall that restores both originals puts
+them all back — 209 images on 10.6.8 — with every file under `/usr/lib` and Security byte-,
+inode- and mtime-identical to before the install.
+
 It is also why the installer preserves the original as a **hard link** beside it rather than a
 copy. A hard link keeps the original inode and mtime, so re-linking it at the framework's path
 puts Security back on the shared cache exactly as it was.
@@ -148,9 +172,11 @@ and bytes all match the original.
 
 ### Every slice, including ppc
 
-10.6's Security carries a `ppc` slice for Rosetta alongside `x86_64` and `i386`, and all three
-are patched. The `ppc` one gains a load command naming a library with no `ppc` slice, which dyld
-weakly skips: a few dozen bytes, no runtime effect, and less machinery than separating it out.
+10.6's Security carries a `ppc` slice for Rosetta alongside `x86_64` and `i386`, and so does its
+libssl.0.9.8 (`ppc7400`). The weak load command is added to every slice of both. A slice the
+library has no counterpart for — `ppc` — gains a load command naming a library with no slice
+for it, which dyld weakly skips: a few dozen bytes, no runtime effect, and less machinery than
+separating it out. The `ppc` path is untested; Rosetta is not a target.
 
 `insert_dylib` takes the whole fat file in one pass, byte-swapping every field it writes against
 each slice's own magic, keeping each slice's alignment, and shifting later slices when one
@@ -176,6 +202,12 @@ it. From another volume or single-user mode:
 ```
 ln -f /System/Library/Frameworks/Security.framework/Versions/A/Security.original \
       /System/Library/Frameworks/Security.framework/Versions/A/Security
+```
+
+and libssl's the same way:
+
+```
+ln -f /usr/lib/libssl.0.9.8.dylib.original /usr/lib/libssl.0.9.8.dylib
 ```
 
 ### The signature has to be removed, not left invalid
@@ -1093,6 +1125,10 @@ hosts now refuse: stock 10.6.8 curl gets `tlsv1 alert protocol version` from git
 can on the engine instead, over the caller's own socket, while the caller keeps its genuine
 0.9.8 objects. The file's comments carry the detail; this is the shape.
 
+10.6's curl gets the dylib through Security, which it loads through Kerberos. Python's and
+Ruby's SSL modules never load Security, and get it through libssl's own load command ("The load
+command", above).
+
 ### Scope
 
 The group's one import provider is `/usr/lib/libssl.0.9.8.dylib`, exactly, so fishhook rebinds
@@ -1360,23 +1396,32 @@ tools/openssl098-selftest.sh
                         # the bridge's cases, compared with stock where stock reaches the server
 ```
 
-To exercise the patch end-to-end without installing it, point one process at a patched copy of
-the framework. `AQ_SECURITY_PATH` patches a copy, `DYLD_FRAMEWORK_PATH` makes one process use
-it, and the system framework is never touched:
+To exercise the patch end-to-end without installing it, point one process at patched copies of
+the framework and of libssl. `AQ_SECURITY_PATH` and `AQ_LIBSSL_PATH` patch the copies,
+`DYLD_FRAMEWORK_PATH` and `DYLD_LIBRARY_PATH` make one process use them, and neither the system
+framework nor the system's libssl is touched (the payload still goes to `/usr/share/aquatransport`):
 
 ```
+mkdir -p /tmp/fw /tmp/lib
 cp -R /System/Library/Frameworks/Security.framework /tmp/fw/
-sudo AQ_SECURITY_PATH=/tmp/fw/Security.framework/Versions/A/Security ./install-macos.sh install
+cp /usr/lib/libssl.0.9.8.dylib /tmp/lib/
+sudo AQ_SECURITY_PATH=/tmp/fw/Security.framework/Versions/A/Security \
+     AQ_LIBSSL_PATH=/tmp/lib/libssl.0.9.8.dylib ./install-macos.sh install
 DYLD_FRAMEWORK_PATH=/tmp/fw ./build/httpsprobe https://api.twitter.com/   # HTTP 404
 ./build/httpsprobe https://api.twitter.com/                               # FAIL err=-9824
+DYLD_LIBRARY_PATH=/tmp/lib python -c 'import urllib2; urllib2.urlopen("https://github.com/")'  # ok
+python -c 'import urllib2; urllib2.urlopen("https://github.com/")'        # tlsv1 alert protocol version
 ```
 
 ## Coverage
 
-Only apps that use Secure Transport are affected. Apps bundling their own TLS (Chromium
-and Electron, Go, current bundled OpenSSL) are unreachable — but they also ship modern TLS
-already, so they are not broken. The real gap is software linking the system's OpenSSL
-0.9.8, notably Python 2.7's `ssl` module: broken *and* unreachable by this design.
+Apps that use Secure Transport are affected, and so are clients of Apple's OpenSSL 0.9.8,
+`/usr/lib/libssl.0.9.8.dylib`: curl through 10.8, and Python's and Ruby's SSL modules. A 0.9.8
+connection the engine cannot carry as 0.9.8 would is left to 0.9.8 (`b098_decide` lists when);
+Ruby 2.0's, on 10.9, are, since its SSL module sets an info callback on every connection.
+Apps bundling their own TLS (Chromium and Electron, Go, current bundled OpenSSL, a private
+copy of 0.9.8) are unreachable — but most of them also ship modern TLS already, so they are not
+broken.
 
 Coverage is decided at launch and holds from the process's first instruction: there is no
 interval in which a process is running but not yet covered. What a patch does not reach is

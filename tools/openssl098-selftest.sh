@@ -23,6 +23,12 @@
 # /usr/bin/curl is an OpenSSL 0.9.8 client on 10.6 - 10.8 only, so its cases run there; 10.9's
 # curl is Secure Transport's.
 #
+# --installed runs only the installed system's cases, against the package as installed: nothing
+# inserted, the load command in /usr/lib/libssl.0.9.8.dylib is what brings the engine, so they
+# reach Python's and Ruby's SSL modules, which never load Security. Still its own rule directory.
+# --uninstalled <sha256> runs only the cases for after the uninstaller: libssl.0.9.8 is the file it
+# was before the install, byte for byte (<sha256>, taken then), and nothing names the library.
+#
 # Each case reads the engine's debug log, /tmp/aquatransport-<uid>.log, written when "debug" is
 # in flags.txt. The group logs its decisions there as "openssl098: ..." lines -- each connection
 # it bridges, each it leaves to 0.9.8 and why, each handshake's outcome -- so a process's lines
@@ -37,11 +43,18 @@ CFG="$DIR/build/openssl098-selftest"
 LOG="/tmp/aquatransport-$(id -u).log"
 URL="https://$FIXTURE_HOST:8441/"
 pass=0; fail=0
+MODE=""; case "${1:-}" in --installed) MODE=installed ;; --uninstalled) MODE=uninstalled; BEFORE=${2:-} ;; esac
+# What each command runs with: the build's library inserted, or, installed, nothing at all.
+INSERT=(DYLD_INSERT_LIBRARIES="$D")
 
-[ -f "$D" ] || { echo "no build -- run ./build-macos.sh"; exit 1; }
-for p in ssl098probe ssl098private ssl35probe; do
-  [ -x "$DIR/build/$p" ] || { echo "no $p -- run ./build-macos.sh"; exit 1; }
-done
+if [ -z "$MODE" ]; then
+  [ -f "$D" ] || { echo "no build -- run ./build-macos.sh"; exit 1; }
+  for p in ssl098probe ssl098private ssl35probe; do
+    [ -x "$DIR/build/$p" ] || { echo "no $p -- run ./build-macos.sh"; exit 1; }
+  done
+else
+  INSERT=()
+fi
 [ -f "$FIXTURES/ca.pem" ] || { echo "no $FIXTURES/ca.pem -- set FIXTURES (see the header)"; exit 1; }
 
 check() { # check <name> <expected-ERE> <actual>
@@ -76,6 +89,7 @@ setup() { # setup <flags...>
   printf '%s\n' debug "$@" > "$CFG/flags.txt"
 }
 
+if [ -z "$MODE" ]; then
 echo "== scope: only Apple's libssl.0.9.8 =="
 for a in x86_64 i386; do
   setup
@@ -93,6 +107,7 @@ for a in x86_64 i386; do
   echo ssl098probe > "$CFG/disabled.txt"
   check "$a: disabled_txt: an excluded process is untouched" "^exit=0 engine=0 hooks=0$" "$(probe $a ssl098probe)"
 done
+fi
 
 # run <name> <command...>: runs a command with the library inserted, its output in $CFG/<name>
 # and its stderr in $CFG/<name>.err, and prints one line,
@@ -103,7 +118,7 @@ run() {
   local pid st size t0 lines
   size=0; [ -f "$LOG" ] && size=$(($(wc -c < "$LOG")))
   t0=$(date +%s)
-  AQUATRANSPORT_DIR="$CFG" DYLD_INSERT_LIBRARIES="$D" "$@" >"$CFG/$name" 2>"$CFG/$name.err" &
+  env AQUATRANSPORT_DIR="$CFG" "${INSERT[@]}" "$@" >"$CFG/$name" 2>"$CFG/$name.err" &
   pid=$!; wait $pid; st=$?
   lines=$(tail -c +$((size + 1)) "$LOG" 2>/dev/null | grep -F "[$pid ")
   echo "$lines" > "$CFG/$name.log"
@@ -127,6 +142,14 @@ as_stock() {
   r=${r#* secs=* }
   echo "${sx}/${bx#exit=} $r $([ "$sx $sv" = "$bx $bv" ] && echo same || echo DIFF) / $sv // $bv"
 }
+# out_stock <name> <command...>: as as_stock, on the command's whole output.
+out_stock() {
+  local name=$1 r sx sv bx bv; shift
+  setup disable-openssl098; r=$(run "$name.stock" "$@"); sx=${r%% *}; sv=$(tr '\n' ' ' < "$CFG/$name.stock" | sed 's/ $//')
+  setup; r=$(run "$name" "$@"); bx=${r%% *}; bv=$(tr '\n' ' ' < "$CFG/$name" | sed 's/ $//')
+  r=${r#* secs=* }
+  echo "${sx}/${bx#exit=} $r $([ "$sx $sv" = "$bx $bv" ] && echo same || echo DIFF) / $sv // $bv"
+}
 
 # Crash reports a process named <name> has left, in both places 10.6 - 10.9 write them.
 crashes() {
@@ -147,6 +170,152 @@ if [ -n "${PROBE_ARCH:-}" ]; then
 fi
 CURL=(/usr/bin/curl --max-time 60 -sS)
 OSV=$(sw_vers -productVersion 2>/dev/null)
+
+# --installed / --uninstalled: the package's load command in libssl.0.9.8, and what it reaches.
+LIBSSL=/usr/lib/libssl.0.9.8.dylib
+LOADER=/usr/share/aquatransport/aquatransport.dylib
+# The shared cache's maps say what update_dyld_shared_cache left out, and why.
+MAPS="/var/db/dyld/dyld_shared_cache_x86_64.map /var/db/dyld/dyld_shared_cache_i386.map"
+# The brief's two clients, and the same with a host, a CA file and a thread of their own.
+PY_GET='import sys, urllib2; urllib2.urlopen(sys.argv[1]).read(1)'
+PY_VERIFY='import sys, socket, ssl
+s = ssl.wrap_socket(socket.socket(), cert_reqs=ssl.CERT_REQUIRED, ca_certs=sys.argv[3])
+s.connect((sys.argv[1], int(sys.argv[2]))); s.write("GET / HTTP/1.0\r\n\r\n"); s.read(1)'
+# A thread's exception does not reach the exit status, so the thread reports through ok.
+PY_THREAD='import sys, threading
+ok = []
+def get():
+    import urllib2
+    urllib2.urlopen(sys.argv[1]).read(1); ok.append(1)
+t = threading.Thread(target=get); t.start(); t.join(); sys.exit(0 if ok else 1)'
+# Reading to the end of a response with no Content-Length, which a close_notify ends: Python's
+# _ssl reads it as the end only when SSL_get_shutdown says one was received.
+PY_EOF='import sys, socket, ssl
+s = ssl.wrap_socket(socket.socket())
+s.connect((sys.argv[1], int(sys.argv[2]))); s.write("GET %s HTTP/1.0\r\n\r\n" % sys.argv[3])
+n = 0
+while True:
+    d = s.read()
+    if not d: break
+    n += len(d)
+print n'
+PY_URLEOF='import sys, urllib2; print len(urllib2.urlopen(sys.argv[1]).read())'
+RB_GET='h = Net::HTTP.new(ARGV[0], ARGV[1].to_i); h.use_ssl = true
+h.verify_mode = OpenSSL::SSL::VERIFY_PEER; h.ca_file = ARGV[2] if ARGV[2]; h.start { |x| x.get("/") }'
+RB_THREAD="Thread.new { $RB_GET }.join"
+# istock <name> <command...>: the command on stock 0.9.8 (disable-openssl098), then as installed:
+#   exit=<stock>/<installed> bridged=<n> aside=<n>
+istock() {
+  local name=$1 r sx; shift
+  setup disable-openssl098; r=$(run "$name.stock" "$@"); sx=${r%% *}
+  setup; r=$(run "$name" "$@")
+  echo "$sx/${r#exit=}" | sed 's/ secs=[0-9]*//'
+}
+# F42: Ruby 2.0, 10.9's, sets an info callback on its connections, and b098_decide leaves any
+# connection with one to 0.9.8. So on 10.9 the Ruby cases expect stock's outcome, stepped aside, and
+# check that the info callback is why. When F42 lets those connections bridge, drop the 10.9 arm
+# here: every Ruby case then expects what it expects on 10.6.
+case "$OSV" in 10.9*) RB_ASIDE=1 ;; *) RB_ASIDE=0 ;; esac
+rb_want() { # rb_want <exit bridged> <exit as stock>: the ERE a Ruby case's run line must match
+  if [ $RB_ASIDE = 1 ]; then echo "^exit=$2 .* bridged=0 aside=1$"; else echo "^exit=$1 .* bridged=1 aside=0$"; fi
+}
+rb_stock_want() { # rb_stock_want <exit>: the same for an istock line, whose two exits are the same
+  if [ $RB_ASIDE = 1 ]; then echo "^exit=$1/$1 bridged=0 aside=1$"; else echo "^exit=$1/$1 bridged=1 aside=0$"; fi
+}
+rb_why() { # rb_why <name>: on 10.9, that case's connection was left to 0.9.8 for its info callback
+  if [ $RB_ASIDE = 1 ]; then
+    check "$1: left to 0.9.8 for Ruby 2.0's info callback (F42)" "^1$" \
+      "$(grep -c 'stepped aside (info callback)' "$CFG/$1.log" 2>/dev/null)"
+  fi
+}
+if [ "$MODE" = installed ]; then
+  echo "== installed: the load command in libssl.0.9.8 =="
+  check "load_command: libssl.0.9.8 names the library; its original, kept beside it, does not" "^[1-9] 0$" \
+    "$(LC_ALL=C grep -s -a -c -F "$LOADER" "$LIBSSL") $(LC_ALL=C grep -s -a -c -F "$LOADER" "$LIBSSL.original")"
+  # libssl.0.9.8 is in the shared cache as shipped (10.6.8, 10.9.5); a library outside the cache
+  # cannot be a dependency of one inside it, so the rebuilt cache leaves libssl out, and dyld loads
+  # it from disk.
+  for m in $MAPS; do
+    check "cache: $(basename "$m") leaves libssl.0.9.8 out, for the library" "^[1-9]$" \
+      "$(grep -c -F "can't put $LIBSSL in shared cache because it depends on $LOADER" "$m")"
+  done
+  setup
+  echo "== installed: Python and Ruby, which never load Security =="
+  check "python_https: urllib2, github.com" "^exit=0 .* bridged=1 aside=0$" "$(run py python -c "$PY_GET" https://github.com/)"
+  check "ruby_https: Net::HTTP, VERIFY_PEER, github.com" "$(rb_want 0 1)" \
+    "$(run rb ruby -rnet/https -e "$RB_GET" github.com 443)"
+  rb_why rb
+  check "python_https: i386" "^exit=0 .* bridged=1 aside=0$" \
+    "$(run py32 env VERSIONER_PYTHON_PREFER_32_BIT=yes arch -i386 python -c "$PY_GET" https://github.com/)"
+  check "ruby_https: i386" "$(rb_want 0 1)" \
+    "$(run rb32 arch -i386 ruby -rnet/https -e "$RB_GET" github.com 443)"
+  rb_why rb32
+  # A release asset's signed URL, from the redirect, by whichever curl this system has.
+  run loc "${CURL[@]}" -o /dev/null -w '%{redirect_url}' \
+    https://github.com/Mavergreen/clang-22/releases/download/22.1.8-mavericks.20/SHA256SUMS >/dev/null
+  check "python_assets: the redirect names a signed release-assets URL" \
+    "^https://release-assets\.githubusercontent\.com/" "$(cat "$CFG/loc" 2>/dev/null)"
+  check "python_assets: release-assets.githubusercontent.com" "^exit=0 .* bridged=1 aside=0$" \
+    "$(run pya python -c "$PY_GET" "$(cat "$CFG/loc" 2>/dev/null)")"
+  check "ruby_claude: downloads.claude.ai" "$(rb_want 0 1)" \
+    "$(run rbc ruby -rnet/https -e "$RB_GET" downloads.claude.ai 443)"
+  rb_why rbc
+  # Threads. Before 10.9 a connection on a second thread bridges only with CoreFoundation already
+  # loaded (b098_decide). Python links it at launch; Ruby 1.8's threads are its own, all run on the
+  # main thread. The Python case imports urllib2 -- and so libssl, the library and the engine -- on
+  # the thread, not the main one.
+  check "python_thread: urllib2 imported and used on a second thread" "^exit=0 .* bridged=1 aside=0$" \
+    "$(run pyt python -c "$PY_THREAD" https://github.com/)"
+  check "ruby_thread: Net::HTTP in a Ruby thread" "$(rb_want 0 1)" \
+    "$(run rbt ruby -rnet/https -e "$RB_THREAD" github.com 443)"
+  rb_why rbt
+  echo "== installed: their certificate checks, as stock =="
+  # Ruby's VERIFY_PEER verifies, stock and bridged alike, against the caller's CA file; and refuses
+  # what stock refuses. Fixtures stock 0.9.8 reaches (TLS 1.0 - 1.3).
+  check "ruby_verify_valid: 8441 under ca.pem, as stock" "$(rb_stock_want 0)" \
+    "$(istock rv1 ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8441 "$FIXTURES/ca.pem")"
+  rb_why rv1
+  check "ruby_verify_expired: 8442 refused, as stock" "$(rb_stock_want 1)" \
+    "$(istock rv2 ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8442 "$FIXTURES/ca.pem")"
+  rb_why rv2
+  check "ruby_verify_selfsigned: 8444 refused, as stock" "$(rb_stock_want 1)" \
+    "$(istock rv3 ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8444 "$FIXTURES/ca.pem")"
+  rb_why rv3
+  grep -qs 'certificate verify failed' "$CFG/rv3.err"
+  check "ruby_verify_selfsigned: refused with certificate verify failed" "^0$" "$?"
+  check "ruby_verify_wrong_ca: 8441 under ca2.pem refused, as stock" "$(rb_stock_want 1)" \
+    "$(istock rv4 ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8441 "$FIXTURES/ca2.pem")"
+  rb_why rv4
+  # Python's ssl with CERT_REQUIRED verifies; urllib2 verifies nothing, stock or bridged.
+  check "python_verify_valid: CERT_REQUIRED, 8441 under ca.pem, as stock" "^exit=0/0 bridged=1 aside=0$" \
+    "$(istock pv1 python -c "$PY_VERIFY" "$FIXTURE_HOST" 8441 "$FIXTURES/ca.pem")"
+  check "python_verify_selfsigned: CERT_REQUIRED, 8444 refused, as stock" "^exit=1/1 bridged=1 aside=0$" \
+    "$(istock pv2 python -c "$PY_VERIFY" "$FIXTURE_HOST" 8444 "$FIXTURES/ca.pem")"
+  check "python_urllib2_noverify: 8444 read, as stock (urllib2 checks nothing)" "^exit=0/0 bridged=1 aside=0$" \
+    "$(istock pv3 python -c "$PY_GET" "$FH:8444/")"
+  check "python_eof: ssl.wrap_socket read to the server's close_notify, 8465, as stock" "^exit=0/0 bridged=1 aside=0$" \
+    "$(istock pe1 python -c "$PY_EOF" "$FIXTURE_HOST" 8465 /hello.txt)"
+  check "python_urllib2_eof: urllib2 read() to the close_notify, no Content-Length, as stock" "^exit=0/0 bridged=1 aside=0$" \
+    "$(istock pe2 python -c "$PY_URLEOF" "$FH:8465/hello.txt")"
+  case "$OSV" in 10.[678]*)
+    echo "== installed: curl, through libssl's load command and Security's =="
+    check "curl_github: installed" "^exit=0 .* bridged=1 aside=0$" "$(run gh "${CURL[@]}" -f -o /dev/null https://github.com/)" ;;
+  esac
+  rm -rf "$CFG"; echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]; exit
+fi
+if [ "$MODE" = uninstalled ]; then
+  echo "== uninstalled: libssl.0.9.8 as it was =="
+  check "uninstall_restores: libssl.0.9.8's sha256 is the one from before the install" "^${BEFORE:-none}$" \
+    "$(shasum -a 256 "$LIBSSL" | cut -c1-64)"
+  check "uninstall_restores: nothing names the library, no original left beside it" "^0 absent$" \
+    "$(LC_ALL=C grep -a -c -F "$LOADER" "$LIBSSL") $([ -e "$LIBSSL.original" ] && echo present || echo absent)"
+  for m in $MAPS; do
+    check "cache: $(basename "$m") holds libssl.0.9.8 again" "^[1-9]$" "$(grep -c -x -F "$LIBSSL" "$m")"
+  done
+  setup
+  check "python_https: refused again, as stock" "^exit=1 .* bridged=0 aside=0$" "$(run py python -c "$PY_GET" https://github.com/)"
+  rm -rf "$CFG"; echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]; exit
+fi
 
 # OPENSSL098_LONG="endurance github assets claude" (any of them): after the scope cases, those alone,
 # nothing else. Each takes minutes. endurance: 2000 requests on one SSL, and the process's resident size
@@ -248,6 +417,14 @@ check "close_sent_set: SSL_set_shutdown(SSL_SENT_SHUTDOWN) first, nothing writte
 check "close_unwritable: a close_notify the socket will not take, as stock" \
   "^exit=0/0 bridged=1 aside=0 same / status: HTTP/1.0 200 ok end: rv=0 err=6 close: shutdown=2 rv=-1 err=5 after=3 //" \
   "$(VERDICT=$CL as_stock csw "$P" -k -w "$FH:8465/hello.txt")"
+# Python's ssl module reads a close_notify as the end of the stream only when SSL_get_shutdown says
+# one was received; otherwise it raises. urllib2 reads a response without a Content-Length that way.
+check "python_eof: ssl.wrap_socket read to the server's close_notify, 8465, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / [1-9][0-9]* // [1-9][0-9]*$" \
+  "$(out_stock pye python -c "$PY_EOF" "$FIXTURE_HOST" 8465 /hello.txt)"
+check "python_urllib2_eof: urllib2 read() with no Content-Length, 8465, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / [1-9][0-9]* // [1-9][0-9]*$" \
+  "$(out_stock pyu python -c "$PY_URLEOF" "$FH:8465/hello.txt")"
 # And a handshake that failed, as stock: SSL_get_shutdown says what 0.9.8's would have said then
 # (every failed case compares it too: the probe prints it after its "failed: verify:" line). 8466
 # answers every ClientHello with a fatal alert, which an SSLv23 client of 0.9.8 reads without

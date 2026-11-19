@@ -1173,7 +1173,11 @@ static int b098_verify(void *shadow, X509_STORE_CTX *sctx) {
 //
 // So before 10.9, off the main thread, a process without CoreFoundation already loaded is left
 // to 0.9.8. Every process that reaches Secure Transport has it, and so does every 0.9.8 client
-// that loads Security at launch -- 10.6's curl does, through Kerberos.
+// that loads Security at launch -- 10.6's curl does, through Kerberos. So do the two the libssl
+// load command is for (measured on 10.6.8): Python links CoreFoundation itself, so its threads'
+// connections are bridged, and Ruby 1.8's threads are its own, all run on the main thread. The
+// engine does not load CoreFoundation into a process ahead of time, so what is left to 0.9.8 is a
+// client with neither, handshaking on a thread of its own.
 static int cf_would_load_off_main(void) {
     if (pthread_main_np()) return 0;
     static int darwin = -1;                              // racing initialisation is benign
