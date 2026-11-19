@@ -8,7 +8,7 @@
 //   ssl35probe     against the build's own OpenSSL 3.5, statically, which they must never touch
 //
 //   ssl098probe [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-N | -F] [-H] [-E] [-S] [-b bufsize]
-//               [-v | -V | -O | -W] [-A] [-X] [-Y] [-P] [-D depth] [-L] [-R] [-I n] [-T] [-G | -1] [-h]
+//               [-v | -V | -O | -W] [-A] [-X] [-Y] [-Z] [-P] [-D depth] [-L] [-R] [-I n] [-T] [-G | -1] [-h]
 //               [-M] [-Q] [-U] [-s] [-w] [-m n[,n...]] URL [URL...]
 //     -n  non-blocking socket: the handshake and I/O wait out SSL_ERROR_WANT_READ/WRITE
 //     -k  SSL_VERIFY_NONE; by default SSL_VERIFY_PEER, against -C or the default verify paths
@@ -37,6 +37,8 @@
 //     -A  an application verify callback (SSL_CTX_set_cert_verify_callback) that runs
 //         X509_verify_cert itself; -X  CRL checking on the context's store (X509_STORE_set_flags);
 //     -Y  CRL checking on each SSL's own X509_VERIFY_PARAM, written directly as 0.9.8 callers do;
+//     -Z  X509_V_FLAG_CRL_CHECK_ALL on the context's store, which Ruby 2.0's default store sets
+//         alone (with -X, the two together);
 //     -P  SSL_CTX_set_purpose to SSL client, which a server's certificate fails;
 //     -D  SSL_CTX_set_verify_depth
 //     -L  load CoreFoundation on the main thread first, as a process that links it has it loaded
@@ -101,7 +103,7 @@
 
 #define LEGACY_API (OPENSSL_VERSION_NUMBER < 0x10100000L)
 
-static int opt_verifycb, opt_appverify, opt_crlcheck, opt_sslflags, opt_purpose, opt_depth = -1;
+static int opt_verifycb, opt_appverify, opt_crlcheck, opt_crlall, opt_sslflags, opt_purpose, opt_depth = -1;
 static int opt_nonblock, opt_insecure, opt_noclear, opt_biofree, opt_rehandshake, opt_staleerr, opt_resetfd, opt_threads = 1, opt_repeats = 1, opt_bufsize = 16384;
 static int opt_loadcf, opt_session, opt_infocb, opt_connstate, opt_generic, opt_tls1;
 static int opt_dohandshake, opt_msgcb, opt_quiet, opt_early, opt_setsent, opt_wrclosed;
@@ -422,7 +424,7 @@ static unsigned long id_cb(void) { return (unsigned long)pthread_self(); }
 
 int main(int argc, char **argv) {
     int c;
-    while ((c = getopt(argc, argv, "nkC:j:r:NFHESb:vVOWAXYPD:LRI:TG1hMQUswm:")) != -1) {
+    while ((c = getopt(argc, argv, "nkC:j:r:NFHESb:vVOWAXYZPD:LRI:TG1hMQUswm:")) != -1) {
         switch (c) {
         case 'n': opt_nonblock = 1; break;
         case 'k': opt_insecure = 1; break;
@@ -442,6 +444,7 @@ int main(int argc, char **argv) {
         case 'A': opt_appverify = 1; break;
         case 'X': opt_crlcheck = 1; break;
         case 'Y': opt_sslflags = 1; break;
+        case 'Z': opt_crlall = 1; break;
         case 'P': opt_purpose = 1; break;
         case 'D': opt_depth = atoi(optarg); break;
         case 'L': opt_loadcf = 1; break;
@@ -464,7 +467,7 @@ int main(int argc, char **argv) {
     if (nurls < 1 || opt_threads < 1 || opt_repeats < 1 || opt_bufsize < 1) {
     usage:
         fprintf(stderr, "usage: %s [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-N | -F] [-H] [-E] [-S] [-b bufsize]"
-                " [-v | -V | -O | -W] [-A] [-X] [-Y] [-P] [-D depth] [-L] [-R] [-I n] [-T] [-G | -1] [-h] [-M] [-Q] [-U] [-s] [-w]"
+                " [-v | -V | -O | -W] [-A] [-X] [-Y] [-Z] [-P] [-D depth] [-L] [-R] [-I n] [-T] [-G | -1] [-h] [-M] [-Q] [-U] [-s] [-w]"
                 " [-m n[,n...]] URL [URL...]\n", argv[0]);
         return 2;
     }
@@ -496,6 +499,7 @@ int main(int argc, char **argv) {
     SSL_CTX_set_verify(ctx, opt_insecure ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, opt_verifycb ? verify_cb : NULL);
     if (opt_appverify) SSL_CTX_set_cert_verify_callback(ctx, app_verify, NULL);
     if (opt_crlcheck) X509_STORE_set_flags(SSL_CTX_get_cert_store(ctx), X509_V_FLAG_CRL_CHECK);
+    if (opt_crlall) X509_STORE_set_flags(SSL_CTX_get_cert_store(ctx), X509_V_FLAG_CRL_CHECK_ALL);
     if (opt_purpose) SSL_CTX_set_purpose(ctx, X509_PURPOSE_SSL_CLIENT);
     if (opt_depth >= 0) SSL_CTX_set_verify_depth(ctx, opt_depth);
     if (opt_msgcb) SSL_CTX_set_msg_callback(ctx, msg_cb);

@@ -1200,6 +1200,8 @@ callback (`SSL_CTX_set_cert_verify_callback`), a purpose or trust other than SSL
 verify flags such as CRL checks, a fixed time, policy checks or proxy certificates, a store
 with verification functions of its own, and an `SSL`, `X509_STORE_CTX` or `X509` not laid out
 as 0.9.8y's, which is checked once at run time against 0.9.8's own accessors.
+`X509_V_FLAG_CRL_CHECK_ALL` alone is carried: 0.9.8 reads it only after `CRL_CHECK`, so alone
+it checks nothing, and Ruby 2.0's default store sets it alone.
 
 Measured against stock with the same keychain, on 10.6.8 and 10.9.5 in both architectures, over
 fixtures for expired, wrong-name, self-signed, untrusted, rejected and client-only roots, bad

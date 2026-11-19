@@ -148,6 +148,7 @@ typedef struct { unsigned long error; const char *string; } err098_string;
 #define X509098_V_ERR_PROXY_CERTIFICATES_NOT_ALLOWED 40
 #define X509098_V_ERR_CERT_UNTRUSTED          27
 #define X509098_V_ERR_CERT_REJECTED           28
+#define X509098_V_FLAG_CRL_CHECK_ALL         0x8
 #define X509098_V_FLAG_IGNORE_CRITICAL      0x10
 #define X509098_V_FLAG_ALLOW_PROXY_CERTS    0x40
 #define X509098_V_FLAG_NOTIFY_POLICY       0x800

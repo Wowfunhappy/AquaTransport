@@ -437,6 +437,14 @@ check "aside_appverify: SSL_CTX_set_cert_verify_callback, left to 0.9.8" "^exit=
   "$(as_stock paa "$P" -A -C "$CA" "$FH:8441/")"
 check "aside_crlcheck: X509_V_FLAG_CRL_CHECK on the store, left to 0.9.8" "^exit=1/1 bridged=0 aside=1 same" \
   "$(as_stock pax "$P" -X -C "$CA" "$FH:8441/")"
+check "aside_crlcheck_all: X509_V_FLAG_CRL_CHECK with CRL_CHECK_ALL on the store, left to 0.9.8" "^exit=1/1 bridged=0 aside=1 same" \
+  "$(as_stock paz "$P" -X -Z -C "$CA" "$FH:8441/")"
+# CRL_CHECK_ALL alone, as Ruby 2.0's default store sets it, checks nothing in 0.9.8: it only says how
+# far CRL_CHECK reaches. So it is bridged, and the answers are stock's.
+check "crlcheck_all_alone: X509_V_FLAG_CRL_CHECK_ALL alone on the store, 8441, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*verify: 0 ok" "$(as_stock pza "$P" -Z -C "$CA" "$FH:8441/")"
+check "crlcheck_all_alone: 8442, refused as stock" "^exit=1/1 bridged=1 aside=0 same / .*failed: verify: 10 " \
+  "$(as_stock pze "$P" -Z -C "$CA" "$FH:8442/")"
 # An SSL of the generic SSLv23_method starts as a server's, and 0.9.8's SSL_connect makes it a
 # client's (SSL_set_connect_state) before anything else. Ruby 1.8 calls nothing else first.
 n0=$(crashes ssl098probe)

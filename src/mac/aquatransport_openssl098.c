@@ -693,13 +693,17 @@ static const char *check_differs(ssl098 *ssl, ssl098_ctx *ctx) {
         const param098_fields *p = (const param098_fields *)f->param;
         // Flags check098 carries: ignoring unhandled critical extensions, as check_chain_extensions
         // does, and reporting policies, which only matters to the policy check none of these
-        // makes. Any other -- CRL checks, a fixed check time, policy checks, X509_STRICT, issuer
-        // checks reported to the callback, a self-signed root's own signature checked, proxy
-        // certificates allowed -- would have 0.9.8 refuse, or tell the callback, what the bridge
-        // cannot. (purpose and trust lie between flags and depth, both checked against 0.9.8's
-        // accessors.)
+        // makes. CRL_CHECK_ALL is harmless too: 0.9.8 reads it only in check_revocation, after
+        // CRL_CHECK, to say how far up the chain CRL_CHECK reaches, so alone it checks nothing --
+        // and Ruby 2.0's default store sets it alone. Nothing bridges for it yet: Ruby 2.0's
+        // connections are also left to 0.9.8 for their info callback, so this pairs with whatever
+        // lets those bridge, and the two are to be judged together. Any other -- CRL checks, a
+        // fixed check time, policy checks, X509_STRICT, issuer checks reported to the callback, a
+        // self-signed root's own signature checked, proxy certificates allowed -- would have 0.9.8
+        // refuse, or tell the callback, what the bridge cannot. (purpose and trust lie between
+        // flags and depth, both checked against 0.9.8's accessors.)
         unsigned long harmless = g_param_fresh.flags | X509098_V_FLAG_IGNORE_CRITICAL |
-                                 X509098_V_FLAG_NOTIFY_POLICY;
+                                 X509098_V_FLAG_NOTIFY_POLICY | X509098_V_FLAG_CRL_CHECK_ALL;
         if (o_X509_VERIFY_PARAM_get_flags(f->param) & ~harmless) why = "verify flags";
         else if (p->purpose != g_param_fresh.purpose || p->trust != g_param_fresh.trust)
             why = "verify purpose or trust";
