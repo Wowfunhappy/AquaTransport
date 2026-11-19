@@ -123,6 +123,7 @@ typedef struct { unsigned long error; const char *string; } err098_string;
 #define SSL098_ST_OK                        0x03
 #define SSL098_VERIFY_PEER                  0x01
 #define SSL098_CTRL_MODE                      33
+#define SSL098_CTRL_GET_SESSION_REUSED         8
 #define SSL098_MODE_ENABLE_PARTIAL_WRITE   0x01L
 #define SSL098_TLSEXT_NAMETYPE_host_name       0
 #define BIO098_TYPE_SOCKET     (5 | 0x0400 | 0x0100)

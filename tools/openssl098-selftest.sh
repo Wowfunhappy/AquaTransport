@@ -111,6 +111,23 @@ run() {
        "aside=$(echo "$lines" | grep -c 'openssl098: stepped aside')"
 }
 
+# The lines of a probe's output a trust decision shows in: each verify callback call (-v, -V),
+# the peer's subject and notBefore, the length of SSL_get_peer_cert_chain, SSL_get_verify_result,
+# or the result a failed handshake left. Not the protocol or cipher, which differ by design.
+# VERDICT, an ERE, picks other lines instead (the closing cases below).
+verdict() { grep -E "${VERDICT:-^(cb|peer|notbefore|chain|verify|failed):}" "$1" | tr '\n' ' ' | sed 's/ $//'; }
+# as_stock <name> <command...>: the command once on stock 0.9.8 (disable-openssl098) and once
+# bridged, and one line comparing them:
+#   exit=<stock>/<bridged> bridged=<n> aside=<n> same|DIFF / <stock verdict> // <bridged verdict>
+# Fixtures that stock 0.9.8 reaches (TLS 1.0 - 1.3), so the two can be held to the same answer.
+as_stock() {
+  local name=$1 r sx sv bx bv; shift
+  setup disable-openssl098; r=$(run "$name.stock" "$@"); sx=${r%% *}; sv=$(verdict "$CFG/$name.stock")
+  setup; r=$(run "$name" "$@"); bx=${r%% *}; bv=$(verdict "$CFG/$name")
+  r=${r#* secs=* }
+  echo "${sx}/${bx#exit=} $r $([ "$sx $sv" = "$bx $bv" ] && echo same || echo DIFF) / $sv // $bv"
+}
+
 # Crash reports a process named <name> has left, in both places 10.6 - 10.9 write them.
 crashes() {
   local n=0 f
@@ -130,6 +147,59 @@ if [ -n "${PROBE_ARCH:-}" ]; then
 fi
 CURL=(/usr/bin/curl --max-time 60 -sS)
 OSV=$(sw_vers -productVersion 2>/dev/null)
+
+# OPENSSL098_LONG="endurance github assets claude" (any of them): after the scope cases, those alone,
+# nothing else. Each takes minutes. endurance: 2000 requests on one SSL, and the process's resident size
+# over them. github, assets, claude: a hundred /usr/bin/curl fetches from that host, where curl is
+# 0.9.8's. Each failure is a defect to find, never retried; each is logged with its time, its exit
+# and curl's message.
+if [ -n "${OPENSSL098_LONG:-}" ]; then
+  setup
+  for c in $OPENSSL098_LONG; do
+    case $c in
+    endurance)
+      echo "== endurance =="
+      check "endurance: 2000 requests on one SSL, 8441" "^exit=0 .* bridged=2000 aside=0 / ok: 2000/2000$" \
+        "$(run en "$P" -C "$FIXTURES/ca.pem" -r 2000 -m 200,2000 "$FH:8441/") / $(grep '^ok:' "$CFG/en")"
+      r0=$(sed -n 's/^rss@200: \([0-9]*\).*/\1/p' "$CFG/en"); r1=$(sed -n 's/^rss@2000: \([0-9]*\).*/\1/p' "$CFG/en")
+      echo "        rss: ${r0:-?} KB at 200, ${r1:-?} KB at 2000;" \
+           "malloc in use: $(sed -n 's/^rss@200: .*heap=//p' "$CFG/en") at 200, $(sed -n 's/^rss@2000: .*heap=//p' "$CFG/en") at 2000"
+      check "endurance: resident size grows under 5 MB from request 200 to 2000" "^grew=-?[0-9]+ KB under$" \
+        "grew=$((${r1:-999999} - ${r0:-0})) KB $([ -n "$r0" ] && [ -n "$r1" ] && [ $((r1 - r0)) -lt 5120 ] && echo under || echo over)" ;;
+    github|assets|claude)
+      case "$OSV" in 10.[678]*) ;; *) echo "  skip  fetch_100: $c: /usr/bin/curl is not 0.9.8's here"; continue ;; esac
+      echo "== fetch_100: /usr/bin/curl, $c =="
+      SMALL=https://github.com/Mavergreen/clang-22/releases/download/22.1.8-mavericks.20/SHA256SUMS
+      ok=0; i=0
+      while [ $i -lt 100 ]; do
+        i=$((i + 1))
+        case $c in
+          github) url=https://github.com/ ;;
+          claude) url=https://downloads.claude.ai/claude-code-releases/latest ;;
+          # A release asset's signed URL lasts an hour; a fresh one every 25 fetches.
+          assets) if [ $((i % 25)) = 1 ]; then
+                    lr=$(run loc "${CURL[@]}" -o /dev/null -w '%{redirect_url}' "$SMALL")
+                    [ -s "$CFG/loc" ] || echo "        assets #$i at $(date -u +%H:%M:%SZ): redirect lookup failed: $lr: $(head -1 "$CFG/loc.err")"
+                  fi
+                  url=$(cat "$CFG/loc") ;;
+        esac
+        if [ -z "$url" ]; then
+          echo "        $c #$i at $(date -u +%H:%M:%SZ): redirect lookup failed, no URL to fetch"; continue
+        fi
+        r=$(run "f_$c" "${CURL[@]}" -f -o /dev/null "$url")
+        if echo "$r" | grep -qE '^exit=0 .* bridged=1 aside=0$'; then ok=$((ok + 1))
+        else echo "        $c #$i at $(date -u +%H:%M:%SZ): $r: $(head -1 "$CFG/f_$c.err") / $(grep -E 'FAILED|aside' "$CFG/f_$c.log" | head -2 | tr '\n' ' ')"; fi
+      done
+      check "fetch_100: $c" "^ok=100/100$" "ok=$ok/100" ;;
+    *) echo "OPENSSL098_LONG: no case $c"; fail=$((fail+1)) ;;
+    esac
+  done
+  rm -rf "$CFG"
+  echo
+  echo "$pass passed, $fail failed"
+  [ "$fail" -eq 0 ]
+  exit
+fi
 
 echo "== bridging: the probe, through the engine =="
 setup
@@ -159,6 +229,46 @@ check "rehandshake_noop: SSL_do_handshake after SSL_connect" "^exit=0 .* bridged
 # same connection: it goes on.
 check "same_fd: SSL_set_fd again, same descriptor, after the handshake" "^exit=0 .* bridged=1 aside=0 / status: HTTP/1.0 200 ok end: rv=0 err=6$" \
   "$(run sf "$P" -k -S "$FH:8441/") / $(grep -E '^(status|end):' "$CFG/sf" | tr '\n' ' ' | sed 's/ $//')"
+# How a connection closes, as stock: SSL_get_shutdown once the server's close_notify is read,
+# SSL_shutdown's answer, and whether it writes a close_notify at all -- -w closes the socket's write
+# side first, so one it writes fails, and shows.
+CL='^(status|end|close):'
+check "close_notify: the server's close_notify read, SSL_get_shutdown says so, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / status: HTTP/1.0 200 ok end: rv=0 err=6 close: shutdown=2 rv=1 err=0 after=3 //" \
+  "$(VERDICT=$CL as_stock csn "$P" -k "$FH:8465/hello.txt")"
+check "close_first: SSL_shutdown before the server's, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / close: shutdown=0 rv=0 err=0 after=1 //" \
+  "$(VERDICT=$CL as_stock cse "$P" -k -U "$FH:8441/")"
+check "close_quiet: SSL_CTX_set_quiet_shutdown, nothing written, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / close: shutdown=0 rv=1 err=0 after=3 //" \
+  "$(VERDICT=$CL as_stock csq "$P" -k -U -Q -w "$FH:8441/")"
+check "close_sent_set: SSL_set_shutdown(SSL_SENT_SHUTDOWN) first, nothing written, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / status: HTTP/1.0 200 ok end: rv=0 err=6 close: shutdown=2 rv=1 err=0 after=3 //" \
+  "$(VERDICT=$CL as_stock css "$P" -k -s -w "$FH:8465/hello.txt")"
+check "close_unwritable: a close_notify the socket will not take, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / status: HTTP/1.0 200 ok end: rv=0 err=6 close: shutdown=2 rv=-1 err=5 after=3 //" \
+  "$(VERDICT=$CL as_stock csw "$P" -k -w "$FH:8465/hello.txt")"
+# And a handshake that failed, as stock: SSL_get_shutdown says what 0.9.8's would have said then
+# (every failed case compares it too: the probe prints it after its "failed: verify:" line). 8466
+# answers every ClientHello with a fatal alert, which an SSLv23 client of 0.9.8 reads without
+# marking it received (0), and a TLSv1_client_method one marks (2); 8467's alert comes later,
+# after the ServerHello, and is marked either way; the caller's own refusal, an alert sent, marks
+# nothing.
+check "failed_shutdown_hello_alert: 8466, the server's alert its first record, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / failed: verify: 0 ok failed: shutdown=0 //" "$(as_stock fsh "$P" -k "$FH:8466/")"
+check "failed_shutdown_hello_alert_tls1: the same through TLSv1_client_method, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / failed: verify: 0 ok failed: shutdown=2 //" "$(as_stock fs1 "$P" -1 -k "$FH:8466/")"
+check "failed_shutdown_later_alert: 8467, refused without a client certificate, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / failed: verify: 20 [^/]* failed: shutdown=2 //" "$(as_stock fsl "$P" -k "$FH:8467/")"
+check "failed_shutdown_refused: 8442 refused by the caller's check, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / failed: verify: 10 certificate has expired failed: shutdown=0 //" \
+  "$(as_stock fsr "$P" -C "$FIXTURES/ca.pem" "$FH:8442/")"
+# A message callback (curl -v and --trace set one) watches 0.9.8's own records, and a bridged
+# connection has none: it is never called, and the connection still bridges, so turning on a
+# trace does not change what is traced.
+setup disable-openssl098; run mcb.stock "$P" -M -k "$FH:8441/" >/dev/null; ms=$(grep '^msgcb:' "$CFG/mcb.stock"); setup
+check "msg_callback: still bridged; never called (stock calls it)" "^exit=0 .* bridged=1 aside=0 / msgcb: 0 // stock msgcb: [1-9][0-9]*$" \
+  "$(run mcb "$P" -M -k "$FH:8441/") / $(grep '^msgcb:' "$CFG/mcb") // stock $ms"
 # An error left on 0.9.8's queue by an earlier failure (a PEM read) must not turn a non-blocking
 # handshake's would-block into SSL_ERROR_SSL: SSL_connect clears the queue first, as 0.9.8's does.
 check "stale_error: a leftover 0.9.8 error, then a non-blocking connect" "^exit=0 .* bridged=1 aside=0 / $" \
@@ -199,21 +309,6 @@ case "$OSV" in 10.6*)
 esac
 
 echo "== trust: as stock 0.9.8 decides it =="
-# The lines of a probe's output a trust decision shows in: each verify callback call (-v, -V),
-# the peer's subject and notBefore, the length of SSL_get_peer_cert_chain, SSL_get_verify_result,
-# or the result a failed handshake left. Not the protocol or cipher, which differ by design.
-verdict() { grep -E '^(cb|peer|notbefore|chain|verify|failed):' "$1" | tr '\n' ' ' | sed 's/ $//'; }
-# as_stock <name> <command...>: the command once on stock 0.9.8 (disable-openssl098) and once
-# bridged, and one line comparing them:
-#   exit=<stock>/<bridged> bridged=<n> aside=<n> same|DIFF / <stock verdict> // <bridged verdict>
-# Fixtures that stock 0.9.8 reaches (TLS 1.0 - 1.3), so the two can be held to the same answer.
-as_stock() {
-  local name=$1 r sx sv bx bv; shift
-  setup disable-openssl098; r=$(run "$name.stock" "$@"); sx=${r%% *}; sv=$(verdict "$CFG/$name.stock")
-  setup; r=$(run "$name" "$@"); bx=${r%% *}; bv=$(verdict "$CFG/$name")
-  r=${r#* secs=* }
-  echo "${sx}/${bx#exit=} $r $([ "$sx $sv" = "$bx $bv" ] && echo same || echo DIFF) / $sv // $bv"
-}
 CA="$FIXTURES/ca.pem"
 # A good chain: every certificate reaches the callback, root first, with the SSL in its ex_data.
 check "pc_valid: 8441, callback at each depth, as stock" \
@@ -485,6 +580,65 @@ case "$OSV" in 10.6*|10.9*)
 esac
 setup
 
+echo "== sessions, what is reported, threads =="
+# What 0.9.8 callers expect to read: TLSv1, and a cipher of 0.9.8's own -- of the caller's
+# enabled ones that TLS 1.0 can use, the first that claims no more than the wire.
+check "reported_version: SSL_get_version TLSv1, a 0.9.8 cipher, its bits and version" \
+  "^exit=0 .* bridged=1 aside=0 / version: TLSv1 cipher: [A-Z0-9-]+ [0-9]+ TLSv1/SSLv3$" \
+  "$(run rv "$P" -C "$CA" "$FH:8441/") / $(grep -E '^(version|cipher):' "$CFG/rv" | tr '\n' ' ' | sed 's/ $//')"
+# What is reported never claims more than the wire: no more bits than the engine's suite, and
+# forward secrecy only if it has it. Three suites: 8441's TLS 1.3 AES-256, github.com's TLS 1.3
+# AES-128, and 8462's TLS 1.2 AES128-GCM-SHA256 with RSA key exchange (no forward secrecy).
+# within <name> <probe args...>: exit, decisions, the wire's suite/bits/fs (the engine's, from the
+# log), the reported one's (the probe's, fs by 0.9.8's names), and whether it is within the wire.
+within() {
+  local name=$1 r w wb wf c rb rf; shift
+  r=$(run "$name" "$P" "$@"); r=$(echo "$r" | sed 's/ secs=[0-9]*//')
+  w=$(grep -o 'handshake ok .*' "$CFG/$name.log" | head -1)
+  wb=$(echo "$w" | sed -n 's/.* bits=\([0-9]*\).*/\1/p'); wf=$(echo "$w" | sed -n 's/.* fs=\([01]\).*/\1/p')
+  c=$(sed -n 's/^cipher: //p' "$CFG/$name"); set -- $c
+  rb=${2:-999}; rf=0; case ${1:-} in *EDH-*|*DHE-*|*ADH-*|*AECDH-*) rf=1 ;; esac
+  echo "$r wire=$(echo "$w" | sed -n 's/.* cipher=\([^ ]*\).*/\1/p')/$wb/fs$wf reported=${1:-none}/$rb/fs$rf" \
+       "$([ -n "$wb" ] && [ "$rb" -le "$wb" ] && { [ "$wf" = 1 ] || [ $rf = 0 ]; } && echo within || echo OVER)"
+}
+check "reported_within_wire: 8441, TLS 1.3 AES-256" "^exit=0 bridged=1 aside=0 wire=TLS_AES_256_GCM_SHA384/256/fs1 reported=[A-Z0-9-]+/[0-9]+/fs[01] within$" \
+  "$(within rw1 -C "$CA" "$FH:8441/")"
+check "reported_within_wire: github.com, TLS 1.3 AES-128" "^exit=0 bridged=1 aside=0 wire=TLS_AES_128_GCM_SHA256/128/fs1 reported=[A-Z0-9-]+/(40|56|64|128)/fs[01] within$" \
+  "$(within rw2 https://github.com/)"
+check "reported_within_wire: 8462, TLS 1.2 RSA key exchange, AES-128" "^exit=0 bridged=1 aside=0 wire=AES128-GCM-SHA256/128/fs0 reported=[A-Z0-9-]+/(40|56|64|128)/fs0 within$" \
+  "$(within rw3 -C "$CA" "$FH:8462/")"
+# A bridged connection has no 0.9.8 session to give (no resumption), and one handed to it is
+# accepted and left unused: each connection is a full handshake, checked in full.
+check "session_reuse_client: get1_session, set_session, two connections" \
+  "^exit=0 .* bridged=2 aside=0 / \[0\] session: none get0: none reused: 0 \[1\] session: none get0: none reused: 0$" \
+  "$(run sx "$P" -R -C "$CA" -r 2 "$FH:8441/") / $(grep 'session:' "$CFG/sx" | tr '\n' ' ' | sed 's/ $//')"
+# The first connection is 0.9.8's own (an info callback), so its session is a real one; handed to
+# the next two, which bridge, it is neither used nor given back as theirs.
+check "session_stock_handed: 0.9.8's session handed to SSLs that bridge, ignored" \
+  "^exit=0 .* bridged=2 aside=1 / \[0\] session: yes get0: yes reused: 0 \[1\] session: none get0: none reused: 0 \[2\] session: none get0: none reused: 0$" \
+  "$(run ss "$P" -R -I 1 -C "$CA" -r 3 "$FH:8441/") / $(grep 'session:' "$CFG/ss" | tr '\n' ' ' | sed 's/ $//')"
+# 0.9.8 resumes a session on its own (two connections with an info callback: the second has
+# SSL_session_reused 1); then the SSL, not cleared but put back at the start of a client handshake
+# with SSL_set_connect_state, bridges a third: that one says 0, whatever 0.9.8's flag still holds
+# from the second. (Without SSL_set_connect_state the third is left to 0.9.8: not at the start.)
+check "session_reused: stock resumes, then the SSL bridges without SSL_clear: reused 0" \
+  "^exit=0 .* bridged=1 aside=2 / \[0\] session: yes get0: yes reused: 0 \[1\] session: yes get0: yes reused: 1 \[2\] session: none get0: none reused: 0$" \
+  "$(run su "$P" -R -I 2 -N -T -C "$CA" -r 3 "$FH:8441/") / $(grep 'session:' "$CFG/su" | tr '\n' ' ' | sed 's/ $//')"
+# Many threads, one SSL_CTX: its store, the side table and 0.9.8's ex_data all shared. Before
+# 10.9 the engine needs CoreFoundation loaded on the main thread (cf_thread above), so there the
+# probe loads it first (-L); without it, every connection is left to 0.9.8, which answers as stock.
+case "$OSV" in 10.[678]*) cf=-L ;; *) cf= ;; esac
+check "threads_shared_ctx: 8 threads x 50, one SSL_CTX, github.com${cf:+ (CoreFoundation loaded)}" \
+  "^exit=0 .* bridged=400 aside=0 / ok: 400/400$" \
+  "$(run th "$P" $cf -j 8 -r 50 https://github.com/) / $(grep '^ok:' "$CFG/th")"
+case "$OSV" in 10.[678]*)
+  setup disable-openssl098; r=$(run th0.stock "$P" -j 8 -r 50 https://github.com/); r="${r%% *} $(grep '^ok:' "$CFG/th0.stock")"
+  setup
+  check "threads_no_cf: the same without CoreFoundation, left to 0.9.8, as stock" \
+    "^exit=1 .* bridged=0 aside=400 / ok: 0/400 // stock exit=1 ok: 0/400$" \
+    "$(run th0 "$P" -j 8 -r 50 https://github.com/) / $(grep '^ok:' "$CFG/th0") // stock $r" ;;
+esac
+
 case "$OSV" in 10.[678]*)
 echo "== trust: /usr/bin/curl, against stock's answers on this guest =="
 # Each: the case's name in the stock baselines, and stock's exit there (stock-10.6.8.tsv and
@@ -542,6 +696,9 @@ ASSET=https://github.com/Mavergreen/clang-22/releases/download/22.1.8-mavericks.
 ASSET_SHA=bb06b70a40d18f1d17500dd530a9b1ff552b1c97c88002b38c876c79437cd928
 setup
 check "curl_github" "^exit=0 .* bridged=1 " "$(run gh "${CURL[@]}" -f -o /dev/null https://github.com/)"
+# curl -v names the cipher from SSL_get_current_cipher: one of 0.9.8's, not (NONE).
+check "curl_reported_cipher: curl -v names a 0.9.8 cipher" "^exit=0 .* bridged=1 aside=0 / \* SSL connection using [A-Z0-9-]+$" \
+  "$(run ghv "${CURL[@]}" -v -o /dev/null https://github.com/) / $(grep -E '^\* SSL connection using' "$CFG/ghv.err")"
 check "i386_curl" "^exit=0 .* bridged=1 " "$(run gh32 arch -i386 "${CURL[@]}" -f -o /dev/null https://github.com/)"
 run loc "${CURL[@]}" -o /dev/null -w '%{redirect_url}' "$ASSET" >/dev/null
 check "curl_assets: release-assets.githubusercontent.com" "^exit=0 .* bridged=1 " \

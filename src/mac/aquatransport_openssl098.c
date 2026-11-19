@@ -76,6 +76,8 @@ static int             (*o_SSL_get_error)(const ssl098 *, int);
 static int             (*o_SSL_want)(const ssl098 *);
 static int             (*o_SSL_state)(const ssl098 *);
 static int             (*o_SSL_shutdown)(ssl098 *);
+static int             (*o_SSL_get_shutdown)(const ssl098 *);
+static void            (*o_SSL_set_shutdown)(ssl098 *, int);
 static void            (*o_SSL_free)(ssl098 *);
 static int             (*o_SSL_clear)(ssl098 *);
 static long            (*o_SSL_ctrl)(ssl098 *, int, long, void *);
@@ -85,6 +87,7 @@ static long            (*o_SSL_get_verify_result)(const ssl098 *);
 static ssl098_cipher  *(*o_SSL_get_current_cipher)(const ssl098 *);
 static const char     *(*o_SSL_get_version)(const ssl098 *);
 static ssl098_session *(*o_SSL_get1_session)(ssl098 *);
+static ssl098_session *(*o_SSL_get_session)(const ssl098 *);
 static int             (*o_SSL_set_session)(ssl098 *, ssl098_session *);
 
 // 0.9.8 accessors the bridge reads the caller's configuration through. Not hooked: nothing about
@@ -96,6 +99,7 @@ static bio098      *(*o_SSL_get_wbio)(const ssl098 *);
 static int          (*o_BIO_method_type)(const bio098 *);
 static x509_098    *(*o_SSL_get_certificate)(const ssl098 *);
 static int          (*o_SSL_get_verify_mode)(const ssl098 *);
+static int          (*o_SSL_get_quiet_shutdown)(const ssl098 *);
 static const char  *(*o_SSL_get_servername)(const ssl098 *, int);
 static ssl098_ctx  *(*o_SSL_get_SSL_CTX)(const ssl098 *);
 static info_cb098   (*o_SSL_get_info_callback)(const ssl098 *);
@@ -108,7 +112,14 @@ static x509_store098 *(*o_SSL_CTX_get_cert_store)(const ssl098_ctx *);
 static verify_cb098 (*o_SSL_get_verify_callback)(const ssl098 *);
 static int          (*o_SSL_get_verify_depth)(const ssl098 *);
 static int          (*o_SSL_get_ex_data_X509_STORE_CTX_idx)(void);
+static stack098    *(*o_SSL_get_ciphers)(const ssl098 *);
+static const char  *(*o_SSL_CIPHER_get_version)(const ssl098_cipher *);
+static const char  *(*o_SSL_CIPHER_get_name)(const ssl098_cipher *);
+static int          (*o_SSL_CIPHER_get_bits)(const ssl098_cipher *, int *);
 static const void  *(*o_TLSv1_client_method)(void);
+static const void  *(*o_SSLv23_method)(void);
+static const void  *(*o_SSLv23_client_method)(void);
+static const void  *(*o_SSL_get_ssl_method)(ssl098 *);
 static ssl098_ctx  *(*o_SSL_CTX_new)(const void *);
 static void         (*o_SSL_CTX_free)(ssl098_ctx *);
 static ssl098      *(*o_SSL_new)(ssl098_ctx *);
@@ -226,9 +237,12 @@ typedef struct Bridge098 {
     stack098         *peer;            // the server's chain as 0.9.8 X509s, leaf first
     int               connected;
     int               failed;          // the engine's handshake failed: so does every later call
+    int               hello_alert;     // it failed on the server's alert, its first record; see
+                                       // my_SSL_get_shutdown
     int               last_error;      // SSL_get_error for the last call, 0.9.8's numbering
     int               want;            // SSL_want for the last call
     long              verify_result;   // -1 until checked; see b098_verify
+    const ssl098_cipher *cipher;       // what SSL_get_current_cipher says once connected
 } Bridge098;
 
 #define NBUCKETS 64
@@ -1320,6 +1334,53 @@ static int b098_dead(Bridge098 *b, int fn) {
     return -1;
 }
 
+// Whether a 0.9.8 cipher's key exchange is forward-secret: ephemeral Diffie-Hellman, which 0.9.8
+// names EDH-, DHE-, ADH-, ECDHE- and AECDH- (export variants included); fixed ECDH- and DH- are not.
+static int fs098(const char *name) {
+    return name && (strstr(name, "EDH-") || strstr(name, "DHE-") || strstr(name, "ADH-") || strstr(name, "AECDH-"));
+}
+
+// The same of the engine's suite. TLS 1.3's (NID_kx_any) always is, for a bridged connection,
+// because the engine offers it no session to resume: the Shadow sets no peerID, the engine's
+// session lookup is skipped without one, and new_session_cb caches nothing without one. So every
+// TLS 1.3 handshake here is a full one, with a fresh key share. A change to the engine's session
+// cache that reaches bridged connections has to keep that, or revisit this.
+static int fs35(const SSL_CIPHER *c) {
+    int kx = SSL_CIPHER_get_kx_nid(c);
+    return kx == NID_kx_ecdhe || kx == NID_kx_dhe || kx == NID_kx_ecdhe_psk || kx == NID_kx_dhe_psk ||
+           kx == NID_kx_any;
+}
+
+// What SSL_get_current_cipher says for a bridged connection, chosen as the Secure Transport
+// hooks choose theirs (aquatransport_reporting.inc): from the caller's own configuration, since
+// 0.9.8 has no object for most of today's suites and its callers know none of them. It is a
+// cipher this caller would expect of 0.9.8 at TLS 1.0, the version SSL_get_version reports: the
+// first of its own enabled list (SSL_get_ciphers) that TLS 1.0 can use and that claims no more
+// than the wire has -- no more bits than the engine's suite, and forward secrecy only if that
+// has it -- so a caller deciding on what it reads (bits, DHE in the name) is never told better
+// than it got. If none is that modest, the weakest such cipher it has enabled.
+//
+// The object is 0.9.8's own, an entry in its static cipher table, so it outlives every SSL, and
+// SSL_CIPHER_get_name, _get_bits and _get_version answer for it as for any other. NULL, as
+// before a handshake, if the caller has no TLS 1.0 cipher at all.
+static const ssl098_cipher *reported_cipher(const ssl098 *ssl, const SSL_CIPHER *wire) {
+    int wbits = wire ? SSL_CIPHER_get_bits(wire, NULL) : 0, wfs = wire && fs35(wire);
+    stack098 *sk = o_SSL_get_ciphers(ssl);
+    int n = sk ? o_sk_num(sk) : 0, weakest_bits = 0, weakest_fs = 0;
+    const ssl098_cipher *weakest = NULL;
+    for (int i = 0; i < n; i++) {
+        const ssl098_cipher *c = (const ssl098_cipher *)o_sk_value(sk, i);
+        const char *v = c ? o_SSL_CIPHER_get_version(c) : NULL;
+        if (!v || strcmp(v, "TLSv1/SSLv3")) continue;
+        int bits = o_SSL_CIPHER_get_bits(c, NULL), fs = fs098(o_SSL_CIPHER_get_name(c));
+        if (bits <= wbits && (wfs || !fs)) return c;
+        if (!weakest || bits < weakest_bits || (bits == weakest_bits && weakest_fs && !fs)) {
+            weakest = c; weakest_bits = bits; weakest_fs = fs;
+        }
+    }
+    return weakest;
+}
+
 static int b098_handshake(Bridge098 *b) {
     if (b->connected) { b->last_error = SSL098_ERROR_NONE; return 1; }
     // As ssl23_connect and ssl3_connect begin: this thread's 0.9.8 queue is cleared, so what
@@ -1334,8 +1395,12 @@ static int b098_handshake(Bridge098 *b) {
         b->connected = 1;
         b->last_error = SSL098_ERROR_NONE;
         b->want = SSL098_NOTHING;
-        if (tf_debug()) tf_log("openssl098: handshake ok host=%s proto=%s cipher=%s",
-                               b->sni[0] ? b->sni : "(none)", SSL_get_version(s->ssl), SSL_get_cipher(s->ssl));
+        const SSL_CIPHER *wire = SSL_get_current_cipher(s->ssl);
+        b->cipher = reported_cipher(b->ssl, wire);
+        if (tf_debug()) tf_log("openssl098: handshake ok host=%s proto=%s cipher=%s bits=%d fs=%d reported=%s",
+                               b->sni[0] ? b->sni : "(none)", SSL_get_version(s->ssl), SSL_get_cipher(s->ssl),
+                               wire ? SSL_CIPHER_get_bits(wire, NULL) : 0, wire && fs35(wire),
+                               b->cipher ? o_SSL_CIPHER_get_name(b->cipher) : "(none)");
         return 1;
     }
     unsigned long oe = ERR_peek_last_error();
@@ -1343,6 +1408,12 @@ static int b098_handshake(Bridge098 *b) {
     int saved = errno;                                   // the transport's, past the log below
     if (b->last_error != SSL098_ERROR_WANT_READ && b->last_error != SSL098_ERROR_WANT_WRITE) {
         b->failed = 1;
+        // Whether the server answered the ClientHello with the alert that ended it: the alert
+        // received, and no ServerHello (nor HelloRetryRequest) read before it, so no server random.
+        unsigned char sr[SSL3_RANDOM_SIZE];
+        size_t n = SSL_get_server_random(s->ssl, sr, sizeof sr), i = 0;
+        while (i < n && !sr[i]) i++;
+        b->hello_alert = (SSL_get_shutdown(s->ssl) & SSL_RECEIVED_SHUTDOWN) && i == n;
         if (tf_debug()) {
             char why[192] = "";
             if (oe) ERR_error_string_n(oe, why, sizeof why);
@@ -1498,16 +1569,55 @@ static int my_SSL_state(const ssl098 *s) {
 }
 
 // As 0.9.8: a connection that never finished its handshake has nothing to close and says so
-// with 1; otherwise the engine sends its close_notify.
+// with 1; otherwise the engine closes it as ssl3_shutdown would -- 3.5's is the same function: a
+// close_notify unless one is marked sent (SSL_set_shutdown), 1 once both ways are closed, 0 while
+// the peer's is awaited -- and, with the caller's quiet shutdown (SSL_set_quiet_shutdown, or the
+// context's, which SSL_new copied), nothing sent at all, both ways marked closed, 1.
 static int my_SSL_shutdown(ssl098 *s) {
     Bridge098 *b = bridged(s);
     if (!b) return o_SSL_shutdown(s);
     if (!b->connected) { b->last_error = SSL098_ERROR_NONE; return 1; }
     sh_unblock_write(b->sh);
     ERR_clear_error();
+    SSL_set_quiet_shutdown(b->sh->ssl, o_SSL_get_quiet_shutdown(s) != 0);
     int r = SSL_shutdown(b->sh->ssl);
     if (r >= 0) { b->last_error = SSL098_ERROR_NONE; b->want = SSL098_NOTHING; return r; }
     return b098_settle(b, r, FN_SHUTDOWN);
+}
+
+// What has been closed, each way: SSL_SENT_SHUTDOWN (1) and SSL_RECEIVED_SHUTDOWN (2), the same
+// bits in both. A bridged connection's are the engine's: a close_notify received is one the engine
+// read. Python's _ssl reads a stream's end as clean only when SSL_get_shutdown says one was
+// received. SSL_set_shutdown sets the engine's, so a caller that marks its close_notify sent has
+// none sent; the 0.9.8 SSL's own are set too, so the SSL says the same whichever way it is asked.
+//
+// A handshake that failed says what stock's would. A fatal alert received marks the connection
+// closed that way in 0.9.8 too (ssl3_read_bytes), and one sent marks nothing, in either -- but
+// for one alert: the server's answer to the ClientHello, when that is its first record. An
+// SSLv23 method's client reads that record itself (ssl23_get_server_hello), and fails on an
+// alert there without marking it received; so its SSL says 0 where the engine says 2. A
+// version's own method (TLSv1_client_method, say) reads it through ssl3_read_bytes, and says 2.
+// SSL_set_shutdown, which replaces the bits, ends the exception.
+static int v23_method(const ssl098 *s) {
+    const void *m = o_SSL_get_ssl_method((ssl098 *)s);
+    return m && (m == o_SSLv23_client_method() || m == o_SSLv23_method());
+}
+
+static int my_SSL_get_shutdown(const ssl098 *s) {
+    Bridge098 *b = bridged(s);
+    if (!b) return o_SSL_get_shutdown(s);
+    int r = SSL_get_shutdown(b->sh->ssl);
+    if (b->hello_alert && v23_method(s)) r &= ~SSL_RECEIVED_SHUTDOWN;
+    return r;
+}
+
+static void my_SSL_set_shutdown(ssl098 *s, int mode) {
+    Bridge098 *b = bridged(s);
+    o_SSL_set_shutdown(s, mode);
+    if (b) {
+        b->hello_alert = 0;
+        SSL_set_shutdown(b->sh->ssl, mode);
+    }
 }
 
 // The entry goes with the SSL in b098_ex_free, which runs only when 0.9.8 really frees it: an
@@ -1528,8 +1638,11 @@ static int my_SSL_clear(ssl098 *s) {
 // Every SSL_set_* and SSL_get_* that 0.9.8 spells as a macro arrives here, SNI's
 // SSL_set_tlsext_host_name among them. The bridge reads the name back with SSL_get_servername
 // when it decides, so what it sends is what 0.9.8 holds, SSL_clear and all.
+//
+// SSL_session_reused is one of them: a bridged connection never resumes a 0.9.8 session (see
+// SSL_get1_session below), whatever an earlier connection on the SSL left in 0.9.8's own flag.
 static long my_SSL_ctrl(ssl098 *s, int cmd, long larg, void *parg) {
-    (void)ssl098_ready();
+    if (ssl098_ready() && cmd == SSL098_CTRL_GET_SESSION_REUSED && bridged(s)) return 0;
     return o_SSL_ctrl(s, cmd, larg, parg);
 }
 
@@ -1559,19 +1672,40 @@ static long my_SSL_get_verify_result(const ssl098 *s) {
     return b->connected ? X509098_V_ERR_CERT_UNTRUSTED : o_SSL_get_verify_result(s);
 }
 
+// What a 0.9.8 caller expects to read about its connection, as the Secure Transport hooks report
+// what their callers expect rather than the wire: TLS 1.0, 0.9.8's newest, and a cipher of
+// 0.9.8's (reported_cipher). The engine's real protocol and suite are in the debug log.
 static ssl098_cipher *my_SSL_get_current_cipher(const ssl098 *s) {
-    (void)ssl098_ready();
-    return o_SSL_get_current_cipher(s);
+    Bridge098 *b = bridged(s);
+    if (!b || !b->connected) return o_SSL_get_current_cipher(s);
+    return (ssl098_cipher *)b->cipher;
 }
 
 static const char *my_SSL_get_version(const ssl098 *s) {
-    (void)ssl098_ready();
-    return o_SSL_get_version(s);
+    Bridge098 *b = bridged(s);
+    if (!b || !b->connected) return o_SSL_get_version(s);
+    return "TLSv1";
 }
 
+// Sessions. A bridged connection is never resumed: each is a full handshake, its chain checked
+// in full (verify098) -- a resumed one would skip that check, and would have to carry its
+// verify result and peer chain along with the session. So it has no 0.9.8 session to give, and
+// SSL_get1_session and SSL_get_session say so, as 0.9.8 does for a connection without one; a
+// caller that keeps sessions to resume (curl's cache, Ruby's Net::HTTP) then keeps none.
+//
+// SSL_set_session is 0.9.8's, always, as on stock: before the handshake, whether the connection
+// bridges is not known until SSL_connect, and one left to 0.9.8 may resume; after it, the SSL may
+// yet carry a connection 0.9.8 makes. The bridge never reads the session 0.9.8 keeps, so a bridged
+// connection ignores it; it is freed with the SSL as 0.9.8 frees it, and the bridge never takes or
+// drops a reference.
 static ssl098_session *my_SSL_get1_session(ssl098 *s) {
-    (void)ssl098_ready();
+    if (bridged(s)) return NULL;
     return o_SSL_get1_session(s);
+}
+
+static ssl098_session *my_SSL_get_session(const ssl098 *s) {
+    if (bridged(s)) return NULL;
+    return o_SSL_get_session(s);
 }
 
 static int my_SSL_set_session(ssl098 *s, ssl098_session *session) {
@@ -1601,6 +1735,8 @@ static const struct {
     { "SSL_want",                      (void *)my_SSL_want,                      (void **)&o_SSL_want },
     { "SSL_state",                     (void *)my_SSL_state,                     (void **)&o_SSL_state },
     { "SSL_shutdown",                  (void *)my_SSL_shutdown,                  (void **)&o_SSL_shutdown },
+    { "SSL_get_shutdown",              (void *)my_SSL_get_shutdown,              (void **)&o_SSL_get_shutdown },
+    { "SSL_set_shutdown",              (void *)my_SSL_set_shutdown,              (void **)&o_SSL_set_shutdown },
     { "SSL_free",                      (void *)my_SSL_free,                      (void **)&o_SSL_free },
     { "SSL_clear",                     (void *)my_SSL_clear,                     (void **)&o_SSL_clear },
     { "SSL_ctrl",                      (void *)my_SSL_ctrl,                      (void **)&o_SSL_ctrl },
@@ -1610,6 +1746,7 @@ static const struct {
     { "SSL_get_current_cipher",        (void *)my_SSL_get_current_cipher,        (void **)&o_SSL_get_current_cipher },
     { "SSL_get_version",               (void *)my_SSL_get_version,               (void **)&o_SSL_get_version },
     { "SSL_get1_session",              (void *)my_SSL_get1_session,              (void **)&o_SSL_get1_session },
+    { "SSL_get_session",               (void *)my_SSL_get_session,               (void **)&o_SSL_get_session },
     { "SSL_set_session",               (void *)my_SSL_set_session,               (void **)&o_SSL_set_session },
 };
 #define NHOOKS098 (sizeof kHooks098 / sizeof kHooks098[0])
@@ -1627,6 +1764,7 @@ static const struct {
     { kSSL098Providers,    "SSL_set_connect_state",       (void **)&o_SSL_set_connect_state },
     { kSSL098Providers,    "SSL_set_accept_state",        (void **)&o_SSL_set_accept_state },
     { kSSL098Providers,    "SSL_get_verify_mode",         (void **)&o_SSL_get_verify_mode },
+    { kSSL098Providers,    "SSL_get_quiet_shutdown",      (void **)&o_SSL_get_quiet_shutdown },
     { kSSL098Providers,    "SSL_get_servername",          (void **)&o_SSL_get_servername },
     { kSSL098Providers,    "SSL_get_SSL_CTX",             (void **)&o_SSL_get_SSL_CTX },
     { kSSL098Providers,    "SSL_get_info_callback",       (void **)&o_SSL_get_info_callback },
@@ -1639,7 +1777,14 @@ static const struct {
     { kSSL098Providers,    "SSL_get_verify_callback",     (void **)&o_SSL_get_verify_callback },
     { kSSL098Providers,    "SSL_get_verify_depth",        (void **)&o_SSL_get_verify_depth },
     { kSSL098Providers,    "SSL_get_ex_data_X509_STORE_CTX_idx", (void **)&o_SSL_get_ex_data_X509_STORE_CTX_idx },
+    { kSSL098Providers,    "SSL_get_ciphers",             (void **)&o_SSL_get_ciphers },
+    { kSSL098Providers,    "SSL_CIPHER_get_version",      (void **)&o_SSL_CIPHER_get_version },
+    { kSSL098Providers,    "SSL_CIPHER_get_name",         (void **)&o_SSL_CIPHER_get_name },
+    { kSSL098Providers,    "SSL_CIPHER_get_bits",         (void **)&o_SSL_CIPHER_get_bits },
     { kSSL098Providers,    "TLSv1_client_method",         (void **)&o_TLSv1_client_method },
+    { kSSL098Providers,    "SSLv23_method",               (void **)&o_SSLv23_method },
+    { kSSL098Providers,    "SSLv23_client_method",        (void **)&o_SSLv23_client_method },
+    { kSSL098Providers,    "SSL_get_ssl_method",          (void **)&o_SSL_get_ssl_method },
     { kSSL098Providers,    "SSL_CTX_new",                 (void **)&o_SSL_CTX_new },
     { kSSL098Providers,    "SSL_CTX_free",                (void **)&o_SSL_CTX_free },
     { kSSL098Providers,    "SSL_new",                     (void **)&o_SSL_new },

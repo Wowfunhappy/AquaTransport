@@ -1115,9 +1115,16 @@ handshake needs from the 0.9.8 SSL through 0.9.8's own accessors — the socket 
 the SNI name (`SSL_get_servername`), the verify mode — and opens an engine connection, a
 Shadow, whose read and write callbacks are that socket, behaving as 0.9.8's socket BIO does.
 From then on the hooks answer for that SSL from the Shadow: the handshake, `SSL_read`,
-`SSL_peek`, `SSL_write`, `SSL_pending`, `SSL_get_error`, `SSL_shutdown`, the peer's
-certificates and the verify result. The 0.9.8 SSL never handshakes and never touches the
-socket. Its callers read 0.9.8's structures directly (curl does), so the `SSL_CTX`, `SSL` and
+`SSL_peek`, `SSL_write`, `SSL_pending`, `SSL_get_error`, `SSL_shutdown`, `SSL_get_shutdown`
+and `SSL_set_shutdown`, the peer's certificates and the verify result. The close is
+`ssl3_shutdown`'s, which 3.5 keeps: a close_notify unless one is marked sent, 1 once both ways
+are closed, and with the caller's quiet shutdown nothing sent and both ways marked closed.
+`SSL_get_shutdown` says what the engine has sent and received, so Python, which reads a
+stream's end as clean only when it says a close_notify came, reads one. After a failed
+handshake it says what stock's would: a fatal alert received is marked, one sent is not, but
+for a server's alert in answer to the ClientHello on an SSLv23 method, which 0.9.8 reads
+before its record layer (`ssl23_get_server_hello`) and does not mark. The 0.9.8 SSL never
+handshakes and never touches the socket. Its callers read 0.9.8's structures directly (curl does), so the `SSL_CTX`, `SSL` and
 `X509`s stay 0.9.8's own; the peer's certificates are 0.9.8 `X509`s made from the engine's DER.
 
 A side table keyed on the SSL's address owns each Shadow. It never enters the engine's own
@@ -1205,6 +1212,26 @@ passes on both. Two differences are deliberate:
   fails the link with 7. That is the point of the bridge.
 - **Every link is verified every time.** 0.9.8 skips a link it verified before in the same
   `X509` (its `valid` flag); the bridge reads no such flag. Stricter, never weaker.
+
+### Sessions, what is reported, threads
+
+Resumption is off for a bridged connection: `SSL_get1_session` and `SSL_get_session` give no
+session and `SSL_session_reused` says 0, so every bridged connection is a full handshake with a
+full check. A resumed one would skip the check, and its result and peer chain would have to
+travel with the session. The engine offers it none of its own either, since the Shadow has no
+peer id. `SSL_set_session` stays 0.9.8's, so a connection that steps aside may still resume.
+
+`SSL_get_version` and `SSL_get_current_cipher` report what a caller of 0.9.8 expects, as the
+Secure Transport hooks do ("Protocol and cipher compatibility reporting"): `TLSv1`, and the
+first of the caller's own enabled TLS 1.0 ciphers that claims no more than the wire — no more
+bits, and forward secrecy only if the wire has it — or else the weakest it has enabled. It is a
+label: when every TLS 1.0 cipher the caller enabled is stronger than the wire, the one reported
+overstates it. The debug log has the real protocol and suite.
+
+Threads follow 0.9.8's rule: one thread at a time per SSL, and the application's locking
+callbacks for what SSLs share. The side table's lock guards only the table, and the chain check
+reads the caller's store through the same 0.9.8 functions, under the same locks, as stock's
+does.
 
 ## Platform notes
 
