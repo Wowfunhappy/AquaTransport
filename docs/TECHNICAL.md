@@ -1137,24 +1137,18 @@ Protocol policy is the engine's, unchanged: TLS 1.2 and 1.3, and 1.0/1.1 only wi
 server that stock 0.9.8 reaches is refused through the bridge until that flag is set. A
 renegotiation the server starts is followed, as stock follows it.
 
-A connection that asks for peer verification (`SSL_VERIFY_PEER`, which `curl` sets unless
-`-k`) stays stock 0.9.8's until the next commit, which checks a chain as stock 10.6 does: it is
-stepped aside, so 0.9.8's own check decides its chain. An `SSL_VERIFY_NONE` connection is
-bridged and goes ahead whatever the chain, as in 0.9.8; `SSL_get_verify_result` never reports
-its chain good, but 27, "certificate not trusted".
-
 The decision is made once per connection, before a byte is sent. A connection the bridge cannot
 carry as 0.9.8 would is left to 0.9.8 whole — stepped aside — and every later call for it goes
 to the original (`b098_decide` lists the cases): not the start of a client handshake, being a
 server's SSL or one 0.9.8 has begun; a transport other than one socket through `SSL_set_fd`; a
-client certificate, set or obtainable through a callback; peer verification; an info callback or
-session callbacks, which expect to watch 0.9.8's own handshake; an SSL not laid out as 0.9.8y's;
-an SSL that will not take the ex_data mark that reclaims its entry; or, before 10.9, a process
-without CoreFoundation handshaking off the main thread. 10.6's CoreFoundation initialises only
-on the main thread, and the engine's first trust evaluation would be what loads it (measured on
-10.6.8: SIGTRAP in `__CFInitialize`). 10.7 and 10.8 are held to 10.6's rule, untested. Once the
-engine has started a handshake there is no going back: a failure is a failure, never retried on
-0.9.8, since a downgrade an attacker can provoke is a downgrade.
+client certificate, set or obtainable through a callback; an info callback or session callbacks,
+which expect to watch 0.9.8's own handshake; a chain check 0.9.8 would make differently
+("Trust", below); an SSL that will not take the ex_data mark that reclaims its entry; or, before
+10.9, a process without CoreFoundation handshaking off the main thread. 10.6's CoreFoundation
+initialises only on the main thread, and the engine's first trust evaluation would be what loads
+it (measured on 10.6.8: SIGTRAP in `__CFInitialize`). 10.7 and 10.8 are held to 10.6's rule,
+untested. Once the engine has started a handshake there is no going back: a failure is a
+failure, never retried on 0.9.8, since a downgrade an attacker can provoke is a downgrade.
 
 A message callback (`SSL_CTX_set_msg_callback`, which `curl -v` sets) is no reason to step
 aside: it is never called for a bridged connection, which has no 0.9.8 records to show it.
@@ -1170,6 +1164,47 @@ type not set"), as stock. `SSL_connect` on an SSL with no role yet first makes i
 0.9.8's own `SSL_connect` does, before the bridge asks it anything. Ruby 1.8 calls it on a fresh
 `SSLv23_method` SSL, which 0.9.8 starts out as a server's, and 10.6.8's 0.9.8 answers some
 questions differently for a server: its `SSL_get_certificate` crashed there.
+
+### Trust
+
+Trust is stock 10.6's: 0.9.8's own check against the caller's store — what
+`SSL_CTX_load_verify_locations` loaded, or what the caller added — and then, only if that check
+failed for want of an issuer (errors 2, 19 and 20) and `OPENSSL_X509_TEA_DISABLE` is not set,
+Apple's Trust Evaluation Agent, which asks the keychain. The bridge makes 0.9.8y's
+`X509_verify_cert` step by step (`check098`), on 0.9.8's own objects and with 0.9.8's own
+functions wherever 0.9.8 has one: the chain built as 0.9.8 builds it, then
+`check_chain_extensions`, `check_trust`, and `internal_verify`'s signatures and dates. The
+caller's verify callback is called as stock calls it, on a genuine 0.9.8 `X509_STORE_CTX`, and
+`SSL_get_verify_result` says what stock's would. Under `SSL_VERIFY_PEER` a refused chain fails
+the handshake; under `SSL_VERIFY_NONE` (`curl -k`) the result is still reported, never
+`X509_V_OK` unchecked. The keychain step is SecTrust with the system's anchors, given what
+Apple's `X509_verify_cert` gives its agent: the leaf and the chain the server sent, pruned to
+the verify depth. What the agent builds from that is not bounded by the depth: with an
+intermediate in the keychain, a leaf pruned to itself at depth 1 or 0 passes through a chain of
+three, on stock and here alike. No host name goes into it: 0.9.8 checks none, and its
+callers check their own (curl does).
+
+The one step 0.9.8 cannot make is the signature check for the ECDSA and SHA-2 signatures most
+of the web now sends. The engine's OpenSSL 3.5 makes it, link by link, on each certificate's
+DER (`sig_error`), and nothing else — not the dates, not the keychain — has a say in it.
+
+What the bridge does not take on is stepped aside before the first byte: an application verify
+callback (`SSL_CTX_set_cert_verify_callback`), a purpose or trust other than SSL server's,
+verify flags such as CRL checks, a fixed time, policy checks or proxy certificates, a store
+with verification functions of its own, and an `SSL`, `X509_STORE_CTX` or `X509` not laid out
+as 0.9.8y's, which is checked once at run time against 0.9.8's own accessors.
+
+Measured against stock with the same keychain, on 10.6.8 and 10.9.5 in both architectures, over
+fixtures for expired, wrong-name, self-signed, untrusted, rejected and client-only roots, bad
+signatures, critical extensions, path lengths and proxy certificates, the bridge's exits,
+callback traces and verify results are stock's. A leaf sent alone is among them: its missing
+issuer is 0.9.8's 20, so the keychain is asked, and a leaf whose root only the keychain trusts
+passes on both. Two differences are deliberate:
+
+- **Wider signature algorithms.** RSA-PSS, ECDSA with SHA-2 and Ed25519 verify where stock
+  fails the link with 7. That is the point of the bridge.
+- **Every link is verified every time.** 0.9.8 skips a link it verified before in the same
+  `X509` (its `valid` flag); the bridge reads no such flag. Stricter, never weaker.
 
 ## Platform notes
 

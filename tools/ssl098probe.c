@@ -8,7 +8,7 @@
 //   ssl35probe     against the build's own OpenSSL 3.5, statically, which they must never touch
 //
 //   ssl098probe [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-N | -F] [-H] [-E] [-S] [-b bufsize]
-//               [-T] [-G] [-h] URL [URL...]
+//               [-v | -V | -O | -W] [-A] [-X] [-Y] [-P] [-D depth] [-T] [-G] [-h] URL [URL...]
 //     -n  non-blocking socket: the handshake and I/O wait out SSL_ERROR_WANT_READ/WRITE
 //     -k  SSL_VERIFY_NONE; by default SSL_VERIFY_PEER, against -C or the default verify paths
 //     -C  a CA file, through SSL_CTX_load_verify_locations
@@ -25,6 +25,19 @@
 //         failed load does in real programs; SSL_connect clears the queue, so nothing changes
 //     -S  SSL_set_fd again, with the same descriptor, once the handshake is done: the same socket
 //     -b  the SSL_read buffer size (default 16384)
+//     -v  a verify callback (SSL_CTX_set_verify) that prints each call -- depth, preverify_ok,
+//         error, the chain's length, the certificate's subject, whether the SSL is found through
+//         the X509_STORE_CTX's ex_data -- and returns preverify_ok, as most callers' do
+//     -V  as -v, but rejecting depth 0 whatever preverify_ok says: SSL_connect must then fail
+//     -O  as -v, but at depth 0 overriding errors 10, 18 and 20 (preverify_ok 0, returns 1), then
+//         rejecting depth 0 on its preverify_ok 1 call -- which 0.9.8 makes after an overridden
+//         error, the error still set: the order of calls and errors is the check's own
+//     -W  as -v, but returning 1 to every call: every error 0.9.8's check finds, in its order
+//     -A  an application verify callback (SSL_CTX_set_cert_verify_callback) that runs
+//         X509_verify_cert itself; -X  CRL checking on the context's store (X509_STORE_set_flags);
+//     -Y  CRL checking on each SSL's own X509_VERIFY_PARAM, written directly as 0.9.8 callers do;
+//     -P  SSL_CTX_set_purpose to SSL client, which a server's certificate fails;
+//     -D  SSL_CTX_set_verify_depth
 //     -T  SSL_set_connect_state before each SSL_connect, as curl and Python do
 //     -G  the generic SSLv23_method, which both connects and accepts, and no SSL_set_connect_state:
 //         each SSL starts as a server's until SSL_connect makes it a client's, as Ruby 1.8's do
@@ -32,14 +45,17 @@
 //         on one given no role, which 0.9.8 refuses ("connection type not set")
 //
 // Each request prints its status line, body bytes, the body's sha256, SSL_get_version, the
-// cipher, the peer's subject, SSL_get_verify_result, and how the stream ended: the last
-// SSL_read's return value and SSL_get_error (6 is a close_notify, 5 with rv 0 a bare hang-up).
+// cipher, the peer's subject and notBefore (through X509_get_subject_name and X509_get_notBefore),
+// the length of SSL_get_peer_cert_chain, SSL_get_verify_result, and how the stream ended: the last
+// SSL_read's return value and SSL_get_error (6 is a close_notify, 5 with rv 0 a bare hang-up). A
+// handshake that fails prints "failed: verify: <SSL_get_verify_result>".
 // Exits 0 only when every request was answered 2xx or 3xx.
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <openssl/pem.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -55,6 +71,7 @@
 
 #define LEGACY_API (OPENSSL_VERSION_NUMBER < 0x10100000L)
 
+static int opt_verifycb, opt_appverify, opt_crlcheck, opt_sslflags, opt_purpose, opt_depth = -1;
 static int opt_nonblock, opt_insecure, opt_noclear, opt_biofree, opt_rehandshake, opt_staleerr, opt_resetfd, opt_threads = 1, opt_repeats = 1, opt_bufsize = 16384;
 static int opt_connstate, opt_generic, opt_dohandshake;
 static const char *opt_cafile;
@@ -107,6 +124,29 @@ static int again(SSL *ssl, int fd, int rv, int *err) {
     return 1;
 }
 
+// -v, -V, -O and -W. Prints one line per call, in the order 0.9.8 makes them (deepest certificate first).
+static int verify_cb(int ok, X509_STORE_CTX *c) {
+    X509 *x = X509_STORE_CTX_get_current_cert(c);
+    int depth = X509_STORE_CTX_get_error_depth(c), err = X509_STORE_CTX_get_error(c);
+    STACK_OF(X509) *chain = X509_STORE_CTX_get_chain(c);
+    SSL *s = (SSL *)X509_STORE_CTX_get_ex_data(c, SSL_get_ex_data_X509_STORE_CTX_idx());
+    char subject[256] = "(none)";
+    if (x) X509_NAME_oneline(X509_get_subject_name(x), subject, sizeof subject);
+    pthread_mutex_lock(&out_lock);
+    printf("cb: depth=%d ok=%d err=%d chain=%d ssl=%s %s\n", depth, ok, err, chain ? sk_X509_num(chain) : -1,
+           s && SSL_get_app_data(s) == (void *)s ? "found" : "missing", subject);
+    pthread_mutex_unlock(&out_lock);
+    if (opt_verifycb == 2 && depth == 0) return 0;
+    if (opt_verifycb == 4) return 1;
+    if (opt_verifycb == 3 && depth == 0)
+        return ok ? 0 : err == X509_V_ERR_CERT_HAS_EXPIRED || err == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT ||
+                        err == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+    return ok;
+}
+
+// -A: the application takes the whole check on itself, as SSL_CTX_set_cert_verify_callback allows.
+static int app_verify(X509_STORE_CTX *c, void *arg) { (void)arg; return X509_verify_cert(c); }
+
 static void report_error(const char *what, int err) {
     unsigned long e = ERR_get_error();
     char buf[256] = "";
@@ -118,6 +158,13 @@ static int request(SSL *ssl, const struct url *u, int tag) {
     int fd = dial(u), err = 0, rv, ok = 0;
     if (fd < 0) { fprintf(stderr, "connect %s:%s failed\n", u->host, u->port); return 0; }
     SSL_set_fd(ssl, fd);
+    SSL_set_app_data(ssl, ssl);
+    // The SSL's own X509_VERIFY_PARAM, which 0.9.8 has no setter for: callers write it directly.
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    if (opt_sslflags) X509_VERIFY_PARAM_set_flags(ssl->param, X509_V_FLAG_CRL_CHECK);
+#else
+    if (opt_sslflags) X509_VERIFY_PARAM_set_flags(SSL_get0_param(ssl), X509_V_FLAG_CRL_CHECK);
+#endif
 #ifdef SSL_CTRL_SET_TLSEXT_HOSTNAME
     struct in_addr a4; struct in6_addr a6;
     if (inet_pton(AF_INET, u->host, &a4) != 1 && inet_pton(AF_INET6, u->host, &a6) != 1)
@@ -132,7 +179,14 @@ static int request(SSL *ssl, const struct url *u, int tag) {
     }
     if (opt_connstate) SSL_set_connect_state(ssl);
     while ((rv = opt_dohandshake ? SSL_do_handshake(ssl) : SSL_connect(ssl)) <= 0)
-        if (!again(ssl, fd, rv, &err)) { report_error(opt_dohandshake ? "SSL_do_handshake" : "SSL_connect", err); goto out; }
+        if (!again(ssl, fd, rv, &err)) {
+            long vr = SSL_get_verify_result(ssl);
+            report_error(opt_dohandshake ? "SSL_do_handshake" : "SSL_connect", err);
+            pthread_mutex_lock(&out_lock);
+            printf("failed: verify: %ld %s\n", vr, X509_verify_cert_error_string(vr));
+            pthread_mutex_unlock(&out_lock);
+            goto out;
+        }
     if (opt_resetfd && !SSL_set_fd(ssl, fd)) { report_error("SSL_set_fd", 0); goto out; }
     if (opt_rehandshake)
         while ((rv = SSL_do_handshake(ssl)) <= 0)
@@ -194,17 +248,27 @@ static int request(SSL *ssl, const struct url *u, int tag) {
 
     long vr = SSL_get_verify_result(ssl);
     X509 *peer = SSL_get_peer_certificate(ssl);
-    char subject[256] = "(none)";
-    if (peer) { X509_NAME_oneline(X509_get_subject_name(peer), subject, sizeof subject); X509_free(peer); }
+    char subject[256] = "(none)", notbefore[64] = "(none)";
+    if (peer) {
+        X509_NAME_oneline(X509_get_subject_name(peer), subject, sizeof subject);
+        BIO *mb = BIO_new(BIO_s_mem());
+        if (mb && ASN1_TIME_print(mb, X509_get_notBefore(peer))) {
+            int n = BIO_read(mb, notbefore, sizeof notbefore - 1);
+            notbefore[n > 0 ? n : 0] = 0;
+        }
+        if (mb) BIO_free(mb);
+        X509_free(peer);
+    }
+    STACK_OF(X509) *pchain = SSL_get_peer_cert_chain(ssl);
     const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
     pthread_mutex_lock(&out_lock);
     char pre[16] = "";
     if (opt_threads > 1 || opt_repeats > 1) snprintf(pre, sizeof pre, "[%d] ", tag);
-    printf("%sstatus: %s\n%sbytes: %ld\n%ssha256: %s\n%sversion: %s\n%scipher: %s\n%speer: %s\n%sverify: %ld %s\n"
-           "%send: rv=%d err=%d\n",
+    printf("%sstatus: %s\n%sbytes: %ld\n%ssha256: %s\n%sversion: %s\n%scipher: %s\n%speer: %s\n%snotbefore: %s\n"
+           "%schain: %d\n%sverify: %ld %s\n%send: rv=%d err=%d\n",
            pre, status, pre, body < 0 ? 0 : body, pre, hex, pre, SSL_get_version(ssl),
-           pre, cipher ? SSL_CIPHER_get_name(cipher) : "(none)", pre, subject,
-           pre, vr, X509_verify_cert_error_string(vr), pre, end_rv, end_err);
+           pre, cipher ? SSL_CIPHER_get_name(cipher) : "(none)", pre, subject, pre, notbefore,
+           pre, pchain ? sk_X509_num(pchain) : -1, pre, vr, X509_verify_cert_error_string(vr), pre, end_rv, end_err);
     pthread_mutex_unlock(&out_lock);
 
     while ((rv = SSL_shutdown(ssl)) < 0)
@@ -252,7 +316,7 @@ static unsigned long id_cb(void) { return (unsigned long)pthread_self(); }
 
 int main(int argc, char **argv) {
     int c;
-    while ((c = getopt(argc, argv, "nkC:j:r:NFHESb:TGh")) != -1) {
+    while ((c = getopt(argc, argv, "nkC:j:r:NFHESb:vVOWAXYPD:TGh")) != -1) {
         switch (c) {
         case 'n': opt_nonblock = 1; break;
         case 'k': opt_insecure = 1; break;
@@ -265,6 +329,15 @@ int main(int argc, char **argv) {
         case 'E': opt_staleerr = 1; break;
         case 'S': opt_resetfd = 1; break;
         case 'b': opt_bufsize = atoi(optarg); break;
+        case 'v': opt_verifycb = 1; break;
+        case 'V': opt_verifycb = 2; break;
+        case 'O': opt_verifycb = 3; break;
+        case 'W': opt_verifycb = 4; break;
+        case 'A': opt_appverify = 1; break;
+        case 'X': opt_crlcheck = 1; break;
+        case 'Y': opt_sslflags = 1; break;
+        case 'P': opt_purpose = 1; break;
+        case 'D': opt_depth = atoi(optarg); break;
         case 'T': opt_connstate = 1; break;
         case 'G': opt_generic = 1; break;
         case 'h': opt_dohandshake = 1; break;
@@ -275,7 +348,7 @@ int main(int argc, char **argv) {
     if (nurls < 1 || opt_threads < 1 || opt_repeats < 1 || opt_bufsize < 1) {
     usage:
         fprintf(stderr, "usage: %s [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-N | -F] [-H] [-E] [-S] [-b bufsize]"
-                " [-T] [-G] [-h] URL [URL...]\n", argv[0]);
+                " [-v | -V | -O | -W] [-A] [-X] [-Y] [-P] [-D depth] [-T] [-G] [-h] URL [URL...]\n", argv[0]);
         return 2;
     }
 
@@ -293,7 +366,11 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (!opt_cafile) SSL_CTX_set_default_verify_paths(ctx);
-    SSL_CTX_set_verify(ctx, opt_insecure ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_verify(ctx, opt_insecure ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, opt_verifycb ? verify_cb : NULL);
+    if (opt_appverify) SSL_CTX_set_cert_verify_callback(ctx, app_verify, NULL);
+    if (opt_crlcheck) X509_STORE_set_flags(SSL_CTX_get_cert_store(ctx), X509_V_FLAG_CRL_CHECK);
+    if (opt_purpose) SSL_CTX_set_purpose(ctx, X509_PURPOSE_SSL_CLIENT);
+    if (opt_depth >= 0) SSL_CTX_set_verify_depth(ctx, opt_depth);
 
     // One thread is the main thread, as in most clients; more are threads of their own.
     if (opt_threads == 1) worker((void *)0L);

@@ -68,6 +68,10 @@ typedef struct {
     // what curl's -k does on this platform. Secure Transport then completes the handshake
     // whatever the chain says, and leaves the caller to fetch it with SSLCopyPeerTrust.
     int              noCertVerify;
+    // A layer that decides trust its own way, in place of verify_chain's keychain evaluation:
+    // the OpenSSL 0.9.8 bridge, whose callers bring their own anchors and verify callbacks.
+    // Returns what a certificate verify callback returns, 1 to go on and 0 to fail.
+    int            (*verify)(void *shadow, X509_STORE_CTX *sctx);
     int              approved;
     int              clientBypass;
     // Server support is enabled separately from the existing client path.
@@ -110,6 +114,8 @@ int        ossl_init(Shadow *s);
 void       capture_identity(Shadow *s, CFArrayRef certRefs);
 int        sh_build_trust(Shadow *s, SecTrustRef *trust);
 CFArrayRef sh_cert_array(Shadow *s);
+// kCFTypeArrayCallBacks, looked up once CoreFoundation is loaded; NULL if it cannot be.
+const CFArrayCallBacks *cf_type_array_cb(void);
 void       sh_unblock_write(Shadow *s);
 void       sh_reset_write(Shadow *s);
 int        sh_flush_write(Shadow *s);

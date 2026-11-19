@@ -36,7 +36,7 @@ extern int  tf_flag(const char *name);
 // retain. The racing initialisation is benign: both threads resolve the same address.
 static double tf_now_ms(void);
 
-static const CFArrayCallBacks *cf_type_array_cb(void) {
+const CFArrayCallBacks *cf_type_array_cb(void) {
     static const CFArrayCallBacks *cb = NULL;
     if (!cb) {
         (void)CFArrayGetTypeID();
@@ -655,6 +655,7 @@ static int verify_chain(X509_STORE_CTX *sctx, void *arg) {
     (void)arg;
     SSL *ssl = (SSL *)X509_STORE_CTX_get_ex_data(sctx, SSL_get_ex_data_X509_STORE_CTX_idx());
     Shadow *s = ssl ? (Shadow *)SSL_get_ex_data(ssl, gSslExIdx) : NULL;
+    if (s && s->verify) return s->verify(s, sctx);
     if (s && ((!s->serverSide && s->breakAuth) || s->noCertVerify)) return 1;
     STACK_OF(X509) *chain = X509_STORE_CTX_get0_untrusted(sctx);
     if (!chain || sk_X509_num(chain) < 1) return 0;

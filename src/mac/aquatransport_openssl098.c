@@ -34,8 +34,10 @@
 // since a downgrade an attacker can provoke is a downgrade.
 //
 // Protocol policy is the engine's: TLS 1.2 and 1.3, and 1.0/1.1 only with allow-legacy-tls, as
-// for every Secure Transport connection it carries. A connection that asks for peer verification
-// is left to 0.9.8, whose own check decides its chain; the bridge carries SSL_VERIFY_NONE ones.
+// for every Secure Transport connection it carries. Trust is stock 10.6's -- the caller's own
+// anchors plus the keychain, the caller's verify callback, SSL_get_verify_result -- see "trust,
+// as 0.9.8 decides it" below; under SSL_VERIFY_PEER a chain it refuses fails the handshake with
+// 0.9.8's own "certificate verify failed".
 //
 // CALLING THE ORIGINAL -- as in the Secure Transport hooks, never call a hooked function by
 // name. This file compiles against OpenSSL 3.5, whose SSL_connect is the engine's own, so the
@@ -57,6 +59,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <malloc/malloc.h>
 #include <sys/utsname.h>
 
 static const char *const kSSL098Providers[]    = { "/usr/lib/libssl.0.9.8.dylib", NULL };
@@ -76,8 +79,6 @@ static int             (*o_SSL_shutdown)(ssl098 *);
 static void            (*o_SSL_free)(ssl098 *);
 static int             (*o_SSL_clear)(ssl098 *);
 static long            (*o_SSL_ctrl)(ssl098 *, int, long, void *);
-static void            (*o_SSL_CTX_free)(ssl098_ctx *);
-static int             (*o_SSL_CTX_load_verify_locations)(ssl098_ctx *, const char *, const char *);
 static x509_098       *(*o_SSL_get_peer_certificate)(const ssl098 *);
 static stack098       *(*o_SSL_get_peer_cert_chain)(const ssl098 *);
 static long            (*o_SSL_get_verify_result)(const ssl098 *);
@@ -103,13 +104,74 @@ static info_cb098   (*o_SSL_CTX_sess_get_new_cb)(ssl098_ctx *);
 static info_cb098   (*o_SSL_CTX_sess_get_remove_cb)(ssl098_ctx *);
 static info_cb098   (*o_SSL_CTX_sess_get_get_cb)(ssl098_ctx *);
 static info_cb098   (*o_SSL_CTX_get_client_cert_cb)(ssl098_ctx *);
+static x509_store098 *(*o_SSL_CTX_get_cert_store)(const ssl098_ctx *);
+static verify_cb098 (*o_SSL_get_verify_callback)(const ssl098 *);
+static int          (*o_SSL_get_verify_depth)(const ssl098 *);
+static int          (*o_SSL_get_ex_data_X509_STORE_CTX_idx)(void);
 static const void  *(*o_TLSv1_client_method)(void);
 static ssl098_ctx  *(*o_SSL_CTX_new)(const void *);
+static void         (*o_SSL_CTX_free)(ssl098_ctx *);
 static ssl098      *(*o_SSL_new)(ssl098_ctx *);
+static void         (*o_SSL_set_verify_depth)(ssl098 *, int);
 static void         (*o_SSL_set_connect_state)(ssl098 *);
 static void         (*o_SSL_set_accept_state)(ssl098 *);
+static void         (*o_SSL_CTX_set_cert_verify_callback)(ssl098_ctx *, int (*)(x509_sctx098 *, void *), void *);
 // libcrypto.0.9.8: certificates for the caller, and its error queue.
 static x509_098     *(*o_d2i_X509)(x509_098 **, const unsigned char **, long);
+static int           (*o_i2d_X509)(x509_098 *, unsigned char **);
+static x509_098     *(*o_X509_new)(void);
+static void          (*o_X509_free)(x509_098 *);
+static int           (*o_X509_check_issued)(x509_098 *, x509_098 *);
+static int           (*o_X509_check_trust)(x509_098 *, int, int);
+static int           (*o_X509_check_ca)(x509_098 *);
+static int           (*o_X509_check_purpose)(x509_098 *, int, int);
+static int           (*o_X509_cmp)(const x509_098 *, const x509_098 *);
+static int           (*o_X509_cmp_current_time)(void *);
+static int           (*o_X509_get_ext_count)(x509_098 *);
+static void         *(*o_X509_get_ext)(x509_098 *, int);
+static int           (*o_X509_get_ext_by_NID)(x509_098 *, int, int);
+static void         *(*o_X509_get_ext_d2i)(x509_098 *, int, int *, int *);
+static int           (*o_X509_EXTENSION_get_critical)(void *);
+static int           (*o_X509_supported_extension)(void *);
+static long          (*o_ASN1_INTEGER_get)(void *);
+static void          (*o_BASIC_CONSTRAINTS_free)(void *);
+static void          (*o_PROXY_CERT_INFO_EXTENSION_free)(void *);
+static void         *(*o_X509_get_subject_name)(x509_098 *);
+static void         *(*o_X509_get_issuer_name)(x509_098 *);
+static int           (*o_X509_NAME_cmp)(const void *, const void *);
+static int           (*o_CRYPTO_add_lock)(int *, int, int, const char *, int);
+static int           (*o_X509_STORE_add_cert)(x509_store098 *, x509_098 *);
+static int           (*o_X509_set_notBefore)(x509_098 *, void *);
+static int           (*o_X509_set_notAfter)(x509_098 *, void *);
+static void         *(*o_X509_gmtime_adj)(void *, long);
+static void          (*o_ASN1_TIME_free)(void *);
+static x509_store098 *(*o_X509_STORE_new)(void);
+static void          (*o_X509_STORE_free)(x509_store098 *);
+static x509_sctx098 *(*o_X509_STORE_CTX_new)(void);
+static int           (*o_X509_STORE_CTX_init)(x509_sctx098 *, x509_store098 *, x509_098 *, stack098 *);
+static void          (*o_X509_STORE_CTX_free)(x509_sctx098 *);
+static int           (*o_X509_STORE_CTX_set_default)(x509_sctx098 *, const char *);
+static int           (*o_X509_STORE_CTX_set_ex_data)(x509_sctx098 *, int, void *);
+static void          (*o_X509_STORE_CTX_set_verify_cb)(x509_sctx098 *, verify_cb098);
+static void          (*o_X509_STORE_CTX_set_flags)(x509_sctx098 *, unsigned long);
+static void          (*o_X509_STORE_CTX_set_depth)(x509_sctx098 *, int);
+static int           (*o_X509_STORE_CTX_get_error)(x509_sctx098 *);
+static int           (*o_X509_STORE_CTX_get_error_depth)(x509_sctx098 *);
+static x509_098     *(*o_X509_STORE_CTX_get_current_cert)(x509_sctx098 *);
+static stack098     *(*o_X509_STORE_CTX_get_chain)(x509_sctx098 *);
+static int           (*o_X509_STORE_CTX_get1_issuer)(x509_098 **, x509_sctx098 *, x509_098 *);
+static unsigned long (*o_X509_VERIFY_PARAM_get_flags)(void *);
+static int           (*o_X509_VERIFY_PARAM_get_depth)(const void *);
+static void          (*o_X509_VERIFY_PARAM_set_depth)(void *, int);
+static int           (*o_X509_VERIFY_PARAM_set1)(void *, const void *);
+static stack098     *(*o_sk_new_null)(void);
+static int           (*o_sk_push)(stack098 *, void *);
+static void         *(*o_sk_pop)(stack098 *);
+static int           (*o_sk_num)(const stack098 *);
+static void         *(*o_sk_value)(const stack098 *, int);
+static void         *(*o_sk_delete)(stack098 *, int);
+static void          (*o_sk_free)(stack098 *);
+static void          (*o_sk_pop_free)(stack098 *, void (*)(void *));
 static void          (*o_ERR_put_error)(int, int, int, const char *, int);
 static unsigned long (*o_ERR_peek_error)(void);
 static void          (*o_ERR_clear_error)(void);
@@ -160,13 +222,13 @@ typedef struct Bridge098 {
     int               fd;              // the socket decided on; see same_transport
     int               nonblocking;     // the socket's mode at the handshake, for the log
     char              sni[256];        // the caller's SSL_set_tlsext_host_name, if any
-    char             *cafile, *capath; // its SSL_CTX_load_verify_locations, if any
     int               verify_peer;     // SSL_VERIFY_PEER asked for
+    stack098         *peer;            // the server's chain as 0.9.8 X509s, leaf first
     int               connected;
     int               failed;          // the engine's handshake failed: so does every later call
     int               last_error;      // SSL_get_error for the last call, 0.9.8's numbering
     int               want;            // SSL_want for the last call
-    long              verify_result;   // -1 until known; see my_SSL_get_verify_result
+    long              verify_result;   // -1 until checked; see b098_verify
 } Bridge098;
 
 #define NBUCKETS 64
@@ -200,7 +262,7 @@ static int b098_drop(const void *ssl) {
     pthread_mutex_unlock(&gBridgeLock);
     if (!b) return 0;
     if (b->sh) sh_release(b->sh);
-    free(b->cafile); free(b->capath);
+    if (b->peer) o_sk_pop_free(b->peer, (void (*)(void *))o_X509_free);
     free(b);
     return 1;
 }
@@ -244,35 +306,6 @@ static Bridge098 *bridged(const void *ssl) {
     return b;
 }
 
-// ---- CA locations, per SSL_CTX --------------------------------------------------------------
-//
-// What the caller handed SSL_CTX_load_verify_locations, kept for the connections made on that
-// context. Dropped by the caller's SSL_CTX_free, never later, so an address reused by a new
-// context cannot inherit an old one's anchors.
-typedef struct CaLoc { struct CaLoc *next; const ssl098_ctx *ctx; char *file, *path; } CaLoc;
-static CaLoc *gCaLocs;
-static pthread_mutex_t gCaLock = PTHREAD_MUTEX_INITIALIZER;
-
-static char *dup_or_null(const char *s) { return s ? strdup(s) : NULL; }
-
-// The latest of each that was loaded. Copies into *file and *path, which the caller frees.
-static void caloc_get(const ssl098_ctx *ctx, char **file, char **path) {
-    *file = *path = NULL;
-    pthread_mutex_lock(&gCaLock);
-    for (CaLoc *c = gCaLocs; c; c = c->next)
-        if (c->ctx == ctx) { *file = dup_or_null(c->file); *path = dup_or_null(c->path); break; }
-    pthread_mutex_unlock(&gCaLock);
-}
-
-static void caloc_drop(const ssl098_ctx *ctx) {
-    CaLoc *dead = NULL;
-    pthread_mutex_lock(&gCaLock);
-    for (CaLoc **pp = &gCaLocs; *pp; pp = &(*pp)->next)
-        if ((*pp)->ctx == ctx) { dead = *pp; *pp = dead->next; break; }
-    pthread_mutex_unlock(&gCaLock);
-    if (dead) { free(dead->file); free(dead->path); free(dead); }
-}
-
 // ---- 0.9.8's error queue --------------------------------------------------------------------
 //
 // A caller learns why a call failed from 0.9.8's error queue: curl prints ERR_error_string of
@@ -307,8 +340,15 @@ static pthread_mutex_t gReasonLock = PTHREAD_MUTEX_INITIALIZER;
 
 enum { FN_CONNECT = 1, FN_READ = 2, FN_WRITE = 3, FN_SHUTDOWN = 4 };
 
+// 0.9.8 hands out ex_data index 0 like any other, but SSL_set_app_data writes to it without
+// asking for it (1.1 reserves it for that). Measured: a probe's own SSL_set_app_data was
+// overwritten by the bridge's mark, which had been given 0. So the bridge never keeps 0: a first
+// index is taken without a free callback and left unused -- 0, if 0.9.8 had it to give, which
+// stays the application's -- and the mark's is the next.
 static void register_lib(void) {
+    (void)o_SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
     g_exidx = o_SSL_get_ex_new_index(0, NULL, NULL, NULL, b098_ex_free);
+    if (g_exidx == 0) g_exidx = -1;            // only if the first failed: then nothing is bridged
     g_lib098 = o_ERR_get_next_error_library();
     o_ERR_load_strings(g_lib098, g_libname);
     o_ERR_load_strings(g_lib098, g_funcs);
@@ -400,22 +440,112 @@ static OSStatus b098_sock_write(SSLConnectionRef conn, const void *data, size_t 
     return ST_ClosedAbort;
 }
 
-// ---- deciding -------------------------------------------------------------------------------
+// ---- trust, as 0.9.8 decides it -------------------------------------------------------------
+//
+// Stock 10.6 trusts a server's chain when 0.9.8's own check passes -- the chain reaches a root
+// in the caller's own certificate store (what SSL_CTX_load_verify_locations loaded, file or
+// hashed directory, or what the caller added to the store itself) -- or, when that check has
+// failed for want of an issuer, when Apple's Trust Evaluation Agent finds one in the keychain.
+// OPENSSL_X509_TEA_DISABLE in the environment turns the agent off, and the caller's store is then
+// all there is: measured on 10.6.8, curl --cacert reaches a server under a root trusted only in
+// the System keychain, and with the variable set is refused.
+//
+// The bridge makes that same check, 0.9.8's X509_verify_cert step by step (check098), on 0.9.8's
+// own objects and with 0.9.8's own functions wherever 0.9.8 has one, so that each step decides
+// as stock's does and the caller's verify callback is called as stock calls it:
+//
+//   - The chain is built as 0.9.8 builds it: from the leaf through the certificates the server
+//     sent (X509_check_issued, as its find_issuer), then from the caller's store
+//     (X509_STORE_CTX_get1_issuer), as far as the verify depth allows, holding the same objects
+//     0.9.8's chain would. Where it stops short of a root the store holds, the error is 0.9.8's:
+//     18 a lone self-signed certificate, 19 a self-signed one the server sent atop the chain, 20
+//     or 2 an issuer nowhere to be found.
+//   - The certificates the server sent are checked as check_chain_extensions checks them, in its
+//     order: 34 a critical extension 0.9.8 does not support (X509_supported_extension), 40 a
+//     proxy certificate, 24 or 37 a CA where none should be or none where one should
+//     (X509_check_ca), 26 the wrong purpose (X509_check_purpose), 25 a path length exceeded
+//     (basicConstraints, through X509_get_ext_d2i).
+//   - The last certificate is checked for trust as check_trust does (X509_check_trust, for the
+//     context's trust, SSL server's): 28 if its trust settings reject that use, 27 if they do
+//     not allow it. A root the store holds, trusted or not, is where the check ends either way:
+//     the keychain is never asked about it.
+//   - Then internal_verify, deepest certificate first: its signature under the certificate above
+//     it (6 if that one's key will not decode, 7 if the signature does not verify), its dates
+//     (check_cert_time: 9, 10, 13, 14, by 0.9.8's own X509_cmp_current_time), then the callback
+//     with preverify_ok 1 -- after an error the callback let through, with that error still set,
+//     as 0.9.8 leaves it. A last certificate that is not self-signed gets no call of its own:
+//     there the walk starts one below it, or ends with 21 if there is nothing below.
+//   - The one step 0.9.8's own code cannot make is the signature check: it cannot verify the
+//     ECDSA, or the SHA-2 signatures over ECDSA keys, that most of the web now sends. The engine's
+//     OpenSSL 3.5 makes it, link by link, on the two certificates' own DER (sig_error): the
+//     issuer's key, X509_verify of the subject. Nothing else -- not the dates, the keychain or how
+//     SecTrust would build a chain -- has a say in it. X509_verify is not bound by 3.5's security
+//     levels, so MD5 and SHA-1 signatures verify as they do in 0.9.8; what 3.5 cannot verify at
+//     all (MD2, say) fails with 7. Unlike 0.9.8, every link is verified every time: 0.9.8 skips
+//     one it has verified before in the same X509 object (its valid flag), a store's certificate
+//     included.
+//
+// Then Apple's addition, as its X509_verify_cert has it (x509_vfy_apple.c) and as measured on
+// 10.6.8 and 10.9.5: if that check failed with 2, 19 or 20 and the agent is on, the server's chain
+// is evaluated again against the keychain, its roots and its trust settings (SecTrust with the
+// system's anchors), and trusted if that evaluation trusts it. What the agent is given is pruned
+// to the verify depth (tea_trusts): measured on 10.6.8, 8448's leaf and intermediate under a
+// keychain root pass at depth 2 and fail at 1 and 0, where the intermediate is pruned away -- and
+// pass at 1 and 0 too once that intermediate is in the keychain, through a chain of 3 the agent
+// built (on 10.6.8 and 10.9.5, stock and here alike): what it builds is not bounded. The
+// callback is not called again; the result becomes X509_V_OK. This is the only use of SecTrust. No
+// host name in it: 0.9.8 checks none, and its callers check their own (curl does). The name the
+// handshake sends is the caller's SNI, which 0.9.8 keeps across SSL_clear, so it may not even be
+// this server's.
+//
+// A leaf sent alone is no exception. Its missing issuer is 0.9.8's 20, so the agent is asked, as
+// for any other chain: measured on 10.6.8, a leaf issued by a root only the keychain trusts, sent
+// alone (8463), is trusted by stock and here alike, and one whose intermediate is nowhere (8464) is
+// refused by both. Only a callback that lets the 20 through goes on to 21 (and, before it, 27 from
+// check_trust), and then the agent is not asked, since the check passed.
+//
+// A second, and the point of the bridge: signatures are checked by OpenSSL 3, so algorithms 0.9.8
+// cannot verify -- RSA-PSS, ECDSA with SHA-2, Ed25519 -- verify here, where stock fails the link
+// with 7 (certificate signature failure). A chain today's servers send is checked, not refused for
+// its age. Every other step, and every signature 0.9.8 can verify, is judged as stock would.
+//
+// What the bridge does not take on, it leaves to 0.9.8 before the first byte (b098_decide, through
+// check_differs): an application verify callback (SSL_CTX_set_cert_verify_callback), which
+// replaces the whole check; a purpose or trust other than SSL server's, from the SSL, its context
+// or the store; verify flags other than ignoring critical extensions and reporting policies, among
+// them CRL checks, a fixed check time, policy checks and proxy certificates allowed (the flag, or
+// OPENSSL_ALLOW_PROXY_CERTS); a store with verification functions of its own; and an SSL,
+// X509_STORE_CTX or X509 not laid out as 0.9.8y's.
 
-// The one SSL field the bridge reads that 0.9.8 has no accessor for, handshake_func
-// (SSL098_HANDSHAKE_FUNC_AT), checked once against 0.9.8 itself on an SSL of our own. A mismatch
-// leaves every connection to 0.9.8.
+// The SSL and X509_STORE_CTX layout (sctx098_fields, SSL098_*_AT), checked once against 0.9.8's
+// accessors on objects of our own; and what a fresh store puts in an X509_STORE_CTX, set up for
+// an SSL server as ssl_verify_cert_chain sets it up, which a caller's must match.
 static pthread_once_t g_layout_once = PTHREAD_ONCE_INIT;
 static int g_layout_ok = 0;
+static sctx098_fields g_sctx_fresh;
+static param098_fields g_param_fresh;
 
 static void *field_at(const void *base, size_t off) { return *(void *const *)((const char *)base + off); }
 
+static int layout_probe_cb(int ok, x509_sctx098 *c) { (void)c; return ok; }
+static int layout_probe_app(x509_sctx098 *c, void *arg) { (void)c; (void)arg; return 0; }
+
+// The SSL fields: a context and an SSL of our own, each field set through 0.9.8 and read back
+// where the bridge reads it. Before reading through the param pointer, malloc_size makes sure it
+// is a heap block of at least the size the bridge reads: a wrong offset is caught, not followed.
 static int ssl098_layout_check(void) {
     const void *meth = o_TLSv1_client_method();
     ssl098_ctx *sc = meth ? o_SSL_CTX_new(meth) : NULL;
     ssl098 *ss = sc ? o_SSL_new(sc) : NULL;
-    int ok = ss != NULL;
+    int ok = ss && field_at(sc, SSL098_CTX_CERT_STORE_AT) == o_SSL_CTX_get_cert_store(sc) &&
+             field_at(sc, SSL098_CTX_APP_VERIFY_AT) == NULL;
     if (ok) {
+        o_SSL_CTX_set_cert_verify_callback(sc, layout_probe_app, NULL);
+        ok = field_at(sc, SSL098_CTX_APP_VERIFY_AT) == (void *)layout_probe_app;
+        o_SSL_set_verify_depth(ss, 7);
+        void *p = field_at(ss, SSL098_PARAM_AT);
+        ok = ok && p && malloc_size(p) >= sizeof(param098_fields) && ((param098_fields *)p)->depth == 7 &&
+             o_X509_VERIFY_PARAM_get_depth(p) == 7 && o_SSL_get_verify_depth(ss) == 7;
         // handshake_func: NULL on a new SSL, set by SSL_set_connect_state, and set to something
         // else by SSL_set_accept_state (a client method's ssl_accept is ssl_undefined_function).
         void *none = field_at(ss, SSL098_HANDSHAKE_FUNC_AT), *conn, *acc;
@@ -423,22 +553,597 @@ static int ssl098_layout_check(void) {
         conn = field_at(ss, SSL098_HANDSHAKE_FUNC_AT);
         o_SSL_set_accept_state(ss);
         acc = field_at(ss, SSL098_HANDSHAKE_FUNC_AT);
-        ok = !none && conn && acc && conn != acc;
+        ok = ok && !none && conn && acc && conn != acc;
     }
     if (ss) o_SSL_free(ss);
     if (sc) o_SSL_CTX_free(sc);
     return ok;
 }
 
+// The X509_STORE_CTX fields, on a context initialised on a store of our own. Each is checked
+// through 0.9.8's accessor where it has one, set through one where it is set, or found where
+// X509_STORE_CTX_init leaves it. current_issuer has neither accessor nor setter: it and
+// current_crl are the two pointers between current_cert and ex_data, both checked here, both
+// NULL after init; the bridge writes current_issuer only while it calls the callback, and clears
+// it again before the context is freed.
+static int sctx098_layout_check(void) {
+    x509_store098 *st = o_X509_STORE_new();
+    x509_098 *x = o_X509_new();
+    stack098 *sk = o_sk_new_null();
+    x509_sctx098 *c = o_X509_STORE_CTX_new();
+    sctx098_fields *f = (sctx098_fields *)c;
+    int inited = st && x && sk && c && o_X509_STORE_CTX_init(c, st, x, sk) == 1;
+    int ok = inited && f->ctx == st && f->cert == x && f->untrusted == sk && f->param && !f->chain &&
+             !f->current_cert && !f->current_issuer && !f->current_crl;
+    if (ok) {
+        param098_fields *p = (param098_fields *)f->param;
+        g_sctx_fresh = *f;
+        o_X509_STORE_CTX_set_default(c, "ssl_server");
+        g_param_fresh = *p;
+        ok = p->flags == o_X509_VERIFY_PARAM_get_flags(f->param) &&
+             p->depth == o_X509_VERIFY_PARAM_get_depth(f->param);
+        o_X509_VERIFY_PARAM_set_depth(f->param, 5);
+        o_X509_STORE_CTX_set_flags(c, X509098_V_FLAG_CHECK_SS_SIGNATURE);
+        o_X509_STORE_CTX_set_verify_cb(c, layout_probe_cb);
+        ok = ok && p->depth == 5 && (p->flags & X509098_V_FLAG_CHECK_SS_SIGNATURE) &&
+             f->verify_cb == layout_probe_cb;
+        f->error_depth = 7; f->error = 42; f->current_cert = x; f->chain = sk;
+        ok = ok && o_X509_STORE_CTX_get_error_depth(c) == 7 && o_X509_STORE_CTX_get_error(c) == 42 &&
+             o_X509_STORE_CTX_get_current_cert(c) == x && o_X509_STORE_CTX_get_chain(c) == sk;
+        f->error_depth = 0; f->error = 0; f->current_cert = NULL; f->chain = NULL;
+        int idx = o_SSL_get_ex_data_X509_STORE_CTX_idx();
+        ok = ok && idx >= 0 && o_X509_STORE_CTX_set_ex_data(c, idx, (void *)layout_probe_cb) == 1 &&
+             f->ex_data_sk && o_sk_num(f->ex_data_sk) > idx && o_sk_value(f->ex_data_sk, idx) == (void *)layout_probe_cb;
+    }
+    // 0.9.8y's X509_STORE_CTX_init frees the context itself when it fails for want of memory for
+    // its ex_data, so one whose init failed is never freed here: it may already be gone. (Its
+    // other failure, no memory for a param, leaves it allocated; that is leaked, once.)
+    if (c && (inited || !(st && x && sk))) o_X509_STORE_CTX_free(c);
+    if (sk) o_sk_free(sk);
+    if (x) o_X509_free(x);
+    if (st) o_X509_STORE_free(st);
+    return ok;
+}
+
+static void *x098_time(x509_098 *x, int after);
+
+// The X509 fields (X509098_*_AT), on a certificate of our own: its reference count as a store
+// counts the reference it takes (X509_STORE_add_cert), and its dates as X509_set_notBefore and
+// X509_set_notAfter set them -- one in the future, one in the past, so neither can pass for the
+// other. malloc_size guards each pointer before it is followed, as above.
+static int x509_layout_check(void) {
+    x509_store098 *st = o_X509_STORE_new();
+    x509_098 *x = o_X509_new();
+    void *later = o_X509_gmtime_adj(NULL, 86400), *earlier = o_X509_gmtime_adj(NULL, -86400);
+    int *refs = x ? (int *)((char *)x + X509098_REFERENCES_AT) : NULL;
+    int ok = st && x && later && earlier && *refs == 1 && o_X509_STORE_add_cert(st, x) == 1 && *refs == 2 &&
+             o_X509_set_notBefore(x, later) == 1 && o_X509_set_notAfter(x, earlier) == 1;
+    void *cinf = ok ? field_at(x, X509098_CERT_INFO_AT) : NULL;
+    void *val = cinf && malloc_size(cinf) >= X509098_CINF_VALIDITY_AT + sizeof(void *)
+              ? field_at(cinf, X509098_CINF_VALIDITY_AT) : NULL;
+    ok = ok && val && malloc_size(val) >= 2 * sizeof(void *) && x098_time(x, 0) && x098_time(x, 1) &&
+         o_X509_cmp_current_time(x098_time(x, 0)) > 0 && o_X509_cmp_current_time(x098_time(x, 1)) < 0;
+    if (st) o_X509_STORE_free(st);
+    if (x) o_X509_free(x);
+    if (later) o_ASN1_TIME_free(later);
+    if (earlier) o_ASN1_TIME_free(earlier);
+    return ok;
+}
+
 static void layout098_check(void) {
-    g_layout_ok = ssl098_layout_check();
-    if (!g_layout_ok) tf_log("openssl098: SSL is not laid out as 0.9.8y's; every connection stays on 0.9.8");
+    g_layout_ok = sctx098_layout_check() && ssl098_layout_check() && x509_layout_check();
+    if (!g_layout_ok) tf_log("openssl098: SSL, X509_STORE_CTX or X509 is not laid out as 0.9.8y's; every connection stays on 0.9.8");
 }
 
 static int layout098_ok(void) {
     pthread_once(&g_layout_once, layout098_check);
     return g_layout_ok;
 }
+
+// The context set up as ssl_verify_cert_chain sets it up, in its order: the SSL's verify depth,
+// the SSL in its ex_data, an SSL server's defaults, then the SSL's own parameters over them.
+static void setup_as_ssl(x509_sctx098 *c, ssl098 *ssl) {
+    int depth = o_SSL_get_verify_depth(ssl);
+    if (depth >= 0) o_X509_STORE_CTX_set_depth(c, depth);
+    o_X509_STORE_CTX_set_ex_data(c, o_SSL_get_ex_data_X509_STORE_CTX_idx(), ssl);
+    o_X509_STORE_CTX_set_default(c, "ssl_server");
+    o_X509_VERIFY_PARAM_set1(((sctx098_fields *)c)->param, field_at(ssl, SSL098_PARAM_AT));
+}
+
+// Set once an X509_STORE_CTX_init has failed, which 0.9.8y does only for want of memory: it may
+// then have freed the context itself, or not (sctx098_layout_check), so the bridge never frees
+// one whose init failed -- and, so that what it may leak is leaked once, never tries again.
+static int g_init_failed = 0;
+
+// NULL when 0.9.8 would check this SSL's chains as the bridge does; else why not. Its parameters
+// are the ones 0.9.8 would verify with: the store's, an SSL server's defaults, then the SSL's own
+// (which SSL_new copied from its context's; 0.9.8 reads the SSL's alone).
+static const char *check_differs(ssl098 *ssl, ssl098_ctx *ctx) {
+    if (field_at(ctx, SSL098_CTX_APP_VERIFY_AT)) return "application verify callback";
+    if (getenv("OPENSSL_ALLOW_PROXY_CERTS")) return "proxy certificates allowed";
+    if (g_init_failed) return "an X509_STORE_CTX failed to initialise before";
+    x509_store098 *st = o_SSL_CTX_get_cert_store(ctx);
+    if (!st) return "no certificate store";
+    x509_sctx098 *c = o_X509_STORE_CTX_new();
+    if (!c) return "out of memory";
+    if (o_X509_STORE_CTX_init(c, st, NULL, NULL) != 1) { g_init_failed = 1; return "certificate store unusable"; }
+    const char *why = NULL;
+    sctx098_fields *f = (sctx098_fields *)c, *g = &g_sctx_fresh;
+    if (f->verify != g->verify || f->get_issuer != g->get_issuer || f->check_issued != g->check_issued ||
+        f->check_revocation != g->check_revocation || f->get_crl != g->get_crl ||
+        f->check_crl != g->check_crl || f->cert_crl != g->cert_crl ||
+        f->check_policy != g->check_policy || f->cleanup != g->cleanup)
+        why = "a store that verifies its own way";
+    else {
+        setup_as_ssl(c, ssl);
+        const param098_fields *p = (const param098_fields *)f->param;
+        // Flags check098 carries: ignoring unhandled critical extensions, as check_chain_extensions
+        // does, and reporting policies, which only matters to the policy check none of these
+        // makes. Any other -- CRL checks, a fixed check time, policy checks, X509_STRICT, issuer
+        // checks reported to the callback, a self-signed root's own signature checked, proxy
+        // certificates allowed -- would have 0.9.8 refuse, or tell the callback, what the bridge
+        // cannot. (purpose and trust lie between flags and depth, both checked against 0.9.8's
+        // accessors.)
+        unsigned long harmless = g_param_fresh.flags | X509098_V_FLAG_IGNORE_CRITICAL |
+                                 X509098_V_FLAG_NOTIFY_POLICY;
+        if (o_X509_VERIFY_PARAM_get_flags(f->param) & ~harmless) why = "verify flags";
+        else if (p->purpose != g_param_fresh.purpose || p->trust != g_param_fresh.trust)
+            why = "verify purpose or trust";
+    }
+    o_X509_STORE_CTX_free(c);
+    return why;
+}
+
+static int is_self_issued(x509_098 *x) { return o_X509_check_issued(x, x) == X509098_V_OK; }
+
+// A reference to a 0.9.8 X509 for a stack that frees what it holds, as 0.9.8 takes one: the same
+// object, counted once more.
+static x509_098 *x098_up(x509_098 *x) {
+    o_CRYPTO_add_lock((int *)((char *)x + X509098_REFERENCES_AT), 1, CRYPTO098_LOCK_X509, __FILE__, __LINE__);
+    return x;
+}
+
+// A certificate's notBefore (0) or notAfter (1), where X509_get_notBefore and X509_get_notAfter,
+// macros in 0.9.8, find it.
+static void *x098_time(x509_098 *x, int after) {
+    void *val = field_at(field_at(x, X509098_CERT_INFO_AT), X509098_CINF_VALIDITY_AT);
+    return val ? field_at(val, (size_t)after * sizeof(void *)) : NULL;
+}
+
+// A certificate from one side to the other, through DER. NULL when it will not convert.
+static unsigned char *der_of_098(x509_098 *x, int *len) {
+    *len = o_i2d_X509(x, NULL);
+    unsigned char *der = *len > 0 ? (unsigned char *)malloc((size_t)*len) : NULL, *p = der;
+    if (der && o_i2d_X509(x, &p) != *len) { free(der); der = NULL; }
+    return der;
+}
+
+static x509_098 *x098_of_der(const unsigned char *der, long len) {
+    const unsigned char *p = der;
+    return len > 0 ? o_d2i_X509(NULL, &p, len) : NULL;
+}
+
+static x509_098 *x098_of_x509(X509 *x) {
+    unsigned char *der = NULL;
+    int len = i2d_X509(x, &der);
+    x509_098 *y = len > 0 && der ? x098_of_der(der, len) : NULL;
+    OPENSSL_free(der);
+    return y;
+}
+
+static X509 *x509_of_098(x509_098 *x) {
+    int len;
+    unsigned char *der = der_of_098(x, &len);
+    const unsigned char *p = der;
+    X509 *y = der ? d2i_X509(NULL, &p, len) : NULL;
+    free(der);
+    return y;
+}
+
+static SecCertificateRef sec_of_098(x509_098 *x) {
+    int len;
+    unsigned char *der = der_of_098(x, &len);
+    SecCertificateRef sc = NULL;
+    if (der) {
+        CFDataRef d = CFDataCreate(NULL, der, len);
+        if (d) { sc = SecCertificateCreateWithData(NULL, d); CFRelease(d); }
+    }
+    free(der);
+    return sc;
+}
+
+static int add_sec(CFMutableArrayRef a, x509_098 *x) {
+    SecCertificateRef sc = sec_of_098(x);
+    if (!sc) return 0;
+    CFArrayAppendValue(a, sc);
+    CFRelease(sc);
+    return 1;
+}
+
+// internal_verify's signature check of xs under its issuer xi, made by 3.5 on the two
+// certificates' own DER (see "trust, as 0.9.8 decides it"): 0 when it verifies; 0.9.8's error
+// when xi's key will not decode (6) or the signature does not verify (7). Anything that keeps 3.5
+// from verifying it -- an algorithm it lacks, a certificate it will not parse -- is 7, never 0.
+static int sig_error(x509_098 *xs, x509_098 *xi) {
+    ERR_set_mark();
+    X509 *s = x509_of_098(xs), *i = x509_of_098(xi);
+    EVP_PKEY *k = i ? X509_get0_pubkey(i) : NULL;
+    int err = !k ? X509098_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY
+            : s && X509_verify(s, k) == 1 ? X509098_V_OK : X509098_V_ERR_CERT_SIGNATURE_FAILURE;
+    X509_free(s);
+    X509_free(i);
+    ERR_pop_to_mark();
+    return err;
+}
+
+// One SecTrust evaluation of the server's chain, against the system's anchors: the keychain and
+// its trust settings, as TEA asks.
+typedef struct {
+    SecTrustRef        t;
+    SecTrustResultType rr;
+    CFArrayRef         built;       // the chain it built, leaf first
+} Eval;
+
+static void eval_run(Eval *e, CFArrayRef certs) {
+    memset(e, 0, sizeof *e);
+    e->rr = kSecTrustResultInvalid;
+    OSStatus st = -1, est = -1, gst = -1;
+    CSSM_TP_APPLE_EVIDENCE_INFO *ev = NULL;
+    tf_guard_enter();
+    SecPolicyRef pol = SecPolicyCreateSSL(true, NULL);
+    if (pol && (st = SecTrustCreateWithCertificates(certs, pol, &e->t)) == errSecSuccess && e->t) {
+        est = SecTrustEvaluate(e->t, &e->rr);
+        if (!est) gst = SecTrustGetResult(e->t, &e->rr, &e->built, &ev);
+        else e->rr = kSecTrustResultInvalid;
+    }
+    if (pol) CFRelease(pol);
+    tf_guard_leave();
+    if (tf_debug()) tf_log("openssl098: keychain trust create=%d evaluate=%d result=%d chain=%d built=%ld",
+                           (int)st, (int)est, (int)e->rr, (int)gst, e->built ? (long)CFArrayGetCount(e->built) : -1L);
+}
+
+static void eval_done(Eval *e) {
+    if (e->built) CFRelease(e->built);
+    if (e->t) CFRelease(e->t);
+}
+
+// Apple's Trust Evaluation Agent, as stock asks it once 0.9.8's own check has failed for want
+// of an issuer: the server's chain, against the keychain. Apple's X509_verify_cert
+// (x509_vfy_apple.c) hands the agent the leaf and then the certificates the server sent, the leaf
+// among them, pruned to the verify depth -- so the leaf and the next depth - 1 of the chain as
+// sent -- and trusts whatever it trusts, however long the chain it builds (measured: see above).
+// A depth below 0 prunes nothing.
+static int tea_trusts(stack098 *peer, int depth) {
+    const CFArrayCallBacks *cb = cf_type_array_cb();
+    CFMutableArrayRef certs = cb ? CFArrayCreateMutable(NULL, 0, cb) : NULL;
+    int n = o_sk_num(peer), take = depth < 0 || depth > n ? n : depth, trusted = 0;
+    if (take < 1) take = 1;
+    int whole = certs && n > 0;
+    for (int i = 0; whole && i < take; i++) whole = add_sec(certs, (x509_098 *)o_sk_value(peer, i));
+    if (whole) {
+        Eval e;
+        eval_run(&e, certs);
+        trusted = e.rr == kSecTrustResultProceed || e.rr == kSecTrustResultUnspecified;
+        eval_done(&e);
+    }
+    if (certs) CFRelease(certs);
+    return trusted;
+}
+
+// The callback, as 0.9.8 calls it where it finds an error: the error, its depth and certificate
+// set on the context first.
+static int fail_at(x509_sctx098 *c, int err, int depth, x509_098 *x) {
+    sctx098_fields *f = (sctx098_fields *)c;
+    f->error = err;
+    f->error_depth = depth;
+    f->current_cert = x;
+    return f->verify_cb ? f->verify_cb(0, c) : 0;
+}
+
+// check_chain_extensions' reading of a certificate, from 0.9.8's own functions where
+// x509v3_cache_extensions keeps it in fields it has no accessor for: EXFLAG_CRITICAL, a critical
+// extension X509_supported_extension does not know; EXFLAG_PROXY, a proxyCertInfo extension;
+// ex_pathlen, basicConstraints' pathLenConstraint (0 when it is negative or the certificate is no
+// CA, -1 without one).
+static int x098_unhandled_critical(x509_098 *x) {
+    for (int i = 0, n = o_X509_get_ext_count(x); i < n; i++) {
+        void *ex = o_X509_get_ext(x, i);
+        if (ex && o_X509_EXTENSION_get_critical(ex) && !o_X509_supported_extension(ex)) return 1;
+    }
+    return 0;
+}
+
+static long x098_pathlen(x509_098 *x) {
+    basic_constraints098 *bc = (basic_constraints098 *)o_X509_get_ext_d2i(x, NID098_basic_constraints, NULL, NULL);
+    long len = -1;
+    if (bc) {
+        if (bc->pathlen) { len = o_ASN1_INTEGER_get(bc->pathlen); if (len < 0 || !bc->ca) len = 0; }
+        o_BASIC_CONSTRAINTS_free(bc);
+    }
+    return len;
+}
+
+// A proxy certificate's own path length, as x509v3_cache_extensions reads it: -1 when it sets no
+// limit, -2 when the certificate is no proxy (no proxyCertInfo that decodes; one that does not is
+// no proxy to 0.9.8 either).
+static long x098_proxy_pathlen(x509_098 *x) {
+    proxy_cert_info098 *pci = (proxy_cert_info098 *)o_X509_get_ext_d2i(x, NID098_proxyCertInfo, NULL, NULL);
+    if (!pci) return -2;
+    long len = pci->pathlen ? o_ASN1_INTEGER_get(pci->pathlen) : -1;
+    o_PROXY_CERT_INFO_EXTENSION_free(pci);
+    return len;
+}
+
+// EXFLAG_SI: subject and issuer names the same, whatever key signed it.
+static int x098_names_itself(x509_098 *x) {
+    return o_X509_NAME_cmp(o_X509_get_subject_name(x), o_X509_get_issuer_name(x)) == 0;
+}
+
+// 0.9.8y's X509_verify_cert on the server's chain (peer, leaf first; the context's untrusted
+// certificates), through its internal_verify, as described above. The chain it builds becomes
+// the context's (f->chain), holding the same objects 0.9.8's would -- the server's own and the
+// store's, each counted once more -- for the callback to see as it grows. Returns 1 when the
+// check passed, the callback having let through whatever it was told; the context's error is
+// what SSL_get_verify_result will say.
+static int check098(x509_sctx098 *c, stack098 *peer) {
+    sctx098_fields *f = (sctx098_fields *)c;
+    const param098_fields *param = (const param098_fields *)f->param;
+    unsigned long flags = o_X509_VERIFY_PARAM_get_flags(f->param);
+    int depth = o_X509_VERIFY_PARAM_get_depth(f->param);
+    int ok = 0, num = 1, rooted = 0, bad_chain = 0;
+    x509_098 *x, *chain_ss = NULL;
+    stack098 *chain = o_sk_new_null(), *sktmp = o_sk_new_null();
+    if (!chain || !sktmp) goto fail;
+    for (int i = 1; i < o_sk_num(peer); i++)
+        if (!o_sk_push(sktmp, o_sk_value(peer, i))) goto fail;
+    x = (x509_098 *)o_sk_value(peer, 0);
+    if (!o_sk_push(chain, x)) goto fail;
+    x098_up(x);
+    f->chain = chain;                      // the context's now, freed with it as its own chain is
+    chain = NULL;
+    // How many of the chain's certificates came from the server, kept where 0.9.8 keeps it
+    // (ctx->last_untrusted), at every step 0.9.8 sets it, for a callback that reads it.
+    f->last_untrusted = 1;
+
+    // The certificates the server sent, as far as they go.
+    for (;;) {
+        if (depth < num || is_self_issued(x)) break;
+        int k, n = o_sk_num(sktmp);
+        for (k = 0; k < n; k++)
+            if (o_X509_check_issued((x509_098 *)o_sk_value(sktmp, k), x) == X509098_V_OK) break;
+        if (k == n) break;
+        x509_098 *y = (x509_098 *)o_sk_value(sktmp, k);
+        if (!o_sk_push(f->chain, y)) goto fail;
+        x098_up(y);
+        (void)o_sk_delete(sktmp, k);
+        x = y;
+        num++;
+        f->last_untrusted++;
+    }
+
+    // A self-signed certificate last: a lone one must be in the store, exactly; one atop a chain
+    // is set aside, to be put back only if the store has nothing better.
+    if (is_self_issued(x)) {
+        if (num == 1) {
+            x509_098 *xt = NULL;
+            int r = o_X509_STORE_CTX_get1_issuer(&xt, c, x);
+            if (r <= 0 || o_X509_cmp(x, xt)) {
+                if (r == 1) o_X509_free(xt);
+                bad_chain = 1;
+                if (!fail_at(c, X509098_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT, 0, x)) goto done;
+            } else {
+                o_X509_free((x509_098 *)o_sk_pop(f->chain));
+                if (!o_sk_push(f->chain, xt)) { o_X509_free(xt); goto fail; }
+                x = xt;
+                f->last_untrusted = 0;
+            }
+        } else {
+            chain_ss = (x509_098 *)o_sk_pop(f->chain);
+            f->last_untrusted--;
+            num--;
+            x = (x509_098 *)o_sk_value(f->chain, num - 1);
+        }
+    }
+
+    // Then the caller's store.
+    for (;;) {
+        if (depth < num || is_self_issued(x)) break;
+        x509_098 *xt = NULL;
+        int r = o_X509_STORE_CTX_get1_issuer(&xt, c, x);
+        if (r < 0) goto fail;
+        if (r == 0) break;
+        if (!o_sk_push(f->chain, xt)) { o_X509_free(xt); goto fail; }
+        x = xt;
+        num++;
+    }
+
+    if (!is_self_issued(x)) {
+        int err;
+        if (!chain_ss || o_X509_check_issued(chain_ss, x) != X509098_V_OK) {
+            err = f->last_untrusted >= num ? X509098_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+                                        : X509098_V_ERR_UNABLE_TO_GET_ISSUER_CERT;
+        } else {
+            if (!o_sk_push(f->chain, chain_ss)) goto fail;
+            x = chain_ss;                  // the chain's last now, for check_trust too
+            chain_ss = NULL;
+            num++;
+            f->last_untrusted = num;
+            err = X509098_V_ERR_SELF_SIGNED_CERT_IN_CHAIN;
+        }
+        bad_chain = 1;
+        if (!fail_at(c, err, num - 1, x)) goto done;
+    } else {
+        rooted = !bad_chain;               // a root the caller's store holds
+    }
+
+    // check_chain_extensions, over the certificates the server sent, in its order, as
+    // OpenSSL098-35.1 and -52 (0.9.8r, 0.9.8za; the function is the same in both) have it in
+    // crypto/x509/x509_vfy.c, with the flags x509v3_cache_extensions (v3_purp.c) would set: a proxy
+    // is a certificate whose proxyCertInfo decodes, and a self-issued one (subject and issuer names
+    // equal) neither has its path length checked nor counts toward the next's. Proxy certificates
+    // allowed are left to 0.9.8 before the first byte (check_differs), so here one is always
+    // refused; after a callback lets that through, its own path length is checked and the next
+    // must be a proxy or an end entity.
+    for (int i = 0, must_be_ca = -1, plen = 0, proxy_plen = 0; i < f->last_untrusted; i++) {
+        x509_098 *y = (x509_098 *)o_sk_value(f->chain, i);
+        long pcpl = x098_proxy_pathlen(y);
+        int proxy = pcpl != -2, si = x098_names_itself(y);
+        if (!(flags & X509098_V_FLAG_IGNORE_CRITICAL) && x098_unhandled_critical(y) &&
+            !fail_at(c, X509098_V_ERR_UNHANDLED_CRITICAL_EXTENSION, i, y)) goto done;
+        if (proxy && !fail_at(c, X509098_V_ERR_PROXY_CERTIFICATES_NOT_ALLOWED, i, y)) goto done;
+        int r = o_X509_check_ca(y);
+        if ((must_be_ca == 0 && r != 0 && !fail_at(c, X509098_V_ERR_INVALID_NON_CA, i, y)) ||
+            (must_be_ca > 0 && r == 0 && !fail_at(c, X509098_V_ERR_INVALID_CA, i, y))) goto done;
+        if (param->purpose > 0 && o_X509_check_purpose(y, param->purpose, must_be_ca > 0) == 0 &&
+            !fail_at(c, X509098_V_ERR_INVALID_PURPOSE, i, y)) goto done;
+        long pl = x098_pathlen(y);
+        if (i > 1 && !si && pl != -1 && plen > pl + proxy_plen + 1 &&
+            !fail_at(c, X509098_V_ERR_PATH_LENGTH_EXCEEDED, i, y)) goto done;
+        if (!si) plen++;
+        if (proxy) {
+            if (pcpl != -1 && i > pcpl &&
+                !fail_at(c, X509098_V_ERR_PROXY_PATH_LENGTH_EXCEEDED, i, y)) goto done;
+            proxy_plen++;
+            must_be_ca = 0;
+        } else must_be_ca = 1;
+    }
+
+    // check_trust: the last certificate, for the context's trust.
+    if (param->trust > 0) {
+        int r = o_X509_check_trust(x, param->trust, 0);
+        if (r != X509098_TRUST_TRUSTED &&
+            !fail_at(c, r == X509098_TRUST_REJECTED ? X509098_V_ERR_CERT_REJECTED : X509098_V_ERR_CERT_UNTRUSTED,
+                     num - 1, x)) goto done;
+    }
+
+    // internal_verify. A self-signed last certificate's own signature is not checked: 0.9.8 checks
+    // it only under X509_V_FLAG_CHECK_SS_SIGNATURE, which is left to 0.9.8 (check_differs).
+    int n = num - 1;
+    x509_098 *xi = (x509_098 *)o_sk_value(f->chain, n), *xs = xi;
+    f->error_depth = n;
+    if (!is_self_issued(xi)) {
+        if (n <= 0) {
+            f->error = X509098_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE;
+            f->current_cert = xi;
+            ok = f->verify_cb ? f->verify_cb(0, c) : 0;
+            goto done;
+        }
+        xs = (x509_098 *)o_sk_value(f->chain, --n);
+    }
+    for (; n >= 0; n--) {
+        f->error_depth = n;
+        if (xs != xi) {
+            int e = sig_error(xs, xi);
+            if (e && !fail_at(c, e, n, e == X509098_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY ? xi : xs)) goto done;
+        }
+        // check_cert_time, with 0.9.8's own comparison on 0.9.8's own dates.
+        void *nb = x098_time(xs, 0), *na = x098_time(xs, 1);
+        int b = nb ? o_X509_cmp_current_time(nb) : 0;
+        if (b == 0 && !fail_at(c, X509098_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD, n, xs)) goto done;
+        if (b > 0 && !fail_at(c, X509098_V_ERR_CERT_NOT_YET_VALID, n, xs)) goto done;
+        int a = na ? o_X509_cmp_current_time(na) : 0;
+        if (a == 0 && !fail_at(c, X509098_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD, n, xs)) goto done;
+        if (a < 0 && !fail_at(c, X509098_V_ERR_CERT_HAS_EXPIRED, n, xs)) goto done;
+        f->error_depth = n;
+        f->current_issuer = xi;
+        f->current_cert = xs;
+        if (!(f->verify_cb ? f->verify_cb(1, c) : 1)) goto done;
+        if (n > 0) { xi = xs; xs = (x509_098 *)o_sk_value(f->chain, n - 1); }
+    }
+    ok = 1;
+    goto done;
+
+fail:
+    // Out of memory, or a store lookup that failed outright: 0.9.8 fails the check, its error
+    // whatever it was.
+    ok = 0;
+done:
+    if (tf_debug()) tf_log("openssl098: checked chain=%d rooted=%d error=%d %s", f->chain ? o_sk_num(f->chain) : 0,
+                           rooted, f->error, ok ? "passed" : "failed");
+    f->current_issuer = NULL;
+    if (chain_ss) o_X509_free(chain_ss);
+    if (chain) o_sk_free(chain);
+    if (sktmp) o_sk_free(sktmp);
+    return ok;
+}
+
+// The check itself, inside the engine's handshake, where 0.9.8 makes its own (the Shadow's
+// verify, called by verify_chain): a genuine 0.9.8 X509_STORE_CTX on the caller's store, set up
+// as ssl_verify_cert_chain sets it up, checked by check098 and then, as Apple's X509_verify_cert
+// does, by the agent. Returns whether the chain passed; under SSL_VERIFY_NONE the handshake goes
+// on either way (b098_verify).
+static int verify098(Bridge098 *b, STACK_OF(X509) *sent) {
+    ssl098 *ssl = (ssl098 *)b->ssl;
+    // Set once the check is over: a callback that asks meanwhile gets 0.9.8's own answer, as
+    // SSL_new left it, which is what 0.9.8 tells it too.
+    b->verify_result = -1;
+    // Whatever chain an earlier check left goes first, so a conversion that fails below leaves
+    // none: never the last connection's.
+    if (b->peer) { o_sk_pop_free(b->peer, (void (*)(void *))o_X509_free); b->peer = NULL; }
+    long result = X509098_V_ERR_CERT_UNTRUSTED;
+    x509_sctx098 *c = NULL;
+    int pass = 0, inited = 0;
+    stack098 *peer = o_sk_new_null();
+    if (!peer) goto out;
+    for (int i = 0; sent && i < sk_X509_num(sent); i++) {
+        x509_098 *x = x098_of_x509(sk_X509_value(sent, i));
+        if (!x || !o_sk_push(peer, x)) {
+            if (x) o_X509_free(x);
+            o_sk_pop_free(peer, (void (*)(void *))o_X509_free);
+            peer = NULL;
+            goto out;
+        }
+    }
+    b->peer = peer;
+    if (o_sk_num(peer) < 1) goto out;
+    ssl098_ctx *ctx = o_SSL_get_SSL_CTX(ssl);
+    x509_store098 *store = ctx ? o_SSL_CTX_get_cert_store(ctx) : NULL;
+    if (!store) goto out;                 // b098_decide saw one; an SSL moved to another context since
+    c = o_X509_STORE_CTX_new();
+    if (!c) goto out;
+    // A failed init may have freed the context already (see sctx098_layout_check).
+    if (o_X509_STORE_CTX_init(c, store, (x509_098 *)o_sk_value(peer, 0), peer) != 1) { g_init_failed = 1; goto out; }
+    inited = 1;
+    setup_as_ssl(c, ssl);
+    verify_cb098 vcb = o_SSL_get_verify_callback(ssl);
+    if (vcb) o_X509_STORE_CTX_set_verify_cb(c, vcb);
+    sctx098_fields *f = (sctx098_fields *)c;
+    pass = check098(c, peer);
+    int err = f->error;
+    if (!pass && !getenv("OPENSSL_X509_TEA_DISABLE") &&
+        (err == X509098_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY || err == X509098_V_ERR_UNABLE_TO_GET_ISSUER_CERT ||
+         err == X509098_V_ERR_SELF_SIGNED_CERT_IN_CHAIN) &&
+        tea_trusts(peer, o_X509_VERIFY_PARAM_get_depth(f->param))) {
+        pass = 1;
+        f->error = X509098_V_OK;
+        if (tf_debug()) tf_log("openssl098: trusted by the keychain, after 0.9.8's error %d", err);
+    }
+    result = f->error;
+    f->current_cert = NULL;
+out:
+    if (c && inited) o_X509_STORE_CTX_free(c);
+    b->verify_result = result;
+    // As ssl3_get_server_certificate goes on once the chain is checked: 0.9.8's queue is cleared,
+    // the result kept. Whatever the check's own calls left there -- a d2i that failed on an
+    // extension, say -- is gone, and cannot turn a later would-block into SSL_ERROR_SSL. A refused
+    // chain under SSL_VERIFY_PEER fails the handshake instead, as there, and its error follows.
+    if (pass || !b->verify_peer) o_ERR_clear_error();
+    if (tf_debug()) tf_log("openssl098: verified host=%s result=%ld %s", b->sni[0] ? b->sni : "(none)",
+                           result, pass ? "passed" : "refused");
+    return pass;
+}
+
+static int b098_verify(void *shadow, X509_STORE_CTX *sctx) {
+    Bridge098 *b = (Bridge098 *)((Shadow *)shadow)->conn;
+    // Our own calls into 3.5 leave nothing on its queue for the handshake to find.
+    int mark = ERR_set_mark();
+    int pass = verify098(b, X509_STORE_CTX_get0_untrusted(sctx));
+    if (mark) ERR_pop_to_mark();
+    else ERR_clear_error();
+    return b->verify_peer ? pass : 1;
+}
+
+// ---- deciding -------------------------------------------------------------------------------
 
 // Whether the engine would be the first to load CoreFoundation, on a thread where that kills the
 // process. The engine links CoreFoundation and Security lazily, and a 0.9.8 client need not have
@@ -475,14 +1180,11 @@ static int cf_would_load_off_main(void) {
 //   - it presents a client certificate (SSL_get_certificate), or could be asked for one
 //     (SSL_CTX_get_client_cert_cb): the key is in a 0.9.8 EVP_PKEY, which the engine has no way
 //     to sign with, and stock would send the certificate where the engine would send none;
-//   - it asks for peer verification (SSL_VERIFY_PEER): the bridge makes no check of a chain that
-//     decides as 0.9.8's does, so a connection whose chain decides anything stays 0.9.8's. Under
-//     SSL_VERIFY_NONE the handshake goes ahead whatever the chain, as in 0.9.8;
 //   - an info callback is set, on the SSL or its context, or a session callback on the context:
 //     each expects to observe 0.9.8's own handshake and sessions, which do not happen;
+//   - its chain would not be checked as 0.9.8 checks it (see "trust, as 0.9.8 decides it");
 //   - the engine could not start, or would have to load CoreFoundation where it cannot (above);
-//   - the SSL could not be given its ex_data mark, so nothing would reclaim the entry (b098_ex_free);
-//   - the SSL is not laid out as 0.9.8y's (layout098_check).
+//   - the SSL could not be given its ex_data mark, so nothing would reclaim the entry (b098_ex_free).
 //
 // A message callback (SSL_CTX_set_msg_callback, which curl -v and --trace set) is not a reason:
 // it is never called for a bridged connection, which has no 0.9.8 records to show it, and leaving
@@ -511,13 +1213,15 @@ static Bridge098 *b098_decide(ssl098 *ssl, int from_connect) {
              (!from_connect && !(state & SSL098_ST_CONNECT)))
         why = "not the start of a client handshake";
     else if (!layout098_ok())
-        why = "SSL not as 0.9.8y lays it out";
+        why = "SSL, X509_STORE_CTX or X509 not as 0.9.8y lays it out";
     else if (!rb || rb != o_SSL_get_wbio(ssl) || o_BIO_method_type(rb) != BIO098_TYPE_SOCKET || b->fd < 0)
         why = "transport is not a socket";
     else if (o_SSL_get_certificate(ssl) || (ctx && o_SSL_CTX_get_client_cert_cb(ctx)))
         why = "client certificate";
-    else if (o_SSL_get_verify_mode(ssl) & SSL098_VERIFY_PEER)
-        why = "peer verification, which 0.9.8 checks";
+    else if (!ctx)
+        why = "no SSL_CTX";
+    else if ((why = check_differs(ssl, ctx)) != NULL)
+        ;
     else if (o_SSL_get_info_callback(ssl) || (ctx && o_SSL_CTX_get_info_callback(ctx)))
         why = "info callback";
     else if (ctx && (o_SSL_CTX_sess_get_new_cb(ctx) || o_SSL_CTX_sess_get_remove_cb(ctx) ||
@@ -530,7 +1234,6 @@ static Bridge098 *b098_decide(ssl098 *ssl, int from_connect) {
     if (!why) {
         const char *name = o_SSL_get_servername(ssl, SSL098_TLSEXT_NAMETYPE_host_name);
         if (name) strlcpy(b->sni, name, sizeof b->sni);
-        if (ctx) caloc_get(ctx, &b->cafile, &b->capath);
         int fl = fcntl(b->fd, F_GETFL);
         b->nonblocking = fl >= 0 && (fl & O_NONBLOCK);
         b->verify_peer = (o_SSL_get_verify_mode(ssl) & SSL098_VERIFY_PEER) != 0;
@@ -541,10 +1244,8 @@ static Bridge098 *b098_decide(ssl098 *ssl, int from_connect) {
             sh->rf = b098_sock_read;
             sh->wf = b098_sock_write;
             sh->conn = (SSLConnectionRef)b;
-            memcpy(sh->host, b->sni, sizeof sh->host);
-            // SSL_VERIFY_NONE: the handshake completes whatever the chain, as in 0.9.8, and
-            // SSL_get_verify_result still answers for it.
-            sh->noCertVerify = !b->verify_peer;
+            memcpy(sh->host, b->sni, sizeof sh->host);   // sent as SNI; never checked (b098_verify)
+            sh->verify = b098_verify;
             if (ossl_init(sh)) { sh_release(sh); why = "engine could not open a connection"; }
             else {
                 // A caller that asked 0.9.8 for partial writes gets them from the engine too.
@@ -567,9 +1268,8 @@ static Bridge098 *b098_decide(ssl098 *ssl, int from_connect) {
         b->stepped_aside = 1;
         if (tf_debug()) tf_log("openssl098: stepped aside (%s)", why);
     } else if (tf_debug()) {
-        tf_log("openssl098: bridged fd=%d host=%s %s verify=%s%s%s", b->fd, b->sni[0] ? b->sni : "(none)",
-               b->nonblocking ? "non-blocking" : "blocking", b->verify_peer ? "peer" : "none",
-               b->cafile ? " cafile=" : "", b->cafile ? b->cafile : "");
+        tf_log("openssl098: bridged fd=%d host=%s %s verify=%s", b->fd, b->sni[0] ? b->sni : "(none)",
+               b->nonblocking ? "non-blocking" : "blocking", b->verify_peer ? "peer" : "none");
     }
     b098_put(b);
     return b;
@@ -634,7 +1334,6 @@ static int b098_handshake(Bridge098 *b) {
         b->connected = 1;
         b->last_error = SSL098_ERROR_NONE;
         b->want = SSL098_NOTHING;
-        if (b->verify_peer) b->verify_result = X509098_V_OK;   // verified, or it would have failed
         if (tf_debug()) tf_log("openssl098: handshake ok host=%s proto=%s cipher=%s",
                                b->sni[0] ? b->sni : "(none)", SSL_get_version(s->ssl), SSL_get_cipher(s->ssl));
         return 1;
@@ -644,8 +1343,6 @@ static int b098_handshake(Bridge098 *b) {
     int saved = errno;                                   // the transport's, past the log below
     if (b->last_error != SSL098_ERROR_WANT_READ && b->last_error != SSL098_ERROR_WANT_WRITE) {
         b->failed = 1;
-        if (ERR_GET_LIB(oe) == ERR_LIB_SSL && ERR_GET_REASON(oe) == SSL_R_CERTIFICATE_VERIFY_FAILED)
-            b->verify_result = X509098_V_ERR_CERT_UNTRUSTED;
         if (tf_debug()) {
             char why[192] = "";
             if (oe) ERR_error_string_n(oe, why, sizeof why);
@@ -836,50 +1533,25 @@ static long my_SSL_ctrl(ssl098 *s, int cmd, long larg, void *parg) {
     return o_SSL_ctrl(s, cmd, larg, parg);
 }
 
-static void my_SSL_CTX_free(ssl098_ctx *ctx) {
-    if (ssl098_ready()) caloc_drop(ctx);
-    o_SSL_CTX_free(ctx);
-}
-
-static int my_SSL_CTX_load_verify_locations(ssl098_ctx *ctx, const char *file, const char *path) {
-    int ready = ssl098_ready();
-    int r = o_SSL_CTX_load_verify_locations(ctx, file, path);
-    if (r != 1 || !ready || (!file && !path)) return r;
-    pthread_mutex_lock(&gCaLock);
-    CaLoc *c = gCaLocs;
-    while (c && c->ctx != ctx) c = c->next;
-    if (!c && (c = (CaLoc *)calloc(1, sizeof *c))) { c->ctx = ctx; c->next = gCaLocs; gCaLocs = c; }
-    if (c) {
-        if (file) { char *d = strdup(file); if (d) { free(c->file); c->file = d; } }
-        if (path) { char *d = strdup(path); if (d) { free(c->path); c->path = d; } }
-    }
-    pthread_mutex_unlock(&gCaLock);
-    return r;
-}
-
-// A new 0.9.8 X509 the caller owns and frees, as 0.9.8's own returns: the engine's leaf, made
-// from its DER by 0.9.8's d2i_X509.
+// The server's leaf, as 0.9.8 returns it: the very object its chain starts with (and the check's
+// X509_STORE_CTX held), counted once more for the caller to free.
 static x509_098 *my_SSL_get_peer_certificate(const ssl098 *s) {
     Bridge098 *b = bridged(s);
     if (!b) return o_SSL_get_peer_certificate(s);
-    X509 *leaf = b->connected ? SSL_get0_peer_certificate(b->sh->ssl) : NULL;
-    if (!leaf) return NULL;
-    unsigned char *der = NULL;
-    int len = i2d_X509(leaf, &der);
-    x509_098 *x = NULL;
-    if (len > 0 && der) { const unsigned char *p = der; x = o_d2i_X509(NULL, &p, len); }
-    OPENSSL_free(der);
-    return x;
+    if (!b->connected || !b->peer || o_sk_num(b->peer) < 1) return NULL;
+    return x098_up((x509_098 *)o_sk_value(b->peer, 0));
 }
 
+// The server's chain, leaf first, as 0.9.8 gives it on the client side: borrowed, freed with the
+// SSL. Made from the engine's DER when the chain was checked (verify098).
 static stack098 *my_SSL_get_peer_cert_chain(const ssl098 *s) {
-    (void)ssl098_ready();
-    return o_SSL_get_peer_cert_chain(s);
+    Bridge098 *b = bridged(s);
+    if (!b) return o_SSL_get_peer_cert_chain(s);
+    return b->connected ? b->peer : NULL;
 }
 
-// A bridged connection is an SSL_VERIFY_NONE one (b098_decide), whose chain nothing here checks as
-// 0.9.8 would, so once connected it is never reported as good: X509_V_ERR_CERT_UNTRUSTED. Before
-// any handshake, 0.9.8's own answer: X509_V_OK, as SSL_new leaves it.
+// What the check left (verify098). Before any handshake, 0.9.8's own answer: X509_V_OK, as
+// SSL_new leaves it. A connection that finished without a check is never reported as good.
 static long my_SSL_get_verify_result(const ssl098 *s) {
     Bridge098 *b = bridged(s);
     if (!b) return o_SSL_get_verify_result(s);
@@ -932,8 +1604,6 @@ static const struct {
     { "SSL_free",                      (void *)my_SSL_free,                      (void **)&o_SSL_free },
     { "SSL_clear",                     (void *)my_SSL_clear,                     (void **)&o_SSL_clear },
     { "SSL_ctrl",                      (void *)my_SSL_ctrl,                      (void **)&o_SSL_ctrl },
-    { "SSL_CTX_free",                  (void *)my_SSL_CTX_free,                  (void **)&o_SSL_CTX_free },
-    { "SSL_CTX_load_verify_locations", (void *)my_SSL_CTX_load_verify_locations, (void **)&o_SSL_CTX_load_verify_locations },
     { "SSL_get_peer_certificate",      (void *)my_SSL_get_peer_certificate,      (void **)&o_SSL_get_peer_certificate },
     { "SSL_get_peer_cert_chain",       (void *)my_SSL_get_peer_cert_chain,       (void **)&o_SSL_get_peer_cert_chain },
     { "SSL_get_verify_result",         (void *)my_SSL_get_verify_result,         (void **)&o_SSL_get_verify_result },
@@ -965,11 +1635,72 @@ static const struct {
     { kSSL098Providers,    "SSL_CTX_sess_get_remove_cb",  (void **)&o_SSL_CTX_sess_get_remove_cb },
     { kSSL098Providers,    "SSL_CTX_sess_get_get_cb",     (void **)&o_SSL_CTX_sess_get_get_cb },
     { kSSL098Providers,    "SSL_CTX_get_client_cert_cb",  (void **)&o_SSL_CTX_get_client_cert_cb },
+    { kSSL098Providers,    "SSL_CTX_get_cert_store",      (void **)&o_SSL_CTX_get_cert_store },
+    { kSSL098Providers,    "SSL_get_verify_callback",     (void **)&o_SSL_get_verify_callback },
+    { kSSL098Providers,    "SSL_get_verify_depth",        (void **)&o_SSL_get_verify_depth },
+    { kSSL098Providers,    "SSL_get_ex_data_X509_STORE_CTX_idx", (void **)&o_SSL_get_ex_data_X509_STORE_CTX_idx },
     { kSSL098Providers,    "TLSv1_client_method",         (void **)&o_TLSv1_client_method },
     { kSSL098Providers,    "SSL_CTX_new",                 (void **)&o_SSL_CTX_new },
+    { kSSL098Providers,    "SSL_CTX_free",                (void **)&o_SSL_CTX_free },
     { kSSL098Providers,    "SSL_new",                     (void **)&o_SSL_new },
+    { kSSL098Providers,    "SSL_set_verify_depth",        (void **)&o_SSL_set_verify_depth },
+    { kSSL098Providers,    "SSL_CTX_set_cert_verify_callback", (void **)&o_SSL_CTX_set_cert_verify_callback },
     { kCrypto098Providers, "BIO_method_type",             (void **)&o_BIO_method_type },
     { kCrypto098Providers, "d2i_X509",                    (void **)&o_d2i_X509 },
+    { kCrypto098Providers, "i2d_X509",                    (void **)&o_i2d_X509 },
+    { kCrypto098Providers, "X509_new",                    (void **)&o_X509_new },
+    { kCrypto098Providers, "X509_free",                   (void **)&o_X509_free },
+    { kCrypto098Providers, "X509_check_issued",           (void **)&o_X509_check_issued },
+    { kCrypto098Providers, "X509_check_trust",            (void **)&o_X509_check_trust },
+    { kCrypto098Providers, "X509_check_ca",               (void **)&o_X509_check_ca },
+    { kCrypto098Providers, "X509_check_purpose",          (void **)&o_X509_check_purpose },
+    { kCrypto098Providers, "X509_cmp",                    (void **)&o_X509_cmp },
+    { kCrypto098Providers, "X509_cmp_current_time",       (void **)&o_X509_cmp_current_time },
+    { kCrypto098Providers, "X509_get_ext_count",          (void **)&o_X509_get_ext_count },
+    { kCrypto098Providers, "X509_get_ext",                (void **)&o_X509_get_ext },
+    { kCrypto098Providers, "X509_get_ext_by_NID",         (void **)&o_X509_get_ext_by_NID },
+    { kCrypto098Providers, "X509_get_ext_d2i",            (void **)&o_X509_get_ext_d2i },
+    { kCrypto098Providers, "X509_EXTENSION_get_critical", (void **)&o_X509_EXTENSION_get_critical },
+    { kCrypto098Providers, "X509_supported_extension",    (void **)&o_X509_supported_extension },
+    { kCrypto098Providers, "ASN1_INTEGER_get",            (void **)&o_ASN1_INTEGER_get },
+    { kCrypto098Providers, "BASIC_CONSTRAINTS_free",      (void **)&o_BASIC_CONSTRAINTS_free },
+    { kCrypto098Providers, "PROXY_CERT_INFO_EXTENSION_free", (void **)&o_PROXY_CERT_INFO_EXTENSION_free },
+    { kCrypto098Providers, "X509_get_subject_name",       (void **)&o_X509_get_subject_name },
+    { kCrypto098Providers, "X509_get_issuer_name",        (void **)&o_X509_get_issuer_name },
+    { kCrypto098Providers, "X509_NAME_cmp",               (void **)&o_X509_NAME_cmp },
+    { kCrypto098Providers, "CRYPTO_add_lock",             (void **)&o_CRYPTO_add_lock },
+    { kCrypto098Providers, "X509_STORE_add_cert",         (void **)&o_X509_STORE_add_cert },
+    { kCrypto098Providers, "X509_set_notBefore",          (void **)&o_X509_set_notBefore },
+    { kCrypto098Providers, "X509_set_notAfter",           (void **)&o_X509_set_notAfter },
+    { kCrypto098Providers, "X509_gmtime_adj",             (void **)&o_X509_gmtime_adj },
+    { kCrypto098Providers, "ASN1_TIME_free",              (void **)&o_ASN1_TIME_free },
+    { kCrypto098Providers, "X509_STORE_new",              (void **)&o_X509_STORE_new },
+    { kCrypto098Providers, "X509_STORE_free",             (void **)&o_X509_STORE_free },
+    { kCrypto098Providers, "X509_STORE_CTX_new",          (void **)&o_X509_STORE_CTX_new },
+    { kCrypto098Providers, "X509_STORE_CTX_init",         (void **)&o_X509_STORE_CTX_init },
+    { kCrypto098Providers, "X509_STORE_CTX_free",         (void **)&o_X509_STORE_CTX_free },
+    { kCrypto098Providers, "X509_STORE_CTX_set_default",  (void **)&o_X509_STORE_CTX_set_default },
+    { kCrypto098Providers, "X509_STORE_CTX_set_ex_data",  (void **)&o_X509_STORE_CTX_set_ex_data },
+    { kCrypto098Providers, "X509_STORE_CTX_set_verify_cb", (void **)&o_X509_STORE_CTX_set_verify_cb },
+    { kCrypto098Providers, "X509_STORE_CTX_set_flags",    (void **)&o_X509_STORE_CTX_set_flags },
+    { kCrypto098Providers, "X509_STORE_CTX_set_depth",    (void **)&o_X509_STORE_CTX_set_depth },
+    { kCrypto098Providers, "X509_STORE_CTX_get_error",    (void **)&o_X509_STORE_CTX_get_error },
+    { kCrypto098Providers, "X509_STORE_CTX_get_error_depth", (void **)&o_X509_STORE_CTX_get_error_depth },
+    { kCrypto098Providers, "X509_STORE_CTX_get_current_cert", (void **)&o_X509_STORE_CTX_get_current_cert },
+    { kCrypto098Providers, "X509_STORE_CTX_get_chain",    (void **)&o_X509_STORE_CTX_get_chain },
+    { kCrypto098Providers, "X509_STORE_CTX_get1_issuer",  (void **)&o_X509_STORE_CTX_get1_issuer },
+    { kCrypto098Providers, "X509_VERIFY_PARAM_get_flags", (void **)&o_X509_VERIFY_PARAM_get_flags },
+    { kCrypto098Providers, "X509_VERIFY_PARAM_get_depth", (void **)&o_X509_VERIFY_PARAM_get_depth },
+    { kCrypto098Providers, "X509_VERIFY_PARAM_set_depth", (void **)&o_X509_VERIFY_PARAM_set_depth },
+    { kCrypto098Providers, "X509_VERIFY_PARAM_set1",      (void **)&o_X509_VERIFY_PARAM_set1 },
+    { kCrypto098Providers, "sk_new_null",                 (void **)&o_sk_new_null },
+    { kCrypto098Providers, "sk_push",                     (void **)&o_sk_push },
+    { kCrypto098Providers, "sk_pop",                      (void **)&o_sk_pop },
+    { kCrypto098Providers, "sk_num",                      (void **)&o_sk_num },
+    { kCrypto098Providers, "sk_value",                    (void **)&o_sk_value },
+    { kCrypto098Providers, "sk_delete",                   (void **)&o_sk_delete },
+    { kCrypto098Providers, "sk_free",                     (void **)&o_sk_free },
+    { kCrypto098Providers, "sk_pop_free",                 (void **)&o_sk_pop_free },
     { kCrypto098Providers, "ERR_put_error",               (void **)&o_ERR_put_error },
     { kCrypto098Providers, "ERR_peek_error",              (void **)&o_ERR_peek_error },
     { kCrypto098Providers, "ERR_clear_error",             (void **)&o_ERR_clear_error },

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Test suite for the OpenSSL 0.9.8 hooks (src/mac/aquatransport_openssl098.c). Touches no
-# system state: everything runs with DYLD_INSERT_LIBRARIES on individual commands, with its
-# own rule directory, as tools/selftest.sh does.
+# system state, but for one keychain change on 10.6 and 10.9, undone (see below): everything runs with
+# DYLD_INSERT_LIBRARIES on individual commands, with its own rule directory, as tools/selftest.sh
+# does.
 #
 #   tools/tls-fixtures.sh start DIR        # on the machine the guest reaches as FIXTURE_HOST
 #   ./build-macos.sh && FIXTURES=DIR ./tools/openssl098-selftest.sh
@@ -9,9 +10,16 @@
 # FIXTURES is a directory holding the fixtures' ca.pem (default build/fixtures); FIXTURE_HOST is
 # where their servers listen (default 10.0.2.2, a QEMU guest's view of its host).
 #
-# FIXTURES also needs client.pem and client-key.pem for the client-certificate cases. The bridging
-# cases reach github.com, release-assets.githubusercontent.com and downloads.claude.ai, so they
-# need the network and modern roots in the keychain (the installer's Modern Root Certificates).
+# FIXTURES also needs ca2.pem and ca2-int.pem; ca-reject.pem, ca-clientonly.pem, ca-expired.pem
+# and their ca2- counterparts; and client.pem and client-key.pem for the client-certificate cases.
+# The trust cases compare the bridge with stock 0.9.8 (disable-openssl098) wherever stock reaches
+# the server; on 10.6 they expect ca2.pem trusted in the System keychain, as on the test guest,
+# and one group of them (10.6 and 10.9) puts ca2-int.pem in that keychain for its own cases, and
+# on 10.9, where ca2 is not trusted, ca2.pem too, and takes them out again, with sudo -n: the one
+# change to the system this suite makes, and undone.
+# The bridging cases reach github.com, release-assets.githubusercontent.com and downloads.claude.ai,
+# so they need the network and modern roots in the keychain (the installer's Modern Root
+# Certificates).
 # /usr/bin/curl is an OpenSSL 0.9.8 client on 10.6 - 10.8 only, so its cases run there; 10.9's
 # curl is Secure Transport's.
 #
@@ -71,8 +79,8 @@ setup() { # setup <flags...>
 echo "== scope: only Apple's libssl.0.9.8 =="
 for a in x86_64 i386; do
   setup
-  # -k: the bridge carries this one, and these fixtures' CA is in no keychain.
-  check "$a: scope_apple: ssl098probe reaches the hooks" "^exit=0 engine=1 hooks=[1-9]" "$(probe $a ssl098probe -k)"
+  # Verified against probe()'s -C ca.pem: the caller's CA file is an anchor for the bridge too.
+  check "$a: scope_apple: ssl098probe reaches the hooks" "^exit=0 engine=1 hooks=[1-9]" "$(probe $a ssl098probe)"
   check "$a: scope_private: private 0.9.8 copy untouched" "^exit=0 engine=1 hooks=0$" "$(probe $a ssl098private)"
   check "$a: scope_35: static OpenSSL 3.5 untouched" "^exit=0 engine=1 hooks=0$" "$(probe $a ssl35probe)"
 done
@@ -112,19 +120,25 @@ crashes() {
 
 FH="https://$FIXTURE_HOST"
 P="$DIR/build/ssl098probe"
+# PROBE_ARCH=i386 runs the probe's cases under that architecture, through a wrapper that execs it
+# in place, so its pid is still the one the log lines carry.
+if [ -n "${PROBE_ARCH:-}" ]; then
+  printf '#!/bin/sh\nexec arch -%s "%s" "$@"\n' "$PROBE_ARCH" "$P" > "$DIR/build/ssl098probe-$PROBE_ARCH"
+  chmod +x "$DIR/build/ssl098probe-$PROBE_ARCH"
+  P="$DIR/build/ssl098probe-$PROBE_ARCH"
+  echo "== the probe's cases under $PROBE_ARCH =="
+fi
 CURL=(/usr/bin/curl --max-time 60 -sS)
 OSV=$(sw_vers -productVersion 2>/dev/null)
 
 echo "== bridging: the probe, through the engine =="
 setup
-# The bridge carries SSL_VERIFY_NONE connections (-k); one that asks for peer verification is left
-# to 0.9.8, whose own check decides its chain (verify_aside, below).
 for a in x86_64 i386; do
   check "$a: probe_nonblocking: -n github.com" "^exit=0 secs=[0-9]+ bridged=1 " \
-    "$(run nb.$a arch -$a "$P" -k -n https://github.com/)"
+    "$(run nb.$a arch -$a "$P" -n https://github.com/)"
 done
-check "probe_smallbuf: -b 16384" "^exit=0 .* bridged=1 " "$(run big "$P" -k -b 16384 https://github.com/robots.txt)"
-check "probe_smallbuf: -b 7" "^exit=0 .* bridged=1 " "$(run small "$P" -k -b 7 https://github.com/robots.txt)"
+check "probe_smallbuf: -b 16384" "^exit=0 .* bridged=1 " "$(run big "$P" -b 16384 https://github.com/robots.txt)"
+check "probe_smallbuf: -b 7" "^exit=0 .* bridged=1 " "$(run small "$P" -b 7 https://github.com/robots.txt)"
 check "probe_smallbuf: same body, read 7 bytes at a time" "^sha256: [0-9a-f]{64}$" \
   "$(grep '^sha256:' "$CFG/small" | grep -Fx "$(grep '^sha256:' "$CFG/big")")"
 check "zero_return: a close_notify reads as 0, SSL_ERROR_ZERO_RETURN" "^exit=0 .* bridged=1 aside=0 / end: rv=0 err=6$" \
@@ -151,57 +165,375 @@ check "stale_error: a leftover 0.9.8 error, then a non-blocking connect" "^exit=
   "$(run se "$P" -k -n -E "$FH:8441/") / $(grep -v 'GET\|^$' "$CFG/se.err" | head -1)"
 # An SSL freed inside libssl (BIO_f_ssl, BIO_CLOSE), where no hook sees it, and a new one at the
 # same address: nothing of the first connection may reach the second. The allocator puts it there
-# only some of the time, so the case runs until it has (10 tries); every run must pass. 10.9.5's
-# does within a few tries; 10.6.8's was not seen to in 10, so there it is reported, not required.
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+# only some of the time, so the case runs until it has, up to 200 tries, every run held to the
+# same answer; once it has, that run is the one checked. If it never does, the case is skipped
+# (the last run still checked), not passed.
+try=0
+while [ $try -lt 200 ]; do          # 10.6 has no seq(1)
+  try=$((try + 1))
   fa="$(run fa "$P" -k -r 2 -F "$FH:8441/" "$FH:8448/") / $(grep 'peer:' "$CFG/fa" | tr '\n' ' ' | sed 's/ $//')"
   fa="$fa / same=$(grep -c 'same address' "$CFG/fa.err")"
   case "$fa" in *"same=1") break ;; esac
   echo "$fa" | grep -qE '^exit=0 .* bridged=2 aside=0 / ' || break
 done
-case "$OSV" in 10.[678]*) same="[01]" ;; *) same=1 ;; esac
-check "reuse_address: SSL freed inside libssl, new SSL at its address" "^exit=0 .* bridged=2 aside=0 / \\[0\\] peer: .*CN=valid \\[1\\] peer: .*CN=valid2 / same=$same$" "$fa"
+case "$fa" in
+  *"same=1") check "reuse_address: SSL freed inside libssl, new SSL at its address (try $try)" \
+               "^exit=0 .* bridged=2 aside=0 / \\[0\\] peer: .*CN=valid \\[1\\] peer: .*CN=valid2 / same=1$" "$fa" ;;
+  *) check "reuse_address: SSL freed inside libssl, a new SSL (try $try)" \
+       "^exit=0 .* bridged=2 aside=0 / \\[0\\] peer: .*CN=valid \\[1\\] peer: .*CN=valid2 / same=0$" "$fa"
+     echo "  skip  reuse_address: no new SSL landed at the freed one's address in $try tries" ;;
+esac
 # Both SSLs' entries went when 0.9.8 freed them: the one BIO_free freed inside libssl, past the
 # SSL_free hook, and the one the probe freed itself.
 check "reuse_address: both freed SSLs' entries were reclaimed" "^reclaimed=2$" \
   "reclaimed=$(grep -c 'openssl098: SSL freed; its entry goes' "$CFG/fa.log")"
-echo "        reuse_address: the new SSL had the old one's address: ${fa##*same=}"
 case "$OSV" in
   10.[678]*) cf_want="bridged=0 aside=2" ;;
   *)         cf_want="bridged=2 aside=0" ;;
 esac
 check "cf_thread: second threads, no CoreFoundation loaded" "^exit=0 .* $cf_want$" \
   "$(run cf "$P" -k -j 2 "$FH:8441/")"
-# Peer verification: left to 0.9.8 whole, so its own check decides, as stock -- trusted, refused,
-# and trusted through the keychain alike.
-check "verify_aside: SSL_VERIFY_PEER, 8441, left to 0.9.8, trusted as stock" "^exit=0 .* bridged=0 aside=1 / verify: 0 ok$" \
-  "$(run vas "$P" -C "$FIXTURES/ca.pem" "$FH:8441/") / $(grep '^verify:' "$CFG/vas")"
-check "verify_aside: SSL_VERIFY_PEER, 8444, left to 0.9.8, refused as stock" "^exit=1 .* bridged=0 aside=1$" \
-  "$(run var "$P" -C "$FIXTURES/ca.pem" "$FH:8444/")"
-grep -q 'stepped aside (peer verification' "$CFG/vas.log"; check "verify_aside: the reason logged is peer verification" "^0$" "$?"
-check "verify_none: SSL_VERIFY_NONE, bridged, its chain never reported good" "^exit=0 .* bridged=1 aside=0 / verify: 27 " \
-  "$(run vno "$P" -k "$FH:8441/") / $(grep '^verify:' "$CFG/vno")"
 case "$OSV" in 10.6*)
-  check "verify_on: a chain the keychain trusts (ca2, 10.6 test guest), left to 0.9.8" "^exit=0 .* bridged=0 aside=1 / verify: 0 ok$" \
+  check "verify_on: a chain the keychain trusts (ca2, 10.6 test guest)" "^exit=0 .* bridged=1 aside=0 / verify: 0 ok$" \
     "$(run von "$P" "$FH:8448/") / $(grep '^verify:' "$CFG/von")" ;;
 esac
+
+echo "== trust: as stock 0.9.8 decides it =="
+# The lines of a probe's output a trust decision shows in: each verify callback call (-v, -V),
+# the peer's subject and notBefore, the length of SSL_get_peer_cert_chain, SSL_get_verify_result,
+# or the result a failed handshake left. Not the protocol or cipher, which differ by design.
+verdict() { grep -E '^(cb|peer|notbefore|chain|verify|failed):' "$1" | tr '\n' ' ' | sed 's/ $//'; }
+# as_stock <name> <command...>: the command once on stock 0.9.8 (disable-openssl098) and once
+# bridged, and one line comparing them:
+#   exit=<stock>/<bridged> bridged=<n> aside=<n> same|DIFF / <stock verdict> // <bridged verdict>
+# Fixtures that stock 0.9.8 reaches (TLS 1.0 - 1.3), so the two can be held to the same answer.
+as_stock() {
+  local name=$1 r sx sv bx bv; shift
+  setup disable-openssl098; r=$(run "$name.stock" "$@"); sx=${r%% *}; sv=$(verdict "$CFG/$name.stock")
+  setup; r=$(run "$name" "$@"); bx=${r%% *}; bv=$(verdict "$CFG/$name")
+  r=${r#* secs=* }
+  echo "${sx}/${bx#exit=} $r $([ "$sx $sv" = "$bx $bv" ] && echo same || echo DIFF) / $sv // $bv"
+}
+CA="$FIXTURES/ca.pem"
+# A good chain: every certificate reaches the callback, root first, with the SSL in its ex_data.
+check "pc_valid: 8441, callback at each depth, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / cb: depth=2 ok=1 err=0 chain=3 ssl=found .*cb: depth=0 ok=1 err=0 chain=3 ssl=found .* peer: .*CN=valid notbefore: [A-Z][a-z]{2} .* chain: 2 verify: 0 ok" \
+  "$(as_stock pcv "$P" -v -C "$CA" "$FH:8441/")"
+check "refuse_expired: 8442, X509_V_ERR_CERT_HAS_EXPIRED, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / .*cb: depth=0 ok=0 err=10 .*failed: verify: 10 " "$(as_stock pce "$P" -v -C "$CA" "$FH:8442/")"
+# 0.9.8 checks no names; the caller does (curl's own check is curl_refuse_wrongname below).
+check "wrongname_probe: 8443, no name check in 0.9.8, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*verify: 0 ok" "$(as_stock pcw "$P" -v -C "$CA" "$FH:8443/")"
+# 8444's keyUsage has no keyCertSign, so 0.9.8 does not count it self-signed: 20, not 18.
+check "refuse_selfsigned: 8444, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 chain=1 .*failed: verify: 20 " "$(as_stock pcs "$P" -v -C "$CA" "$FH:8444/")"
+check "refuse_untrusted: 8445, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=1 ok=0 err=20 chain=2 .*failed: verify: 20 " "$(as_stock pcu "$P" -v -C "$CA" "$FH:8445/")"
+check "refuse_wrong_ca: 8441 with only ca2 as the CA file, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / .*failed: verify: 20 " "$(as_stock pcx "$P" -C "$FIXTURES/ca2.pem" "$FH:8441/")"
+check "insecure_k: -k to 8444 completes, its result still reported, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 .*verify: 20 " "$(as_stock pck "$P" -k -v -C "$CA" "$FH:8444/")"
+# badssl.com, which stock 0.9.8 still reaches: a certificate that is self-signed by 0.9.8's own
+# rules (18), and a chain that carries an untrusted root of its own (19).
+check "badssl_self-signed: -k, X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=18 chain=1 .*verify: 18 " \
+  "$(as_stock pbs "$P" -k -v https://self-signed.badssl.com/)"
+check "badssl_untrusted-root: -k, X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / cb: depth=1 ok=0 err=19 chain=2 .*verify: 19 " \
+  "$(as_stock pbu "$P" -k -v https://untrusted-root.badssl.com/)"
+# Its root is not sent, so 0.9.8 stops at 20, and the agent refuses an expired chain.
+check "badssl_expired: refused, as stock" "^exit=1/1 bridged=1 aside=0 same / failed: verify: 20 " \
+  "$(as_stock pbe "$P" https://expired.badssl.com/)"
+setup
+check "badssl_wrong_host: no name check in 0.9.8, the probe checks none either" "^exit=0 .* bridged=1 aside=0 / verify: 0 ok$" \
+  "$(run pbw "$P" https://wrong.host.badssl.com/) / $(grep '^verify:' "$CFG/pbw")"
+# A callback that says no at depth 0 fails the handshake, whatever the chain; 0.9.8 leaves the
+# result at X509_V_OK, since nothing was wrong with the certificate.
+check "callback_reject: -V, depth 0 refused by the callback, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=2 .*cb: depth=1 .*cb: depth=0 ok=1 .*failed: verify: 0 " \
+  "$(as_stock pcr "$P" -V -C "$CA" "$FH:8441/")"
+check "verify_depth: SSL_CTX_set_verify_depth 1 cuts the chain, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=1 ok=0 err=20 chain=2 .*failed: verify: 20 " "$(as_stock pcd "$P" -v -D 1 -C "$CA" "$FH:8441/")"
+grep -q "SSL_connect failed: .*14090086" "$CFG/pcd.err"; check "verify_depth: refused with 0.9.8's certificate verify failed" "^0$" "$?"
+# A callback that lets an error through sees the rest of 0.9.8's check: the certificate's own
+# preverify_ok 1 call, the error still set, or the check's next error (-O lets 10, 18 and 20
+# through at depth 0, and refuses depth 0 on its preverify_ok 1 call).
+check "override_expired: -O, 8442: 10 let through, refused on its ok=1 call, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / .*cb: depth=0 ok=0 err=10 .*cb: depth=0 ok=1 err=10 .*failed: verify: 10 " \
+  "$(as_stock poe "$P" -O -C "$CA" "$FH:8442/")"
+check "override_selfsigned: -O, 8444: 20 let through, then 21, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 chain=1 .*cb: depth=0 ok=0 err=21 chain=1 .*failed: verify: 21 " \
+  "$(as_stock pos "$P" -O -C "$CA" "$FH:8444/")"
+check "override_badssl_self-signed: -k -O, 18 let through, then its ok=1 call, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=18 .*cb: depth=0 ok=1 err=18 .*verify: 18 " \
+  "$(as_stock pob "$P" -k -O https://self-signed.badssl.com/)"
+# A root the caller's store holds ends the check, trusted for SSL servers or not: the keychain is
+# never asked about it.
+check "store_root_rejected: ca.pem rejecting serverAuth (TRUSTED CERTIFICATE), 8441, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=2 ok=0 err=28 chain=3 .*failed: verify: 28 " \
+  "$(as_stock prj "$P" -v -C "$FIXTURES/ca-reject.pem" "$FH:8441/")"
+check "store_root_clientonly: ca.pem trusted for clientAuth only, 8441, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=2 ok=0 err=27 chain=3 .*failed: verify: 27 " \
+  "$(as_stock pco "$P" -v -C "$FIXTURES/ca-clientonly.pem" "$FH:8441/")"
+# Signatures, verified link by link whatever else is wrong: -W lets every error through, so the
+# whole sequence of 0.9.8's checks shows.
+check "refuse_badsig: 8451, X509_V_ERR_CERT_SIGNATURE_FAILURE, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / .*cb: depth=0 ok=0 err=7 chain=3 .*failed: verify: 7 " \
+  "$(as_stock pbg "$P" -v -C "$CA" "$FH:8451/")"
+check "badsig_all: -W, 8451, every call, as stock" "^exit=0/0 bridged=1 aside=0 same / .*cb: depth=0 ok=0 err=7 .*verify: 7 " \
+  "$(as_stock pbgw "$P" -W -C "$CA" "$FH:8451/")"
+check "badsig_expired: -O, 8452: 7 before the dates, refused, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / .*cb: depth=0 ok=0 err=7 chain=3 [^c]*failed: verify: 7 " \
+  "$(as_stock pbx "$P" -O -C "$CA" "$FH:8452/")"
+check "badsig_expired_all: -W, 8452, every call, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*cb: depth=0 ok=0 err=7 .*cb: depth=0 ok=0 err=10 .*cb: depth=0 ok=1 err=10 .*verify: 10 " \
+  "$(as_stock pbxw "$P" -W -C "$CA" "$FH:8452/")"
+check "badsig_int_expired: -O, 8453: the intermediate's 7, refused, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / .*cb: depth=1 ok=0 err=7 chain=3 [^c]*failed: verify: 7 " \
+  "$(as_stock pbi "$P" -O -C "$CA" "$FH:8453/")"
+check "badsig_int_expired_all: -W, 8453, every call, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*cb: depth=1 ok=0 err=7 .*cb: depth=0 ok=0 err=10 .*verify: 10 " \
+  "$(as_stock pbiw "$P" -W -C "$CA" "$FH:8453/")"
+check "md5_leaf: 8458, an MD5 signature 0.9.8 verifies, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*cb: depth=0 ok=1 err=0 chain=3 .*verify: 0 ok" \
+  "$(as_stock pmd "$P" -v -C "$CA" "$FH:8458/")"
+# check_chain_extensions: a critical extension 0.9.8 does not support, on an intermediate (name
+# constraints) and on a leaf, and a path length exceeded.
+check "critical_nameconstraints: 8455, X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=1 ok=0 err=34 chain=3 .*failed: verify: 34 " \
+  "$(as_stock pnc "$P" -v -C "$CA" "$FH:8455/")"
+check "critical_nameconstraints_all: -W, 8455, every call, as stock" "^exit=0/0 bridged=1 aside=0 same / cb: depth=1 ok=0 err=34 " \
+  "$(as_stock pncw "$P" -W -C "$CA" "$FH:8455/")"
+check "critical_unknown: 8456, X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=0 ok=0 err=34 chain=3 .*failed: verify: 34 " \
+  "$(as_stock pcu2 "$P" -O -C "$CA" "$FH:8456/")"
+check "critical_unknown_all: -W, 8456, every call, as stock" "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=34 " \
+  "$(as_stock pcuw "$P" -W -C "$CA" "$FH:8456/")"
+check "pathlen: 8457, X509_V_ERR_PATH_LENGTH_EXCEEDED, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=2 ok=0 err=25 chain=4 .*failed: verify: 25 " \
+  "$(as_stock ppl "$P" -O -C "$CA" "$FH:8457/")"
+check "pathlen_all: -W, 8457, every call, as stock" "^exit=0/0 bridged=1 aside=0 same / cb: depth=2 ok=0 err=25 " \
+  "$(as_stock pplw "$P" -W -C "$CA" "$FH:8457/")"
+check "pathlen_self_issued: 8459, a self-issued intermediate not counted, passes as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*cb: depth=0 ok=1 err=0 chain=4 .*verify: 0 ok" \
+  "$(as_stock psi "$P" -v -C "$CA" "$FH:8459/")"
+check "proxy: 8460, X509_V_ERR_PROXY_CERTIFICATES_NOT_ALLOWED, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=0 ok=0 err=40 chain=5 .*failed: verify: 40 " \
+  "$(as_stock ppx "$P" -v -C "$CA" "$FH:8460/")"
+check "proxy_all: -W, 8460, each proxy refused, the upper one's own path length too, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=40 .*cb: depth=1 ok=0 err=40 .*cb: depth=1 ok=0 err=38 " \
+  "$(as_stock ppxw "$P" -W -C "$CA" "$FH:8460/")"
+check "proxy_undecodable: 8461, a proxyCertInfo that does not decode is no proxy, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*cb: depth=0 ok=1 err=0 chain=3 .*verify: 0 ok" \
+  "$(as_stock pbp "$P" -v -C "$CA" "$FH:8461/")"
+check "override_all: -W, 8444, every call, as stock" "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 " \
+  "$(as_stock pow "$P" -W -C "$CA" "$FH:8444/")"
+# 0.9.8 clears its error queue once the chain is checked (ssl3_get_server_certificate), so what the
+# check's own calls left there -- here a proxyCertInfo that does not decode -- never turns a
+# non-blocking handshake's or read's would-block into SSL_ERROR_SSL.
+check "check_leaves_no_error: -n, 8461 (an undecodable proxyCertInfo), non-blocking, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*cb: depth=0 ok=1 err=0 chain=3 .*verify: 0 ok" \
+  "$(as_stock pbn "$P" -n -v -C "$CA" "$FH:8461/")"
+check "store_root_expired: an expired ca.pem in the CA file, 8441, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=2 ok=0 err=10 chain=3 .*failed: verify: 10 " \
+  "$(as_stock pex "$P" -v -C "$FIXTURES/ca-expired.pem" "$FH:8441/")"
+# What the bridge cannot carry as stock would, it leaves to 0.9.8 before the first byte.
+check "aside_appverify: SSL_CTX_set_cert_verify_callback, left to 0.9.8" "^exit=0/0 bridged=0 aside=1 same" \
+  "$(as_stock paa "$P" -A -C "$CA" "$FH:8441/")"
+check "aside_crlcheck: X509_V_FLAG_CRL_CHECK on the store, left to 0.9.8" "^exit=1/1 bridged=0 aside=1 same" \
+  "$(as_stock pax "$P" -X -C "$CA" "$FH:8441/")"
 # An SSL of the generic SSLv23_method starts as a server's, and 0.9.8's SSL_connect makes it a
 # client's (SSL_set_connect_state) before anything else. Ruby 1.8 calls nothing else first.
 n0=$(crashes ssl098probe)
-check "generic_method: SSLv23_method, no SSL_set_connect_state, 8441, bridged" "^exit=0 .* bridged=1 aside=0$" \
-  "$(run pgm "$P" -G -k "$FH:8441/")"
-check "generic_method: verifying, 8441, left to 0.9.8, trusted as stock" "^exit=0 .* bridged=0 aside=1 / verify: 0 ok$" \
-  "$(run pgv "$P" -G -C "$FIXTURES/ca.pem" "$FH:8441/") / $(grep '^verify:' "$CFG/pgv")"
-check "generic_method: verifying, 8444, left to 0.9.8, refused as stock" "^exit=1 .* bridged=0 aside=1$" \
-  "$(run pgs "$P" -G -C "$FIXTURES/ca.pem" "$FH:8444/")"
+check "generic_method: SSLv23_method, no SSL_set_connect_state, 8441, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*verify: 0 ok" "$(as_stock pgm "$P" -G -v -C "$CA" "$FH:8441/")"
+check "generic_method: 8444 refused, as stock" "^exit=1/1 bridged=1 aside=0 same / .*failed: verify: 20 " \
+  "$(as_stock pgs "$P" -G -C "$CA" "$FH:8444/")"
 check "generic_method: no crash report" "^0$" "$(($(crashes ssl098probe) - n0))"
 # SSL_do_handshake on an SSL with no role is 0.9.8's own failure, "connection type not set": it is
 # left to 0.9.8. In connect state it bridges, as SSL_connect does.
-check "handshake_no_role: SSL_do_handshake, no role given, left to 0.9.8" "^exit=1 .* bridged=0 aside=1$" \
-  "$(run pnr "$P" -h -k "$FH:8441/")"
+check "handshake_no_role: SSL_do_handshake, no role given, left to 0.9.8, as stock" "^exit=1/1 bridged=0 aside=1 same" \
+  "$(as_stock pnr "$P" -h -C "$CA" "$FH:8441/")"
 grep -q "connection type not set" "$CFG/pnr.err"; check "handshake_no_role: 0.9.8's connection type not set" "^0$" "$?"
-check "handshake_connect_state: SSL_do_handshake after SSL_set_connect_state, bridged" "^exit=0 .* bridged=1 aside=0$" \
-  "$(run pdh "$P" -h -T -k "$FH:8441/")"
+check "handshake_connect_state: SSL_do_handshake after SSL_set_connect_state, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / .*verify: 0 ok" "$(as_stock pdh "$P" -h -T -C "$CA" "$FH:8441/")"
+check "aside_sslflags: X509_V_FLAG_CRL_CHECK on the SSL's own param, left to 0.9.8" "^exit=1/1 bridged=0 aside=1 same" \
+  "$(as_stock pay "$P" -Y -C "$CA" "$FH:8441/")"
+check "aside_purpose: SSL_CTX_set_purpose (SSL client), left to 0.9.8" "^exit=1/1 bridged=0 aside=1 same" \
+  "$(as_stock pap "$P" -P -C "$CA" "$FH:8441/")"
+setup
+# The keychain is an anchor (stock: through TEA), unless the caller's environment disables TEA:
+# then the caller's CA file is the only one, and a chain only the keychain trusts is refused.
+check "keychain_anchor: github.com with an unrelated CA file" "^exit=0 .* bridged=1 aside=0 / verify: 0 ok$" \
+  "$(run kg "$P" -C "$CA" https://github.com/) / $(grep '^verify:' "$CFG/kg")"
+check "tea_off: github.com, OPENSSL_X509_TEA_DISABLE=1, refused" "^exit=1 .* bridged=1 aside=0 / failed: verify: 20 " \
+  "$(run kgo env OPENSSL_X509_TEA_DISABLE=1 "$P" -C "$CA" https://github.com/) / $(grep '^failed:' "$CFG/kgo")"
+check "tea_off: 8441 under the caller's own CA file still trusted" "^exit=0 .* bridged=1 aside=0 / verify: 0 ok$" \
+  "$(run kpo env OPENSSL_X509_TEA_DISABLE=1 "$P" -C "$CA" "$FH:8441/") / $(grep '^verify:' "$CFG/kpo")"
+# 0.9.8 keeps the SNI name across SSL_clear: the second request sends github.com's name to an IP
+# fixture. No name goes into the trust evaluation, so it is trusted, as on stock.
+check "sni_reuse: one SSL, github.com then an IP, the old name still set" "^exit=0 .* bridged=2 aside=0 / \[0\] verify: 0 ok \[1\] verify: 0 ok$" \
+  "$(run sr "$P" -C "$CA" -r 2 https://github.com/ "$FH:8441/") / $(grep 'verify:' "$CFG/sr" | tr '\n' ' ' | sed 's/ $//')"
+# A leaf sent alone, its issuer nowhere in the chain: 8463's is ca2 itself, 8464's ca2's intermediate.
+# Its missing issuer is 0.9.8's 20, so the keychain is asked, as for any chain: the 10.6 test
+# guest's trusts ca2, so 8463 passes there (10.9's does not), and 8464 fails everywhere, since
+# nothing holds the intermediate. A callback that lets the 20 through sees 27 (check_trust) and
+# then 21, and the keychain is not asked: the check passed.
+case "$OSV" in
+  10.6*) ll_want="^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 chain=1 .* verify: 0 ok" ;;
+  *)     ll_want="^exit=1/1 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 chain=1 .*failed: verify: 20 " ;;
+esac
+check "lone_leaf: 8463, a leaf under ca2 sent alone, as stock" "$ll_want" "$(as_stock ll1 "$P" -v -C "$CA" "$FH:8463/")"
+check "lone_leaf_all: -W, 8463, every call, as stock" \
+  "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 chain=1 .*cb: depth=0 ok=0 err=27 chain=1 .*cb: depth=0 ok=0 err=21 chain=1 .*verify: 21 " \
+  "$(as_stock ll1w "$P" -W -C "$CA" "$FH:8463/")"
+check "lone_leaf_override: -O, 8463: 20 let through, then 27 refused, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 chain=1 .*cb: depth=0 ok=0 err=27 chain=1 .*failed: verify: 27 " \
+  "$(as_stock ll1o "$P" -O -C "$CA" "$FH:8463/")"
+check "lone_leaf_no_int: 8464, valid2 without its intermediate, as stock" \
+  "^exit=1/1 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 chain=1 .*failed: verify: 20 " \
+  "$(as_stock ll2 "$P" -v -C "$CA" "$FH:8464/")"
+case "$OSV" in 10.6*)
+  # ca2 is trusted in this test guest's System keychain (Task 1's setup).
+  check "cacert_tea: 8448 (ca2, in the keychain) with ca.pem, as stock" "^exit=0/0 bridged=1 aside=0 same / .*verify: 0 ok" \
+    "$(as_stock ct "$P" -C "$CA" "$FH:8448/")"
+  check "cacert_tea_off: the same with OPENSSL_X509_TEA_DISABLE=1, as stock" "^exit=1/1 bridged=1 aside=0 same / failed: verify: 20 " \
+    "$(as_stock cto env OPENSSL_X509_TEA_DISABLE=1 "$P" -C "$CA" "$FH:8448/")"
+  # 8450 sends ca2 itself: a root in the chain, trusted by this keychain's trust settings. With
+  # TEA off the keychain's word must not count, even for a root the server hands over.
+  check "root_in_chain: 8450, the keychain trusts the root sent, as stock" "^exit=0/0 bridged=1 aside=0 same / .*verify: 0 ok" \
+    "$(as_stock rc0 "$P" -C "$CA" "$FH:8450/")"
+  check "root_in_chain_tea_off: refused, X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN, as stock" "^exit=1/1 bridged=1 aside=0 same / failed: verify: 19 " \
+    "$(as_stock rc1 env OPENSSL_X509_TEA_DISABLE=1 "$P" -C "$CA" "$FH:8450/")"
+  # A root the caller's store holds is where the check ends, even one the keychain trusts.
+  check "store_root_rejected_tea: ca2.pem rejecting serverAuth, 8448 (ca2 in the keychain), as stock" \
+    "^exit=1/1 bridged=1 aside=0 same / cb: depth=2 ok=0 err=28 chain=3 .*failed: verify: 28 " \
+    "$(as_stock krj "$P" -v -C "$FIXTURES/ca2-reject.pem" "$FH:8448/")"
+  check "store_root_clientonly_tea: ca2.pem for clientAuth only, 8448, as stock" \
+    "^exit=1/1 bridged=1 aside=0 same / cb: depth=2 ok=0 err=27 chain=3 .*failed: verify: 27 " \
+    "$(as_stock kco "$P" -v -C "$FIXTURES/ca2-clientonly.pem" "$FH:8448/")"
+  check "store_root_expired_tea: an expired ca2.pem in the CA file, the keychain's valid, 8448, as stock" \
+    "^exit=1/1 bridged=1 aside=0 same / cb: depth=2 ok=0 err=10 chain=3 .*failed: verify: 10 " \
+    "$(as_stock kex "$P" -v -C "$FIXTURES/ca2-expired.pem" "$FH:8448/")"
+  # A bad signature on ca2's intermediate, under ca2 in the CA file: refused at the link, whatever
+  # the keychain says of ca2.
+  check "badsig_int_tea: 8454 under ca2.pem, the intermediate's 7, as stock" \
+    "^exit=1/1 bridged=1 aside=0 same / .*cb: depth=1 ok=0 err=7 chain=3 .*failed: verify: 7 " \
+    "$(as_stock kbi "$P" -O -C "$FIXTURES/ca2.pem" "$FH:8454/")"
+  # The agent, after 0.9.8's 20, within the verify depth: 8448's chain is 3 with the keychain's root.
+  check "tea_depth_2: -D 2, 8448 trusted by the keychain, as stock" \
+    "^exit=0/0 bridged=1 aside=0 same / cb: depth=1 ok=0 err=20 chain=2 .*verify: 0 ok" \
+    "$(as_stock kd2 "$P" -v -D 2 -C "$CA" "$FH:8448/")"
+  check "tea_depth_1: -D 1, 8448 refused, as stock" \
+    "^exit=1/1 bridged=1 aside=0 same / cb: depth=1 ok=0 err=20 chain=2 .*failed: verify: 20 " \
+    "$(as_stock kd1 "$P" -v -D 1 -C "$CA" "$FH:8448/")"
+  check "tea_override: -O, 8448: the callback's 0 at depth 1, then the keychain trusts it, as stock" \
+    "^exit=0/0 bridged=1 aside=0 same / cb: depth=1 ok=0 err=20 chain=2 .*verify: 0 ok" \
+    "$(as_stock kov "$P" -O -C "$CA" "$FH:8448/")"
+  check "curl root_in_chain: as stock, measured now (0)" "^exit=0/0 bridged=1 aside=0 same" \
+    "$(as_stock crc0 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8450/")"
+  check "curl root_in_chain_tea_off: as stock, measured now (60)" "^exit=60/60 bridged=1 aside=0 same" \
+    "$(as_stock crc1 env OPENSSL_X509_TEA_DISABLE=1 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8450/")" ;;
+esac
+# What the agent builds is not bounded by the depth; only what it is given is. With ca2's
+# intermediate in the keychain as well, the leaf alone -- all that depth 1 or 0 leaves of the
+# chain as sent -- is trusted, by stock and here alike, through a chain of 3 the agent built
+# itself, longer than the depth allows the chain as sent. On 10.6 and 10.9 alike; 10.9's keychain
+# does not trust ca2, so there ca2 is given admin-domain trust for these cases, as 10.6's test
+# guest has it, only if it is not trusted already. The intermediate is put in the System keychain
+# for these cases alone (sudo -n), and ca2 too where it was not trusted, and both are taken out
+# again; the agent is stopped after each change, since it reads the keychain once, as it starts.
+case "$OSV" in 10.6*|10.9*)
+  KC=/Library/Keychains/System.keychain
+  KCI=$(openssl x509 -in "$FIXTURES/ca2-int.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+  KC2=$(openssl x509 -in "$FIXTURES/ca2.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+  openssl x509 -in "$FIXTURES/ca2-int.pem" -outform DER -out "$DIR/build/ca2-int.der"
+  ca2_trusted() { security verify-cert -c "$FIXTURES/ca2.pem" 2>&1 | grep -q 'certificate verification successful'; }
+  trusted_here=1; ready=1
+  if ! ca2_trusted; then
+    trusted_here=0
+    sudo -n security add-trusted-cert -d -r trustRoot -k "$KC" "$FIXTURES/ca2.pem" >/dev/null 2>&1 || ready=0
+    launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
+    ca2_trusted || ready=0
+  fi
+  if [ $ready = 1 ] && sudo -n security add-certificates -k "$KC" "$DIR/build/ca2-int.der" >/dev/null 2>&1; then
+    launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
+    for d in 1 0; do
+      kl=$(as_stock kl$d "$P" -v -D $d -C "$CA" "$FH:8448/")
+      check "tea_built_longer: -D $d, ca2's intermediate in the keychain too, 8448 trusted, as stock" \
+        "^exit=0/0 bridged=1 aside=0 same / cb: depth=$d ok=0 err=20 chain=$((d + 1)) .*verify: 0 ok" "$kl"
+      check "tea_built_longer: -D $d, the agent's chain longer than depth + 1" "^built=3$" \
+        "$(grep -o 'openssl098: keychain trust .* built=[0-9]*' "$CFG/kl$d.log" | sed 's/.* //')"
+    done
+    sudo -n security delete-certificate -Z "$KCI" "$KC" >/dev/null 2>&1
+    launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
+    check "tea_built_longer: ca2's intermediate taken out of the keychain again" "^0$" \
+      "$(security find-certificate -a -Z "$KC" | grep -c "$KCI")"
+    check "tea_built_longer: -D 1, 8448 refused again without it, as stock" \
+      "^exit=1/1 bridged=1 aside=0 same / cb: depth=1 ok=0 err=20 chain=2 .*failed: verify: 20 " \
+      "$(as_stock kd1b "$P" -v -D 1 -C "$CA" "$FH:8448/")"
+  else
+    check "tea_built_longer: ca2 trusted and its intermediate put in the System keychain (sudo -n)" "^added$" "not added"
+  fi
+  if [ $trusted_here = 0 ]; then
+    sudo -n security remove-trusted-cert -d "$FIXTURES/ca2.pem" >/dev/null 2>&1
+    sudo -n security delete-certificate -Z "$KC2" "$KC" >/dev/null 2>&1
+    launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
+    check "tea_built_longer: ca2 not trusted again, as it was" "^untrusted 0$" \
+      "$(ca2_trusted && echo trusted || echo untrusted) $(security find-certificate -a -Z "$KC" | grep -c "$KC2")"
+  fi ;;
+esac
+setup
+
+case "$OSV" in 10.[678]*)
+echo "== trust: /usr/bin/curl, against stock's answers on this guest =="
+# Each: the case's name in the stock baselines, and stock's exit there (stock-10.6.8.tsv and
+# stock-10.6.8-modernroots.tsv agree on every one). The keychain holds Modern Roots and
+# ca2, as for the second baseline. Bridged, every one is carried by the engine.
+X=(env OPENSSL_X509_TEA_DISABLE=1)
+cc() { # cc <case> <exit> <command...>
+  local name=$1 want=$2; shift 2
+  check "curl $name: exit $want, as stock" "^exit=$want .* bridged=1 aside=0$" "$(run "c_$name" "$@")"
+}
+cc refuse_expired 60 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8442/"
+cc refuse_expired_tea_off 60 "${X[@]}" "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8442/"
+cc refuse_wrongname 51 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8443/"
+cc refuse_selfsigned 60 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8444/"
+cc refuse_untrusted 60 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8445/"
+cc refuse_untrusted_tea_off 60 "${X[@]}" "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8445/"
+cc cacert_private 0 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8441/"
+cc cacert_private_tea_off 0 "${X[@]}" "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8441/"
+cc cacert_wrong_ca 60 "${CURL[@]}" -o /dev/null --cacert "$FIXTURES/ca2.pem" "$FH:8441/"
+cc fx8441_default_bundle 60 "${CURL[@]}" -o /dev/null "$FH:8441/"
+cc cacert_tea 0 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8448/"
+cc cacert_tea_off 60 "${X[@]}" "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8448/"
+cc cacert_tea_default_bundle 0 "${CURL[@]}" -o /dev/null "$FH:8448/"
+cc cacert_example_com 0 "${CURL[@]}" -o /dev/null --cacert "$CA" https://example.com/
+cc cacert_example_com_tea_off 60 "${X[@]}" "${CURL[@]}" -o /dev/null --cacert "$CA" https://example.com/
+cc control_example_com 0 "${CURL[@]}" -o /dev/null https://example.com/
+cc insecure_k_8442 0 "${CURL[@]}" -o /dev/null -k "$FH:8442/"
+cc insecure_k_8443 0 "${CURL[@]}" -o /dev/null -k "$FH:8443/"
+cc insecure_k_8444 0 "${CURL[@]}" -o /dev/null -k "$FH:8444/"
+cc insecure_k_8445 0 "${CURL[@]}" -o /dev/null -k "$FH:8445/"
+cc badssl_expired 60 "${CURL[@]}" -o /dev/null https://expired.badssl.com/
+cc badssl_self-signed 60 "${CURL[@]}" -o /dev/null https://self-signed.badssl.com/
+cc badssl_untrusted-root 60 "${CURL[@]}" -o /dev/null https://untrusted-root.badssl.com/
+cc badssl_expired_k 0 "${CURL[@]}" -o /dev/null -k https://expired.badssl.com/
+# Stock with Modern Roots: 0 (curl 7.19.7's own name check lets *.badssl.com match two labels);
+# without them, 60 (no root). The bridge answers as stock with the same keychain does.
+check "curl badssl_wrong_host: as stock with the same keychain (0)" "^exit=0 .* bridged=1 aside=0$" \
+  "$(run c_bwh "${CURL[@]}" -o /dev/null https://wrong.host.badssl.com/)"
+# Stock never reaches github.com (35, TLS 1.0); bridged, a CA file of its own adds to the keychain
+# unless TEA is off, as stock's cacert_example_com pair shows for a host it does reach.
+check "curl cacert_github: keychain anchor, unrelated CA file (0)" "^exit=0 .* bridged=1 aside=0$" \
+  "$(run c_cg "${CURL[@]}" -o /dev/null --cacert "$CA" https://github.com/)"
+check "curl cacert_github_tea_off: refused (60)" "^exit=60 .* bridged=1 aside=0$" \
+  "$(run c_cgo "${X[@]}" "${CURL[@]}" -o /dev/null --cacert "$CA" https://github.com/)"
+check "curl lone_leaf: 8463, a leaf under ca2 sent alone, as stock (0)" "^exit=0/0 bridged=1 aside=0 same" \
+  "$(as_stock cll1 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8463/")"
+check "curl lone_leaf_no_int: 8464, valid2 without its intermediate, as stock (60)" "^exit=60/60 bridged=1 aside=0 same" \
+  "$(as_stock cll2 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8464/")"
+;; esac
 
 case "$OSV" in 10.[678]*)
 echo "== bridging: /usr/bin/curl, OpenSSL 0.9.8 on this release =="
@@ -209,18 +541,15 @@ echo "== bridging: /usr/bin/curl, OpenSSL 0.9.8 on this release =="
 ASSET=https://github.com/Mavergreen/clang-22/releases/download/22.1.8-mavericks.20/llvm22-dev-22.1.8-mavericks.20-darwin-x86_64.tar.gz
 ASSET_SHA=bb06b70a40d18f1d17500dd530a9b1ff552b1c97c88002b38c876c79437cd928
 setup
-# curl verifies unless -k, and a verifying connection is left to 0.9.8, so these ask with -k.
-check "curl_github" "^exit=0 .* bridged=1 " "$(run gh "${CURL[@]}" -k -f -o /dev/null https://github.com/)"
-check "i386_curl" "^exit=0 .* bridged=1 " "$(run gh32 arch -i386 "${CURL[@]}" -k -f -o /dev/null https://github.com/)"
-run loc "${CURL[@]}" -k -o /dev/null -w '%{redirect_url}' "$ASSET" >/dev/null
+check "curl_github" "^exit=0 .* bridged=1 " "$(run gh "${CURL[@]}" -f -o /dev/null https://github.com/)"
+check "i386_curl" "^exit=0 .* bridged=1 " "$(run gh32 arch -i386 "${CURL[@]}" -f -o /dev/null https://github.com/)"
+run loc "${CURL[@]}" -o /dev/null -w '%{redirect_url}' "$ASSET" >/dev/null
 check "curl_assets: release-assets.githubusercontent.com" "^exit=0 .* bridged=1 " \
-  "$(run ra "${CURL[@]}" -k -f -o /dev/null "$(cat "$CFG/loc")")"
+  "$(run ra "${CURL[@]}" -f -o /dev/null "$(cat "$CFG/loc")")"
 check "curl_claude: downloads.claude.ai" "^exit=0 .* bridged=1 " \
-  "$(run cl "${CURL[@]}" -k -f -o /dev/null https://downloads.claude.ai/claude-code-releases/latest)"
+  "$(run cl "${CURL[@]}" -f -o /dev/null https://downloads.claude.ai/claude-code-releases/latest)"
 check "curl_asset_sha: a release asset, through the redirect" "^exit=0 .* bridged=2 aside=0 / $ASSET_SHA$" \
-  "$(run as "${CURL[@]}" -k -f -L -o "$CFG/asset" "$ASSET") / $(shasum -a 256 "$CFG/asset" 2>/dev/null | cut -d' ' -f1)"
-check "curl_verify_aside: verifying, 8441, left to 0.9.8, as stock (0)" "^exit=0 .* bridged=0 aside=1$" \
-  "$(run cva "${CURL[@]}" -o /dev/null --cacert "$FIXTURES/ca.pem" "$FH:8441/")"
+  "$(run as "${CURL[@]}" -f -L -o "$CFG/asset" "$ASSET") / $(shasum -a 256 "$CFG/asset" 2>/dev/null | cut -d' ' -f1)"
 rm -f "$CFG/asset"
 # Renegotiation: stock 0.9.8 follows the server's HelloRequest. Passing means either outcome,
 # so long as it is clean: completed, or failed with a message -- no crash report, no hang (curl's
@@ -233,7 +562,7 @@ echo "        reneg: $how${msg:+: $msg}"
 check "reneg: completes, or fails with a message; no crash, no hang" "^exit=[0-9]+ .* bridged=1 aside=0 (completed|failed cleanly) crashes=0$" \
   "$r $how crashes=$(($(crashes curl) - n0))"
 check "curl_error_text: TLS 1.0-only server refused, with a message" "^exit=35 .* bridged=1 .* msg=.+$" \
-  "$(run t10 "${CURL[@]}" -k -o /dev/null "$FH:8446/") msg=$(head -1 "$CFG/t10.err")"
+  "$(run t10 "${CURL[@]}" -o /dev/null "$FH:8446/") msg=$(head -1 "$CFG/t10.err")"
 setup allow-legacy-tls
 check "legacy_flag: reached with allow-legacy-tls" "^exit=0 .* bridged=1 " "$(run t10l "${CURL[@]}" -k -o /dev/null "$FH:8446/")"
 setup
