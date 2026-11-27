@@ -187,6 +187,14 @@ for a in x86_64 i386; do
   check "$a: works when Security arrives later" "HTTP 404" "$(echo "$out" | tail -1)"
 done
 
+echo "== process-exit lifecycle =="
+# OPENSSL_cleanup must not run while host exit handlers or network threads can still enter the
+# engine. The subprocess verifies both that its ClientHello is produced during exit and that
+# dyld selected this staged build rather than any AquaTransport installed on the test machine.
+exit_result=$(bash "$DIR/tools/test-openssl-exit.sh" "$D" 2>&1)
+check "staged OpenSSL remains live through host exit" "PASS: i386 staged-only" \
+  "$(echo "$exit_result" | tail -1)"
+
 echo "== session resumption =="
 # Connection 1 is a full handshake; the rest should resume it. Asserted through the debug log
 # rather than by timing, so the result does not depend on how fast the network happens to be.
