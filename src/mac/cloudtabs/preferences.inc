@@ -78,7 +78,7 @@ static void AQPromptPresent(void *context) {
         NSTextField *field=[[[fieldClass alloc] initWithFrame:NSMakeRect(0,0,360,24)] autorelease];
         [op->alert setAccessoryView:field];[op->alert.window setInitialFirstResponder:field];
     }
-    // The actual iCloud pane window, including its remote-view host, owns the
+    // The actual preference-pane window, including its remote-view host, owns the
     // sheet. Authentication stays out of process; no extra floating application.
     [op->alert beginSheetModalForWindow:op->window completionHandler:^(NSModalResponse result) {AQPromptEnd(op,result);}];
 }

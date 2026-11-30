@@ -70,7 +70,9 @@ static void preferences_image(const struct mach_header *header,intptr_t slide) {
 static void safari_preferences_install(void) {
     struct utsname os;
     const char *process=getprogname();
-    if(!process || (strcmp(process,"System Preferences") && strcmp(process,"com.apple.preferences.icloud.remoteservice")) ||
+    if(!process || (strcmp(process,"System Preferences") &&
+                    strcmp(process,"com.apple.preferences.icloud.remoteservice") &&
+                    strcmp(process,"com.apple.preferences.internetaccounts.remoteservice")) ||
        uname(&os) || atoi(os.release)!=13 || tf_flag("disable-safari-cloudtabs")) return;
     _dyld_register_func_for_add_image(preferences_image);
 }

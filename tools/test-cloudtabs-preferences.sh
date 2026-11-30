@@ -13,7 +13,9 @@ clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -framework Foundation -d
 clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -framework Foundation \
     tools/cloudtabs-preferences-lazy-test.m -o "$TEST/System Preferences"
 cp "$TEST/System Preferences" "$TEST/com.apple.preferences.icloud.remoteservice"
+cp "$TEST/System Preferences" "$TEST/com.apple.preferences.internetaccounts.remoteservice"
 for architecture in x86_64 i386; do
     DYLD_INSERT_LIBRARIES="$DIR/build/stage/usr/share/aquatransport/aquatransport.dylib" arch -"$architecture" "$TEST/System Preferences" "$TEST/AOSUI.framework/AOSUI"
     DYLD_INSERT_LIBRARIES="$DIR/build/stage/usr/share/aquatransport/aquatransport.dylib" arch -"$architecture" "$TEST/com.apple.preferences.icloud.remoteservice" "$TEST/AOSUI.framework/AOSUI"
+    DYLD_INSERT_LIBRARIES="$DIR/build/stage/usr/share/aquatransport/aquatransport.dylib" arch -"$architecture" "$TEST/com.apple.preferences.internetaccounts.remoteservice" "$TEST/AOSUI.framework/AOSUI"
 done
