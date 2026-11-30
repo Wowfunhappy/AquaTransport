@@ -62,6 +62,12 @@ static BOOL failure(BOOL credentials) {
  buttons(alert);[NSApp activateIgnoringOtherApps:YES];
  return [alert runModal]==NSAlertFirstButtonReturn;
 }
+static NSDictionary *AQCloudTabsCredentials(NSDictionary *session,NSString *expected) {
+ NSString *pet=aq_string([aq_dict([aq_dict([session objectForKey:@"t"]) objectForKey:@"com.apple.gs.idms.pet"]) objectForKey:@"token"]);
+ NSString *adsid=aq_string([session objectForKey:@"adsid"]),*dsid=aq_account_identifier([session objectForKey:@"DsPrsId"]);
+ if(!pet || !adsid || !dsid || (expected && ![expected isEqual:dsid]))return nil;
+ return @{@"pet":pet,@"adsid":adsid,@"dsid":dsid};
+}
 int main(int argc,char **argv) { @autoreleasepool {
  struct rlimit noCore={0,0}; setrlimit(RLIMIT_CORE,&noCore);
  if(geteuid()==0) {fputs("Run Safari setup in your own login session, without sudo.\n",stderr);return 2;}
@@ -94,11 +100,11 @@ int main(int argc,char **argv) { @autoreleasepool {
   NSString *password=secret(@"Enter your password to use iCloud with Safari.",[NSString stringWithFormat:@"Verify the Apple ID password for %@.",user],YES);
   if(!password) { puts("Authorization cancelled."); return 3; }
   AQIncorrectCredentials=NO;
-  error=nil; session=aq_login(nil,[user lowercaseString],password,&error); password=nil;
+  error=nil; session=aq_login(nil,[user lowercaseString],password,nil,NO,&error); password=nil;
   if(!session && [error code]==401) {
    NSString *code=secret(@"Two-Factor Authentication",@"A message with a verification code has been sent to your devices. Enter the code to continue.",NO);
    if(!code) { puts("Verification cancelled."); return 3; }
-   error=nil; session=aq_login(nil,[user lowercaseString],code,&error);
+   error=nil; session=aq_login(nil,[user lowercaseString],code,nil,NO,&error);
   }
   if(!session) {
    printf("Sign-in failed: code=%ld\n",(long)[error code]); fflush(stdout);
@@ -106,10 +112,8 @@ int main(int argc,char **argv) { @autoreleasepool {
   }
  }
  if(!session) return 4;
- NSString *pet=aq_string([aq_dict([aq_dict([session objectForKey:@"t"]) objectForKey:@"com.apple.gs.idms.pet"]) objectForKey:@"token"]);
- NSString *adsid=aq_string([session objectForKey:@"adsid"]),*dsid=[[session objectForKey:@"DsPrsId"] description];
- if(!pet || !adsid || !dsid) return 5;
- if(expected && ![expected isEqual:dsid]) return 5;
+ NSDictionary *credentials=AQCloudTabsCredentials(session,expected);if(!credentials)return 5;
+ NSString *pet=[credentials objectForKey:@"pet"],*adsid=[credentials objectForKey:@"adsid"],*dsid=[credentials objectForKey:@"dsid"];
  NSDictionary *headers=aq_anisette(nil,&error);if(!headers) return 6;
  NSString *real=aq_client_info();NSRange boundary=[real rangeOfString:@"> <"];
  if(boundary.location==NSNotFound) return 6;

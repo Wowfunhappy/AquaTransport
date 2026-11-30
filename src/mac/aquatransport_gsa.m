@@ -14,16 +14,17 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
+#include <openssl/sha.h>
 #include "aquatransport_config.h"
 #include "aquatransport_gsa_crypto.h"
 #include "aquatransport_gsa_mail.h"
+#include "aquatransport_pending_state.h"
 #include "aquatransport_findmy.inc"
 #include "aquatransport_client_info.inc"
 
 static NSString *const AQHandled = @"AquaTransportGSAHandled";
 static NSString *const AQErrorDomain = @"AquaTransport.iCloud";
 static NSOperationQueue *AQQueue;
-static NSMutableDictionary *AQPending;
 
 static id aq_dict(id v) { return [v isKindOfClass:[NSDictionary class]] ? v : nil; }
 static NSString *aq_string(id v) { return [v isKindOfClass:[NSString class]] && [v length] ? v : nil; }
@@ -263,11 +264,34 @@ static NSString *aq_device_field(id value) {
         [s rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location == NSNotFound ? s : nil;
 }
 
+static NSString *aq_account_identifier(id value) {
+    NSString *identifier = [value isKindOfClass:[NSNumber class]] ? [value stringValue] : aq_string(value);
+    return [identifier length] <= 32 &&
+        [identifier rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location == NSNotFound ? identifier : nil;
+}
+
 static NSMutableURLRequest *aq_apple_request(NSString *url, NSDictionary *headers);
 #ifdef AQ_NATIVE_DIAGNOSTIC
 #include "aquatransport_anisette.inc"
-@interface AQNativeAnisette : AQNativeAnisetteGenerator @end
-@implementation AQNativeAnisette @end
+static NSMutableDictionary *AQDiagnosticPending;
+@interface AQNativeAnisette : AQNativeAnisetteGenerator
++ (BOOL)storePending:(NSData *)pending key:(NSData *)key owner:(AQGSAProtocol *)owner error:(NSError **)error;
++ (NSData *)pendingForKey:(NSData *)key owner:(AQGSAProtocol *)owner error:(NSError **)error;
++ (BOOL)removePendingForKey:(NSData *)key owner:(AQGSAProtocol *)owner error:(NSError **)error;
+@end
+@implementation AQNativeAnisette
++ (BOOL)storePending:(NSData *)pending key:(NSData *)key owner:(AQGSAProtocol *)owner error:(NSError **)error {
+    @synchronized(self) { if (!AQDiagnosticPending) AQDiagnosticPending = [NSMutableDictionary new]; [AQDiagnosticPending setObject:pending forKey:key]; }
+    return YES;
+}
++ (NSData *)pendingForKey:(NSData *)key owner:(AQGSAProtocol *)owner error:(NSError **)error {
+    @synchronized(self) { return [[[AQDiagnosticPending objectForKey:key] retain] autorelease]; }
+}
++ (BOOL)removePendingForKey:(NSData *)key owner:(AQGSAProtocol *)owner error:(NSError **)error {
+    @synchronized(self) { [AQDiagnosticPending removeObjectForKey:key]; }
+    return YES;
+}
+@end
 #else
 #include "aquatransport_anisette_client.inc"
 #endif
@@ -574,14 +598,72 @@ static BOOL aq_second_factor(AQGSAProtocol *owner, NSString *identity, NSString 
     return YES;
 }
 
-
-static NSDictionary *aq_login(AQGSAProtocol *owner, NSString *user, NSString *password, NSError **error) {
-    /* Runs on the serial worker queue. No passwords are retained between attempts. */
-    for (NSString *k in [[[AQPending allKeys] copy] autorelease]) {
-        if ([[[AQPending objectForKey:k] objectForKey:@"expires"] timeIntervalSinceNow] <= 0) [AQPending removeObjectForKey:k];
+static NSData *aq_pending_key(NSString *account, NSURLRequest *request, BOOL ids) {
+    NSArray *scope = ids ? [NSArray arrayWithObjects:@"imessage", [[request URL] absoluteString] ?: @"",
+        [request valueForHTTPHeaderField:@"x-ds-client-id"] ?: @"",
+        [request valueForHTTPHeaderField:@"x-protocol-version"] ?: @"", nil] :
+        [NSArray arrayWithObject:@"icloud"];
+    NSData *input = aq_encode([NSArray arrayWithObjects:scope, account, nil]);
+    if (![input length]) return nil;
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256([input bytes], [input length], digest);
+    return [NSData dataWithBytes:digest length:sizeof digest];
+}
+static BOOL aq_pending_valid(NSDictionary *pending) {
+    NSString *identity = aq_string([pending objectForKey:@"identity"]);
+    NSString *device = aq_device_field([pending objectForKey:@"device"]);
+    NSString *adsid = aq_string([pending objectForKey:@"adsid"]);
+    NSString *account = aq_account_identifier([pending objectForKey:@"DsPrsId"]);
+    NSNumber *passwordLength = [pending objectForKey:@"passwordLength"];
+    NSDate *expires = [pending objectForKey:@"expires"];
+    return identity && [identity length] <= 65536 && device && adsid && account &&
+        [passwordLength isKindOfClass:[NSNumber class]] && [passwordLength unsignedLongLongValue] <= 1024*1024 &&
+        [expires isKindOfClass:[NSDate class]] && [expires timeIntervalSinceNow] > 0 &&
+        [expires timeIntervalSinceNow] <= AQ_PENDING_LIFETIME + 5;
+}
+static NSDictionary *aq_pending_load(AQGSAProtocol *owner, NSData *key, NSError **error) {
+    NSData *encoded = [AQNativeAnisette pendingForKey:key owner:owner error:error];
+    if (!encoded) return nil;
+    NSDictionary *pending = aq_plist(encoded);
+    if (!aq_pending_valid(pending)) {
+        NSError *ignored = nil;
+        [AQNativeAnisette removePendingForKey:key owner:owner error:&ignored];
+        *error = aq_error(48, @"The saved verification session was invalid or expired. Restart sign-in.");
+        return nil;
     }
+    syslog(LOG_NOTICE, "AquaTransport restored a pending verification session across an authentication process restart (adapter 19)");
+    return pending;
+}
+static BOOL aq_pending_store(AQGSAProtocol *owner, NSData *key, NSDictionary *pending, NSError **error) {
+    NSData *encoded = aq_encode(pending);
+    if (![encoded length] || [encoded length] > AQ_PENDING_MAX_PAYLOAD ||
+        ![AQNativeAnisette storePending:encoded key:key owner:owner error:error]) {
+        if (!*error) *error = aq_error(48, @"Could not retain the verification session for the next sign-in attempt.");
+        return NO;
+    }
+    syslog(LOG_NOTICE, "AquaTransport retained a pending verification session for a replacement authentication process (adapter 19)");
+    return YES;
+}
+static BOOL aq_pending_forget(AQGSAProtocol *owner, NSData *key, NSError **error) {
+    NSError *removalError = nil;
+    if ([AQNativeAnisette removePendingForKey:key owner:owner error:&removalError]) return YES;
+    syslog(LOG_NOTICE, "AquaTransport could not remove an expired verification handoff (adapter 19)");
+    if (!*error) *error = removalError ?: aq_error(48,
+        @"Could not retire the saved verification session. Restart sign-in.");
+    return NO;
+}
+
+
+static NSDictionary *aq_login(AQGSAProtocol *owner, NSString *user, NSString *password,
+                              NSURLRequest *request, BOOL ids, NSError **error) {
+    /* Runs on the serial worker queue. No passwords are retained between attempts.
+     * The verified session lives briefly in the peer-authenticated local broker so
+     * Mavericks may replace its authentication helper between password and code. */
     NSString *account = [user lowercaseString];
-    NSDictionary *pending = [AQPending objectForKey:account];
+    NSData *pendingKey = aq_pending_key(account, request, ids);
+    if (!pendingKey) { *error = aq_error(48, @"Could not identify the verification request."); return nil; }
+    NSDictionary *pending = aq_pending_load(owner, pendingKey, error);
+    if (*error) return nil;
     if (pending) {
         NSUInteger length = [password length];
         NSNumber *originalLength = [pending objectForKey:@"passwordLength"];
@@ -592,14 +674,15 @@ static NSDictionary *aq_login(AQGSAProtocol *owner, NSString *user, NSString *pa
         if (code && [code rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location == NSNotFound) {
             NSString *pet = nil;
             if (!aq_second_factor(owner, [pending objectForKey:@"identity"], [pending objectForKey:@"device"], code, &pet, error)) return nil;
-            NSMutableDictionary *session = [[aq_dict([pending objectForKey:@"session"]) mutableCopy] autorelease];
-            if (!session) { *error = aq_error(26, @"Missing verification session."); return nil; }
+            NSMutableDictionary *session = [NSMutableDictionary dictionaryWithObject:
+                [pending objectForKey:@"adsid"] forKey:@"adsid"];
+            [session setObject:[pending objectForKey:@"DsPrsId"] forKey:@"DsPrsId"];
             [session setObject:@{@"com.apple.gs.idms.pet":@{@"token":pet}} forKey:@"t"];
-            [AQPending removeObjectForKey:account];
+            if (!aq_pending_forget(owner, pendingKey, error)) return nil;
             return session;
         }
         /* The original password or changed input starts a fresh exchange. */
-        [AQPending removeObjectForKey:account];
+        if (!aq_pending_forget(owner, pendingKey, error)) return nil;
     }
     NSDictionary *headers = aq_anisette(owner, error);
     if (!headers) return nil;
@@ -651,8 +734,9 @@ static NSDictionary *aq_login(AQGSAProtocol *owner, NSString *user, NSString *pa
                 [secondary isEqual:@"trustedDeviceSecondaryAuth"] ? "trusted-device" : "other";
             syslog(LOG_NOTICE, "AquaTransport GrandSlam verification required (method=%s, hsc=%ld, hint=%s, adapter 18)", method, (long)hsc,
                 aq_string([spd objectForKey:@"au"]) ? "session" : secondary ? "status" : "absent");
-            NSString *dsid = aq_string([spd objectForKey:@"adsid"]), *token = aq_string([spd objectForKey:@"GsIdmsToken"]);
-            if (!dsid || !token) { *error = aq_error(26, @"Missing verification session."); return nil; }
+            NSString *dsid = aq_string([spd objectForKey:@"adsid"]), *account = aq_account_identifier([spd objectForKey:@"DsPrsId"]);
+            NSString *token = aq_string([spd objectForKey:@"GsIdmsToken"]);
+            if (!dsid || !account || !token) { *error = aq_error(26, @"Missing verification session."); return nil; }
             NSString *identity = aq_base64([[NSString stringWithFormat:@"%@:%@", dsid, token] dataUsingEncoding:NSUTF8StringEncoding]);
             /* Request the normal approval prompt for every authenticated 409.
              * au is only a server hint and must not suppress notification. */
@@ -660,11 +744,13 @@ static NSDictionary *aq_login(AQGSAProtocol *owner, NSString *user, NSString *pa
             if (!aq_second_factor(owner, identity, [headers objectForKey:@"X-Mme-Device-Id"], nil, NULL, &notificationError))
                 syslog(LOG_NOTICE, "AquaTransport could not request an automatic trusted-device prompt; manual verification code remains available (adapter 14)");
             if ([owner isStopped]) { *error = aq_error(NSUserCancelledError, @"Sign-in cancelled."); return nil; }
-            if ([AQPending count] >= 32) [AQPending removeAllObjects];
-            [AQPending setObject:[NSDictionary dictionaryWithObjectsAndKeys:identity, @"identity",
-                spd, @"session", [headers objectForKey:@"X-Mme-Device-Id"], @"device",
+            NSDictionary *pendingSession = [NSDictionary dictionaryWithObjectsAndKeys:identity, @"identity",
+                [headers objectForKey:@"X-Mme-Device-Id"], @"device",
+                dsid, @"adsid",
+                account, @"DsPrsId",
                 [NSNumber numberWithUnsignedInteger:[password length]], @"passwordLength",
-                [NSDate dateWithTimeIntervalSinceNow:300], @"expires", nil] forKey:account];
+                [NSDate dateWithTimeIntervalSinceNow:AQ_PENDING_LIFETIME], @"expires", nil];
+            if (!aq_pending_store(owner, pendingKey, pendingSession, error)) return nil;
             *error = aq_error(401, @"Enter the six-digit verification code, either by itself or immediately after your password."); return nil;
         }
         if (secondary || hsc != 200) {
@@ -753,7 +839,7 @@ static NSDictionary *aq_bridge(AQGSAProtocol *owner, NSURLRequest *original, NSE
     syslog(LOG_NOTICE, "AquaTransport iCloud credentials decoded (adapter 18, source %s, account case normalized %s)",
         [[[original valueForHTTPHeaderField:@"Authorization"] lowercaseString] hasPrefix:@"basic "] ? "Basic" : "plist",
         [submittedUser isEqual:user] ? "no" : "yes");
-    NSDictionary *session = aq_login(owner, user, [credentials objectAtIndex:1], error);
+    NSDictionary *session = aq_login(owner, user, [credentials objectAtIndex:1], original, idsBody != nil, error);
     if (!session) return nil;
     NSString *pet = aq_string([aq_dict([aq_dict([session objectForKey:@"t"]) objectForKey:@"com.apple.gs.idms.pet"]) objectForKey:@"token"]);
     if (!pet) { *error = aq_error(31, @"Apple did not issue an iCloud password-equivalent token."); return nil; }
@@ -1131,7 +1217,6 @@ static NSData *aq_mail_initial_response(id self, SEL selector) {
 __attribute__((constructor)) static void aq_gsa_register(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     AQQueue = [[NSOperationQueue alloc] init]; [AQQueue setMaxConcurrentOperationCount:1];
-    AQPending = [[NSMutableDictionary alloc] init];
     [NSURLProtocol registerClass:[AQGSAProtocol class]];
     [NSURLProtocol registerClass:[AQDAVProtocol class]];
     [AQMailTokenAdapter install];

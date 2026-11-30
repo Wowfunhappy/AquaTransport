@@ -1,7 +1,9 @@
 /* Socket-activated native Anisette generator. Clients can generate device headers,
- * transform Apple's resynchronization challenge, or persist returned routing.
- * Account identities/passwords/tokens never cross IPC. Apple's provisioning HTTPS
- * exchange runs for missing native state or bounded missing-routing recovery. */
+ * transform Apple's resynchronization challenge, or persist returned routing. It
+ * also holds a verified two-factor session in root-owned memory while a legacy
+ * client replaces its authentication process. Passwords and account names never
+ * cross IPC. Apple's provisioning HTTPS exchange runs for missing native state or
+ * bounded missing-routing recovery. */
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #include <openssl/evp.h>
@@ -15,9 +17,13 @@
 #include <grp.h>
 #include <sys/wait.h>
 #include <sys/select.h>
+#include <sys/stat.h>
+#include <libproc.h>
 #include <mach/mach_time.h>
 #include <syslog.h>
 #include "aquatransport_anisette_service.h"
+#define AQ_PENDING_STATE_IMPLEMENTATION 1
+#include "aquatransport_pending_state.h"
 #include "aquatransport_client_info.inc"
 
 static NSString *const AQErrorDomain = @"AquaTransport.iCloud";
@@ -178,6 +184,66 @@ static double serviceTime(void) {
     mach_timebase_info_data_t scale; mach_timebase_info(&scale);
     return (double)mach_absolute_time()*scale.numer/scale.denom/1e9;
 }
+static BOOL pendingPeerIdentity(int client, struct aq_pending_identity *identity) {
+    uid_t uid; gid_t gid;
+    pid_t pid = 0;
+    socklen_t length = sizeof pid;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    struct stat executable;
+    if (getpeereid(client, &uid, &gid) || uid < 500 || uid == (uid_t)-1 ||
+        getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) ||
+        length != sizeof pid || pid <= 0 || proc_pidpath(pid, path, sizeof path) <= 0 ||
+        stat(path, &executable) || !S_ISREG(executable.st_mode)) return NO;
+    identity->uid = uid;
+    identity->executable_device = executable.st_dev;
+    identity->executable_inode = executable.st_ino;
+    return YES;
+}
+/* Operations 4-6 never enter a worker. The broker binds the opaque account key
+ * and payload to kernel-derived peer credentials and the peer executable inode.
+ * A one-byte result precedes an optional load payload. */
+static BOOL pendingRequest(int client, struct aq_pending_state *state) {
+    struct aq_pending_identity identity;
+    struct timeval limit = {3, 0};
+    unsigned char operation = 0, *request = NULL, *reply = NULL;
+    uint32_t wireLength = 0, requestLength, replyLength = 1;
+    const struct aq_pending_record *record = NULL;
+    BOOL sent = NO;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
+    if (!pendingPeerIdentity(client, &identity) ||
+        recv(client, &operation, 1, 0) != 1 || operation < 4 || operation > 6 ||
+        !receiveAll(client, &wireLength, sizeof wireLength)) return NO;
+    requestLength = ntohl(wireLength);
+    if (requestLength < AQ_PENDING_KEY_LENGTH ||
+        requestLength > AQ_PENDING_KEY_LENGTH + AQ_PENDING_MAX_PAYLOAD ||
+        (operation != 4 && requestLength != AQ_PENDING_KEY_LENGTH)) return NO;
+    request = malloc(requestLength);
+    if (!request || !receiveAll(client, request, requestLength)) goto done;
+    reply = malloc(AQ_PENDING_MAX_PAYLOAD + 1);
+    if (!reply) goto done;
+    reply[0] = 0;
+    if (operation == 4) {
+        reply[0] = aq_pending_put(state, &identity, request,
+            request + AQ_PENDING_KEY_LENGTH, requestLength - AQ_PENDING_KEY_LENGTH, serviceTime());
+    } else if (operation == 5) {
+        record = aq_pending_get(state, &identity, request, serviceTime());
+        if (record) {
+            reply[0] = 1;
+            memcpy(reply + 1, record->payload, record->length);
+            replyLength += record->length;
+        }
+    } else {
+        reply[0] = aq_pending_remove(state, &identity, request, serviceTime());
+    }
+    wireLength = htonl(replyLength);
+    sent = sendAll(client, &wireLength, sizeof wireLength) &&
+        sendAll(client, reply, replyLength);
+done:
+    if (request) { aq_pending_wipe(request, requestLength); free(request); }
+    if (reply) { aq_pending_wipe(reply, replyLength); free(reply); }
+    return sent;
+}
 static pid_t startWorker(int client, int listener) {
     uid_t uid; gid_t peerGroup;
     if (getpeereid(client, &uid, &peerGroup) || uid < 500 || uid == (uid_t)-1) return -1;
@@ -246,16 +312,28 @@ int main(int argc, char **argv) {
     fcntl(listener, F_SETFD, FD_CLOEXEC);
     /* launchd keeps the socket open while this job is idle or not running. */
     double lastActivity = serviceTime();
-    while (!stopping && serviceTime() < lastActivity+30) {
+    struct aq_pending_state pending; memset(&pending, 0, sizeof pending);
+    while (!stopping) {
+        double now = serviceTime();
+        if (now >= lastActivity+30 && !aq_pending_active(&pending, now)) break;
         fd_set ready; FD_ZERO(&ready); FD_SET(listener, &ready);
         struct timeval tick = {1, 0};
         if (select(listener+1, &ready, NULL, NULL, &tick) <= 0) continue;
         int client = accept(listener, NULL, NULL); if (client < 0) continue;
         fcntl(client, F_SETFD, FD_CLOEXEC);
-        pid_t child = startWorker(client, listener);
+        struct timeval limit = {3, 0};
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+        unsigned char operation = 0;
+        ssize_t peeked = recv(client, &operation, 1, MSG_PEEK);
+        pid_t child = -1;
+        if (peeked == 1 && operation >= 4 && operation <= 6)
+            pendingRequest(client, &pending);
+        else if (peeked == 1)
+            child = startWorker(client, listener);
         close(client);
         finishWorker(child);
         lastActivity = serviceTime();
     }
+    aq_pending_clear(&pending);
     close(listener); return 0;
 }
