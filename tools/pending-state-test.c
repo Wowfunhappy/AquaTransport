@@ -42,6 +42,25 @@ int main(void) {
 
     aq_pending_clear(&state);
     assert(!aq_pending_active(&state, 501));
+
+    /* The global bound is independent of the per-user bound. */
+    for (i = 0; i < AQ_PENDING_MAX_RECORDS; i++) {
+        struct aq_pending_identity identity = { i < AQ_PENDING_MAX_PER_USER ? 501 : 502, 10, 20 };
+        key(k, 100 + i);
+        assert(aq_pending_put(&state, &identity, k, payload, sizeof payload, 1000));
+    }
+    struct aq_pending_identity third_user = {503, 10, 20};
+    key(k, 200);
+    assert(!aq_pending_put(&state, &third_user, k, payload, sizeof payload, 1000));
+    key(k, 100);
+    assert(aq_pending_remove(&state, &first, k, 1001));
+    key(k, 200);
+    assert(aq_pending_put(&state, &third_user, k, payload, sizeof payload, 1001));
+    key(k, 201);
+    assert(aq_pending_put(&state, &third_user, k, payload, sizeof payload, 1300));
+
+    aq_pending_clear(&state);
+    assert(!aq_pending_active(&state, 1300));
     puts("PASS: pending 2FA state is bounded, expiring, removable and isolated by user and executable");
     return 0;
 }

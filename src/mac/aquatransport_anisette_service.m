@@ -184,16 +184,56 @@ static double serviceTime(void) {
     mach_timebase_info_data_t scale; mach_timebase_info(&scale);
     return (double)mach_absolute_time()*scale.numer/scale.denom/1e9;
 }
+static BOOL pendingSetTimeouts(int fd) {
+    struct timeval limit = {3, 0};
+    return !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) &&
+        !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
+}
+static BOOL pendingSecureParents(const char *path, uid_t trustedOwner) {
+    char parent[PROC_PIDPATHINFO_MAXSIZE];
+    size_t length = strlen(path);
+    if (!length || path[0] != '/' || length >= sizeof parent) return NO;
+    memcpy(parent, path, length + 1);
+    for (;;) {
+        char *slash = strrchr(parent, '/');
+        if (!slash) return NO;
+        if (slash == parent) parent[1] = '\0';
+        else *slash = '\0';
+        struct stat directory;
+        if (lstat(parent, &directory) || !S_ISDIR(directory.st_mode) ||
+            (directory.st_uid != 0 && directory.st_uid != trustedOwner) ||
+            (directory.st_mode & (S_IWGRP|S_IWOTH))) return NO;
+        if (parent[1] == '\0') return YES;
+    }
+}
+static BOOL pendingExecutableIdentity(const char *path, uid_t trustedOwner, struct stat *identity) {
+    struct stat before, opened, after;
+    if (!path || !identity || lstat(path, &before) || !S_ISREG(before.st_mode) ||
+        before.st_uid != trustedOwner || (before.st_mode & (S_IWGRP|S_IWOTH)) ||
+        !pendingSecureParents(path, trustedOwner)) return NO;
+    int fd = open(path, O_RDONLY|O_NOFOLLOW);
+    if (fd < 0) return NO;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    BOOL valid = !fstat(fd, &opened) && !lstat(path, &after) &&
+        S_ISREG(opened.st_mode) && opened.st_uid == trustedOwner &&
+        !(opened.st_mode & (S_IWGRP|S_IWOTH)) &&
+        before.st_dev == opened.st_dev && before.st_ino == opened.st_ino &&
+        after.st_dev == opened.st_dev && after.st_ino == opened.st_ino;
+    close(fd);
+    if (valid) *identity = opened;
+    return valid;
+}
 static BOOL pendingPeerIdentity(int client, struct aq_pending_identity *identity) {
     uid_t uid; gid_t gid;
     pid_t pid = 0;
     socklen_t length = sizeof pid;
-    char path[PROC_PIDPATHINFO_MAXSIZE];
+    char before[PROC_PIDPATHINFO_MAXSIZE], after[PROC_PIDPATHINFO_MAXSIZE];
     struct stat executable;
     if (getpeereid(client, &uid, &gid) || uid < 500 || uid == (uid_t)-1 ||
         getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) ||
-        length != sizeof pid || pid <= 0 || proc_pidpath(pid, path, sizeof path) <= 0 ||
-        stat(path, &executable) || !S_ISREG(executable.st_mode)) return NO;
+        length != sizeof pid || pid <= 0 || proc_pidpath(pid, before, sizeof before) <= 0 ||
+        !pendingExecutableIdentity(before, 0, &executable) ||
+        proc_pidpath(pid, after, sizeof after) <= 0 || strcmp(before, after)) return NO;
     identity->uid = uid;
     identity->executable_device = executable.st_dev;
     identity->executable_inode = executable.st_ino;
@@ -204,14 +244,11 @@ static BOOL pendingPeerIdentity(int client, struct aq_pending_identity *identity
  * A one-byte result precedes an optional load payload. */
 static BOOL pendingRequest(int client, struct aq_pending_state *state) {
     struct aq_pending_identity identity;
-    struct timeval limit = {3, 0};
     unsigned char operation = 0, *request = NULL, *reply = NULL;
     uint32_t wireLength = 0, requestLength, replyLength = 1;
     const struct aq_pending_record *record = NULL;
     BOOL sent = NO;
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
-    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
-    if (!pendingPeerIdentity(client, &identity) ||
+    if (!pendingSetTimeouts(client) || !pendingPeerIdentity(client, &identity) ||
         recv(client, &operation, 1, 0) != 1 || operation < 4 || operation > 6 ||
         !receiveAll(client, &wireLength, sizeof wireLength)) return NO;
     requestLength = ntohl(wireLength);
@@ -321,8 +358,7 @@ int main(int argc, char **argv) {
         if (select(listener+1, &ready, NULL, NULL, &tick) <= 0) continue;
         int client = accept(listener, NULL, NULL); if (client < 0) continue;
         fcntl(client, F_SETFD, FD_CLOEXEC);
-        struct timeval limit = {3, 0};
-        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+        if (!pendingSetTimeouts(client)) { close(client); continue; }
         unsigned char operation = 0;
         ssize_t peeked = recv(client, &operation, 1, MSG_PEEK);
         pid_t child = -1;
