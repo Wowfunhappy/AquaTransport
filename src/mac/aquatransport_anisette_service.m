@@ -223,17 +223,58 @@ static BOOL pendingExecutableIdentity(const char *path, uid_t trustedOwner, stru
     if (valid) *identity = opened;
     return valid;
 }
-static BOOL pendingPeerIdentity(int client, struct aq_pending_identity *identity) {
+static BOOL pendingSocketPair(const struct socket_fdinfo *server,
+                              const struct socket_fdinfo *client) {
+    const struct socket_info *a = &server->psi, *b = &client->psi;
+    return a->soi_family == AF_UNIX && b->soi_family == AF_UNIX &&
+        a->soi_type == SOCK_STREAM && b->soi_type == SOCK_STREAM &&
+        a->soi_kind == SOCKINFO_UN && b->soi_kind == SOCKINFO_UN &&
+        (a->soi_state & SOI_S_ISCONNECTED) && (b->soi_state & SOI_S_ISCONNECTED) &&
+        a->soi_so == b->soi_proto.pri_un.unsi_conn_so &&
+        b->soi_so == a->soi_proto.pri_un.unsi_conn_so &&
+        a->soi_pcb == b->soi_proto.pri_un.unsi_conn_pcb &&
+        b->soi_pcb == a->soi_proto.pri_un.unsi_conn_pcb;
+}
+static BOOL pendingSocketClaim(int accepted, pid_t pid, int descriptor, uid_t expectedUID) {
+    struct proc_bsdinfo processBefore, processAfter;
+    struct socket_fdinfo serverBefore, serverAfter, clientBefore, clientAfter;
+    uid_t peerUID; gid_t peerGID;
+    if (pid <= 0 || descriptor < 0 || getpeereid(accepted, &peerUID, &peerGID) ||
+        peerUID != expectedUID ||
+        proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &processBefore, sizeof processBefore) != sizeof processBefore ||
+        processBefore.pbi_pid != (uint32_t)pid || processBefore.pbi_uid != expectedUID ||
+        proc_pidfdinfo(getpid(), accepted, PROC_PIDFDSOCKETINFO,
+            &serverBefore, sizeof serverBefore) != sizeof serverBefore ||
+        proc_pidfdinfo(pid, descriptor, PROC_PIDFDSOCKETINFO,
+            &clientBefore, sizeof clientBefore) != sizeof clientBefore ||
+        !pendingSocketPair(&serverBefore, &clientBefore) ||
+        proc_pidfdinfo(getpid(), accepted, PROC_PIDFDSOCKETINFO,
+            &serverAfter, sizeof serverAfter) != sizeof serverAfter ||
+        proc_pidfdinfo(pid, descriptor, PROC_PIDFDSOCKETINFO,
+            &clientAfter, sizeof clientAfter) != sizeof clientAfter ||
+        proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &processAfter, sizeof processAfter) != sizeof processAfter ||
+        processBefore.pbi_pid != processAfter.pbi_pid ||
+        processBefore.pbi_uid != processAfter.pbi_uid ||
+        processBefore.pbi_start_tvsec != processAfter.pbi_start_tvsec ||
+        processBefore.pbi_start_tvusec != processAfter.pbi_start_tvusec ||
+        !pendingSocketPair(&serverAfter, &clientAfter) ||
+        serverBefore.psi.soi_so != serverAfter.psi.soi_so ||
+        serverBefore.psi.soi_pcb != serverAfter.psi.soi_pcb ||
+        clientBefore.psi.soi_so != clientAfter.psi.soi_so ||
+        clientBefore.psi.soi_pcb != clientAfter.psi.soi_pcb) return NO;
+    return YES;
+}
+static BOOL pendingPeerIdentity(int client, pid_t pid, int descriptor,
+                                struct aq_pending_identity *identity) {
     uid_t uid; gid_t gid;
-    pid_t pid = 0;
-    socklen_t length = sizeof pid;
     char before[PROC_PIDPATHINFO_MAXSIZE], after[PROC_PIDPATHINFO_MAXSIZE];
     struct stat executable;
     if (getpeereid(client, &uid, &gid) || uid < 500 || uid == (uid_t)-1 ||
-        getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) ||
-        length != sizeof pid || pid <= 0 || proc_pidpath(pid, before, sizeof before) <= 0 ||
+        !pendingSocketClaim(client, pid, descriptor, uid) ||
+        proc_pidpath(pid, before, sizeof before) <= 0 ||
         !pendingExecutableIdentity(before, 0, &executable) ||
-        proc_pidpath(pid, after, sizeof after) <= 0 || strcmp(before, after)) return NO;
+        proc_pidpath(pid, after, sizeof after) <= 0 || strcmp(before, after) ||
+        !pendingSocketClaim(client, pid, descriptor, uid)) return NO;
     identity->uid = uid;
     identity->executable_device = executable.st_dev;
     identity->executable_inode = executable.st_ino;
@@ -244,12 +285,16 @@ static BOOL pendingPeerIdentity(int client, struct aq_pending_identity *identity
  * A one-byte result precedes an optional load payload. */
 static BOOL pendingRequest(int client, struct aq_pending_state *state) {
     struct aq_pending_identity identity;
+    struct aq_pending_peer_claim claim;
     unsigned char operation = 0, *request = NULL, *reply = NULL;
     uint32_t wireLength = 0, requestLength, replyLength = 1;
     const struct aq_pending_record *record = NULL;
     BOOL sent = NO;
-    if (!pendingSetTimeouts(client) || !pendingPeerIdentity(client, &identity) ||
-        recv(client, &operation, 1, 0) != 1 || operation < 4 || operation > 6 ||
+    if (!pendingSetTimeouts(client) || recv(client, &operation, 1, 0) != 1 ||
+        operation < 4 || operation > 6 ||
+        !receiveAll(client, &claim, sizeof claim) ||
+        !pendingPeerIdentity(client, (pid_t)ntohl(claim.pid),
+            (int)ntohl(claim.descriptor), &identity) ||
         !receiveAll(client, &wireLength, sizeof wireLength)) return NO;
     requestLength = ntohl(wireLength);
     if (requestLength < AQ_PENDING_KEY_LENGTH ||

@@ -14,6 +14,7 @@
 #include <openssl/sha.h>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
+#include "../src/mac/aquatransport_anisette_service.h"
 #define AQ_PENDING_STATE_IMPLEMENTATION 1
 #include "../src/mac/aquatransport_pending_state.h"
 #include "local-anisette-fixture.h"
@@ -104,7 +105,11 @@ static NSData *pendingBrokerRequest(unsigned char operation, NSData *key, NSData
     NSMutableData *request = [NSMutableData dataWithData:key];
     if (payload) [request appendData:payload];
     uint32_t length = htonl((uint32_t)[request length]);
-    assert(brokerIO(fd, &operation, 1, YES) && brokerIO(fd, &length, sizeof length, YES) &&
+    struct aq_pending_peer_claim claim = {
+        htonl((uint32_t)getpid()), htonl((uint32_t)fd)
+    };
+    assert(brokerIO(fd, &operation, 1, YES) && brokerIO(fd, &claim, sizeof claim, YES) &&
+        brokerIO(fd, &length, sizeof length, YES) &&
         brokerIO(fd, (void *)[request bytes], [request length], YES) && brokerIO(fd, &length, sizeof length, NO));
     length = ntohl(length); assert(length && length <= AQ_PENDING_MAX_PAYLOAD + 1);
     NSMutableData *reply = [NSMutableData dataWithLength:length];
@@ -161,8 +166,11 @@ static int runPendingBroker(const char *path) {
     while (!finished) {
         int client = accept(listener, NULL, NULL); assert(client >= 0);
         uid_t uid; gid_t gid; assert(!getpeereid(client, &uid, &gid) && uid == geteuid());
-        unsigned char operation = 0; uint32_t wireLength = 0;
+        unsigned char operation = 0; struct aq_pending_peer_claim claim;
+        uint32_t wireLength = 0;
         assert(brokerIO(client, &operation, 1, NO) && operation >= 4 && operation <= 6 &&
+            brokerIO(client, &claim, sizeof claim, NO) &&
+            (pid_t)ntohl(claim.pid) > 0 && (int)ntohl(claim.descriptor) >= 0 &&
             brokerIO(client, &wireLength, sizeof wireLength, NO));
         uint32_t requestLength = ntohl(wireLength);
         assert(requestLength >= AQ_PENDING_KEY_LENGTH && requestLength <= AQ_PENDING_KEY_LENGTH + AQ_PENDING_MAX_PAYLOAD);

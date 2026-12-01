@@ -154,7 +154,8 @@ server's root identity. The broker obtains each client's user ID from the kernel
 and starts a fresh worker with that user's groups, UID and home directory;
 only the worker calls Apple's native generator. Workers verify the peer again.
 Pending-verification operations stay in the broker and are additionally bound to
-the kernel-derived user ID and executable inode.
+the kernel-derived user ID and the stable device/inode of a root-owned,
+non-writable executable reached only through secure path components.
 The broker supplies the locked machine-state file as descriptor 3; the worker
 validates its ownership and permissions and never opens a user-selected path.
 The socket accepts requests to generate device headers, transform an Apple-issued
@@ -323,12 +324,19 @@ through its local broker. Code validation must return explicit success and a usa
 exchange. A code alone also works unless the original password was itself six
 digits long; in that ambiguous case always append the code to the password.
 
-Pending state contains the verified session, device identity, original password
-length and expiry. It contains no plaintext password, password fingerprint or
-account name. The root broker holds it only in memory, bounded to 32 entries per
-user and 64 overall, bound to the requesting user and executable, and expiring
-after five minutes. Records are wiped on removal, expiry or broker exit. A changed
-identity requires restarting sign-in. SMS delivery, account
+Pending state contains only the Apple verification identity token, numeric account
+identifier, device identity, original password length and expiry; the rest of the
+decrypted GrandSlam session is discarded. It contains no plaintext password,
+password fingerprint or account name. The root broker holds it only in memory,
+bounded to 32 entries per user and 64 overall, bound to the requesting user and
+executable, and expiring after five minutes. For iMessage, its opaque key also
+binds the exact accepted URL, client identifier and protocol version. Records are
+wiped on removal, expiry or broker exit. The broker derives the client PID on
+Lion through `proc_pidfdinfo`: the client reports its descriptor, and the broker
+verifies twice that it is the exact peer of the accepted Unix socket before using
+the process executable identity. This avoids relying on `LOCAL_PEERPID`, which is
+not available until Mountain Lion. A changed identity or request context
+requires restarting sign-in. SMS delivery, account
 recovery and terms acceptance are not implemented; an authenticated 409 can retain
 the session for a manually obtained verification code if notification fails.
 
@@ -460,8 +468,11 @@ Adapter 10's offline matrix covers compressed iMessage sign-in, 2FA,
 failed delegates, missing credentials, malformed statuses, rejected redirects,
 invalid server proofs, decompression limits, endpoint scope and the off flag,
 alongside the existing iCloud/DAV/Mail checks. The user confirmed native iMessage sign-in succeeds with adapter 10 on 2026-09-09.
-The `ids-2fa-process-restart` fixture has no process-local pending state, and the
-live broker probe recovers a synthetic session in a replacement process. On
+The `ids-2fa-process-restart` fixture runs two separate authentication clients
+against one temporary Unix-socket broker: the first performs SRP and stores the
+authenticated handoff, while the second submits only the code, performs no SRP
+exchange and consumes the handoff. The separate live broker probe recovers and
+removes a synthetic session in a replacement process. On
 2026-11-30, a real Mavericks Messages login retained its authenticated 409 in PID
 49763, restored it in replacement PID 73414, accepted a code-only retry, obtained
 the Madrid delegate and registered the Mac with iMessage. FaceTime uses the same
@@ -638,9 +649,10 @@ architectures and in a GC host.
 
 With no arguments, `build/gsa-diagnose` checks native provisioning and generates
 local proofs without opening metadata, provisioning, or making HTTP requests. The
-pending-state fixture verifies expiry, bounds and user/executable isolation. The
-`ids-2fa-process-restart` fixture proves that a code-only retry completes without a
-second SRP exchange when no process-local pending state exists.
+pending-state fixture verifies expiry, per-user/global bounds, slot reuse and
+user/executable isolation. The `ids-2fa-process-restart` fixture proves that a
+code-only retry in a replacement process completes without a second SRP exchange;
+its wrong-key client also proves an unrelated lookup cannot consume the handoff.
 `build/anisette-ipc-test --live` exercises the production client and installed helper,
 including an immediately removed synthetic handoff; only use it after checking
 native state to keep the check offline. Both withhold all device-header values. Mock tests

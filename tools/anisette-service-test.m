@@ -41,9 +41,22 @@ static void testPendingExecutableIdentity(void) {
     puts("PASS: pending peer executable identity rejects unstable, symlinked and insecure paths");
 }
 
+static void testPendingSocketClaim(void) {
+    int pair[2], unrelated[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, unrelated));
+    assert(pendingSocketClaim(pair[0], getpid(), pair[1], geteuid()));
+    assert(!pendingSocketClaim(pair[0], getpid(), unrelated[1], geteuid()));
+    assert(!pendingSocketClaim(pair[0], getpid(), pair[1], geteuid()+1));
+    assert(!pendingSocketClaim(pair[0], -1, pair[1], geteuid()));
+    close(pair[0]); close(pair[1]); close(unrelated[0]); close(unrelated[1]);
+    puts("PASS: pending peer PID and descriptor are bound to the accepted Unix socket");
+}
+
 int main(void) {
     NSAutoreleasePool *pool = [NSAutoreleasePool new];
     testPendingExecutableIdentity();
+    testPendingSocketClaim();
     testProvisioning();
     testRoutingRecovery();
     testSynchronization();

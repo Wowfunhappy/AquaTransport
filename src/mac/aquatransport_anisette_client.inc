@@ -51,8 +51,12 @@ static NSData *aq_adi_raw(AQGSAProtocol *owner, NSError **error, const char *pat
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:100];
         NSUInteger fullRequestLength = [request length];
         uint32_t requestLength = (uint32_t)fullRequestLength, wireLength = htonl(requestLength), length = 0;
+        struct aq_pending_peer_claim claim = {
+            htonl((uint32_t)getpid()), htonl((uint32_t)fd)
+        };
         if (operation < 1 || operation > 6 || fullRequestLength > 1024*1024 ||
             !aq_adi_io(fd, &operation, 1, YES, owner, deadline) ||
+            (operation >= 4 && !aq_adi_io(fd, &claim, sizeof claim, YES, owner, deadline)) ||
             (operation != 1 && (!requestLength || !aq_adi_io(fd, &wireLength, sizeof wireLength, YES, owner, deadline) ||
                 !aq_adi_io(fd, (void *)[request bytes], requestLength, YES, owner, deadline))) ||
             !aq_adi_io(fd, &length, sizeof length, NO, owner, deadline)) {

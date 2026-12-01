@@ -21,6 +21,12 @@ static void *serveFixture(void *context) {
     if (n == 1) {
         assert(op == f->operation);
         if (op != 1) {
+            if (op >= 4) {
+                struct aq_pending_peer_claim claim;
+                receiveFixture(client, &claim, sizeof claim);
+                assert(ntohl(claim.pid) == (uint32_t)getpid());
+                assert((int)ntohl(claim.descriptor) >= 0);
+            }
             uint32_t requestLength = 0; receiveFixture(client, &requestLength, sizeof requestLength);
             requestLength = ntohl(requestLength); assert(requestLength == f->requestLength);
             void *request = malloc(requestLength); assert(request);
