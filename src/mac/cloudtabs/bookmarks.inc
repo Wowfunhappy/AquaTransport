@@ -294,7 +294,7 @@ static void AQBookUpdated(CFNotificationCenterRef center,void *observer,CFString
     // Read the shared model on the next main-queue turn, after that operation.
     dispatch_async(dispatch_get_main_queue(),^{
         AQBookmarksQueued=NO;BOOL requested=AQBookmarksNeedRefresh;AQBookmarksNeedRefresh=NO;
-        [self startOnMain];if(requested && AQBookAccount())[AQSafariTabsAdapter requestRefresh];
+        [self startOnMain];if(requested && AQBookAccount())[AQSafariTabsAdapter requestBookmarksRefresh];
     });
 }
 + (void)startOnMain {
@@ -319,7 +319,7 @@ static void AQBookUpdated(CFNotificationCenterRef center,void *observer,CFString
         NSDictionary *snapshot=AQBookSnapshot();if(!snapshot)return;
         NSDictionary *old=AQBookRead(@"local-bookmarks.plist");
         if([[old objectForKey:@"Token"] isEqual:[snapshot objectForKey:@"Token"]])return;
-        if(AQBookWrite(@"local-bookmarks.plist",snapshot))[AQSafariTabsAdapter requestRefresh];
+        if(AQBookWrite(@"local-bookmarks.plist",snapshot))[AQSafariTabsAdapter requestBookmarksRefresh];
     } @finally {AQBookmarksCapturing=NO;}
 }
 + (void)applyIncoming {
@@ -375,6 +375,6 @@ static void AQBookUpdated(CFNotificationCenterRef center,void *observer,CFString
     }
     [self capture];NSDictionary *after=AQBookSnapshot();
     AQBookWrite(@"bookmarks-ack.plist",@{@"Version":@1,@"Account":account,@"Transaction":transaction,@"Applied":@(applied),@"Reason":reason,@"Token":[after objectForKey:@"Token"]?:@""});
-    [AQSafariTabsAdapter requestRefresh];
+    [AQSafariTabsAdapter requestBookmarksRefresh];
 }
 @end

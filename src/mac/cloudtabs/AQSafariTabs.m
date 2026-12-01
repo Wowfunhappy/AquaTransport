@@ -115,6 +115,9 @@ static BOOL AQRefresh(void) {
 + (void)startEvents;
 + (void)cacheChanged;
 + (void)requestRefresh;
++ (void)requestTabsRefresh;
++ (void)requestBookmarksRefresh;
++ (void)requestHistoryRefresh;
 + (void)startForCurrentProcess;
 + (void)applicationDidLaunch:(NSNotification *)notification;
 + (void)savedDictionary:(id)dictionary forKey:(id)key;
@@ -128,13 +131,13 @@ static id AQGetter(id self,SEL command) {
 }
 
 static void AQShown(id self,SEL cmd,id notification) {
-    ((void(*)(id,SEL,id))AQNativeShow)(self,cmd,notification);[AQSafariTabsAdapter requestRefresh];
+    ((void(*)(id,SEL,id))AQNativeShow)(self,cmd,notification);[AQSafariTabsAdapter requestTabsRefresh];
 }
 static void AQChanged(id self,SEL cmd,id notification) {
-    ((void(*)(id,SEL,id))AQNativeChange)(self,cmd,notification);[AQSafariTabsAdapter requestRefresh];
+    ((void(*)(id,SEL,id))AQNativeChange)(self,cmd,notification);[AQSafariTabsAdapter requestTabsRefresh];
 }
 static void AQSaved(id self,SEL cmd) {
-    ((void(*)(id,SEL))AQNativeSave)(self,cmd);[AQSafariTabsAdapter requestRefresh];
+    ((void(*)(id,SEL))AQNativeSave)(self,cmd);[AQSafariTabsAdapter requestTabsRefresh];
 }
 static void AQAccountChanged(id self,SEL cmd,id notification) {
     ((void(*)(id,SEL,id))AQNativeAccount)(self,cmd,notification);[AQSafariTabsAdapter cacheChanged];[AQSafariTabsAdapter requestRefresh];
@@ -233,7 +236,7 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
     if(fsync(fd))ok=NO;close(fd);
     if(ok)ok=!rename(temporary.fileSystemRepresentation,[[directory stringByAppendingPathComponent:@"local-tabs.plist"] fileSystemRepresentation]);
     if(!ok)unlink(temporary.fileSystemRepresentation);
-    if(ok){[self startEvents];[self requestRefresh];}
+    if(ok){[self startEvents];[self requestTabsRefresh];}
 }
 + (void)removedDictionaryForKey:(id)key {
     id store=((id(*)(id,SEL))objc_msgSend)(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"sharedCloudTabStore"));
@@ -277,15 +280,19 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
     // module loads. Bridge that first access once; later reads use the cache.
     [self requestRefresh];
 }
-+ (void)requestRefresh {
++ (void)requestRefreshForFeature:(NSString *)feature {
     if(tf_flag("disable-safari-cloudtabs") || !AQCurrentAccount().length) return;
-    NSString *name=[NSString stringWithFormat:@"org.aquatransport.cloudtabs.refresh.%u",getuid()];
+    NSString *name=feature.length?[NSString stringWithFormat:@"org.aquatransport.cloudtabs.%@.refresh.%u",feature,getuid()]:[NSString stringWithFormat:@"org.aquatransport.cloudtabs.refresh.%u",getuid()];
     notify_post(name.UTF8String);
     // Register through the existing coordinator in this GUI session. Calls
     // are coalesced while it runs; there is no login watcher or refresh timer.
     if(__sync_bool_compare_and_swap(&AQBootstrapPending,0,1))
         dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),NULL,AQEnsureWorker);
 }
++ (void)requestRefresh {[self requestRefreshForFeature:nil];}
++ (void)requestTabsRefresh {[self requestRefreshForFeature:@"tabs"];}
++ (void)requestBookmarksRefresh {[self requestRefreshForFeature:@"bookmarks"];}
++ (void)requestHistoryRefresh {[self requestRefreshForFeature:@"history"];}
 + (void)cacheChanged {
     @synchronized(self) {AQRefresh();AQScheduleForModernDevices();}
     // A getter may already have read the new file before this completion

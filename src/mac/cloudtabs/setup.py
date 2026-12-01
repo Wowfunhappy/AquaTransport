@@ -30,12 +30,20 @@ TEMPORARY = (
 def clear_saved_state():
     # Explicit Safari disable/re-enable only. No discovery or migration of old
     # AquaTransport versions, and never remove the inode used for locking.
-    names=TEMPORARY+('session.plist','safari-service-keys.plist','bookmarks-service-keys.plist','history-service-keys.plist','devices.plist','status.json','local-tabs.plist','publish-state.plist','local-bookmarks.plist','bookmarks-pending.plist','bookmarks-incoming.plist','bookmarks-ack.plist','local-history.plist','history-pending.plist','history-incoming.plist','history-ack.plist','history-native-diagnostic.plist')
+    names=TEMPORARY+('session.plist','safari-service-keys.plist','bookmarks-service-keys.plist','history-service-keys.plist','history-cloud-cache.plist','devices.plist','status.json','local-tabs.plist','publish-state.plist','local-bookmarks.plist','bookmarks-pending.plist','bookmarks-incoming.plist','bookmarks-ack.plist','local-history.plist','local-history-meta.plist','history-state-journal.plist','history-pending.plist','history-incoming.plist','history-ack.plist','history-native-diagnostic.plist')
     for name in names:
         try:(STATE/name).unlink()
         except MissingFile:pass
     prefixes=tuple(name+'-' for name in names)+('session-',)
     for item in STATE.iterdir():
+        if item.name.startswith('history-cloud-cache-') and item.name.endswith('.plist'):
+            try:item.unlink()
+            except MissingFile:pass
+            continue
+        if item.name.startswith('history-local-') and item.name.endswith('.plist'):
+            try:item.unlink()
+            except MissingFile:pass
+            continue
         if item.name.endswith('.new') and item.name.startswith(prefixes):
             try:item.unlink()
             except MissingFile:pass

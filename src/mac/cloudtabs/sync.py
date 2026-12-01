@@ -19,7 +19,7 @@ from compat import Path
 from client import CloudKit, CloudError, CloudHTTPError, STATE, private_read, private_write, parse, sub, text
 from keychain import unarchive
 from pcs import decrypt_zone
-from events import Channel, post
+from events import Channels, post
 from publish import snapshot as local_snapshot,publish,device_id
 import bookmarks
 import history
@@ -90,7 +90,13 @@ def status(state,**extra):
     private_write('status.json',json.dumps(value,sort_keys=True).encode('utf-8'))
 
 
-def synchronize(client=None,cached=False,preparing_account=None):
+def previous_status():
+    try:value=json.loads(private_read('status.json').decode('utf-8'))
+    except (MissingFile,ValueError,UnicodeError):return {}
+    return value if isinstance(value,dict) else {}
+
+
+def synchronize(client=None,cached=False,preparing_account=None,features=None):
     flags=Path('/usr/share/aquatransport/config/flags.txt')
     if flags.is_file() and 'disable-safari-cloudtabs' in flags.read_text().splitlines():
         save_devices('',{});status('disabled');return None
@@ -100,60 +106,65 @@ def synchronize(client=None,cached=False,preparing_account=None):
         raise RuntimeError('The active iCloud account changed during authorization')
     if not account or account!=saved.get('dsid'):
         save_devices('',{});status('account-unavailable');return None
-    records=[]
-    local=local_snapshot(account) if preparing_account is None else None
-    own=device_id(local) if local else None
-    if cached:
-        cache=plistlib.loads(private_read('zone-0.plist'))
-        records=decrypt_zone(cache)
-    else:
-        if client and (client.account.get('dsid')!=account or client.account.get('tokens')!=saved.get('tokens')):client=None
-        client=client or CloudKit()
-        zones=client.zones()
-        tab_zones=0
-        for raw in zones:
-            zone=parse(raw)
-            identifier=zone.get(1,[None])[0]
-            if text(sub(parse(identifier),1),1)!='CloudTabs':continue
-            try:items=client.records(identifier)
-            except CloudError as error:
-                if error.client==4 and error.description=='Zone blocked':continue
-                raise
-            if preparing_account is None and not local and not any(text(sub(parse(item),3),1) in ('CloudTab','CloudTabDevice') for item in items):continue
-            cache={'zone':raw,'records':items}
-            decoded=decrypt_zone(cache)
-            if local and preparing_account is None:
-                own,_=publish(client,raw,items,decoded,local,lambda:current_account()==account)
-            records.extend(record for record in decoded if own is None or (record['id']!=own and record['fields'].get('OwningDevice')!=own));tab_zones+=1
-        if not tab_zones:
-            # An empty, successful container read is a valid cleared tab list.
-            records=[]
-    devices=devices_from_records(records)
+    requested=set(features or ('tabs','bookmarks','history'))
+    if not requested.issubset(set(('tabs','bookmarks','history'))):raise ValueError('Unsupported Safari sync feature')
+    run_tabs=preparing_account is not None or 'tabs' in requested
+    records=[];local=None;devices={};tab_zones=0
+    if run_tabs:
+        local=local_snapshot(account) if preparing_account is None else None
+        own=device_id(local) if local else None
+        if cached:
+            cache=plistlib.loads(private_read('zone-0.plist'))
+            records=decrypt_zone(cache)
+        else:
+            if client and (client.account.get('dsid')!=account or client.account.get('tokens')!=saved.get('tokens')):client=None
+            client=client or CloudKit()
+            zones=client.zones()
+            for raw in zones:
+                zone=parse(raw)
+                identifier=zone.get(1,[None])[0]
+                if text(sub(parse(identifier),1),1)!='CloudTabs':continue
+                try:items=client.records(identifier)
+                except CloudError as error:
+                    if error.client==4 and error.description=='Zone blocked':continue
+                    raise
+                if preparing_account is None and not local and not any(text(sub(parse(item),3),1) in ('CloudTab','CloudTabDevice') for item in items):continue
+                cache={'zone':raw,'records':items}
+                decoded=decrypt_zone(cache)
+                if local and preparing_account is None:
+                    own,_=publish(client,raw,items,decoded,local,lambda:current_account()==account)
+                records.extend(record for record in decoded if own is None or (record['id']!=own and record['fields'].get('OwningDevice')!=own));tab_zones+=1
+            if not tab_zones:
+                # An empty, successful container read is a valid cleared tab list.
+                records=[]
+        devices=devices_from_records(records)
     if preparing_account is not None:
         # Validate access and retain Safari-specific keys before the native
         # checkbox is committed. Publishing the UI cache belongs to normal sync.
         if not tab_zones:
             private_write('safari-service-keys.plist',plistlib.dumps([],fmt=plistlib.FMT_BINARY))
         return client
-    changed=save_devices(account,devices)
-    count=sum(len(device['Tabs']) for device in devices.values())
-    bookmark_state=None
-    try:bookmark_state=bookmarks.synchronize(account,lambda:current_account()==account)
-    except Exception as error:
-        bookmark_state={'state':'waiting-for-native-event','error':type(error).__name__}
-        log('Safari bookmark sync stopped: '+type(error).__name__,flush=True)
-    history_state=None
-    try:history_state=history.synchronize(account,lambda:current_account()==account)
-    except Exception as error:
-        history_state={'state':'waiting-for-native-event','error':type(error).__name__}
-        log('Safari History sync stopped: '+type(error).__name__,flush=True)
-    status('ok',devices=len(devices),tabs=count,publishedTabs=len(local['Tabs']) if local else 0,bookmarks=bookmark_state,history=history_state)
-    log('Safari cloud tabs synchronized: devices=%d tabs=%d changed=%s'%(len(devices),count,changed),flush=True)
+    prior=previous_status();details={key:prior[key] for key in ('devices','tabs','publishedTabs','bookmarks','history') if key in prior}
+    if run_tabs:
+        changed=save_devices(account,devices);count=sum(len(device['Tabs']) for device in devices.values())
+        details.update(devices=len(devices),tabs=count,publishedTabs=len(local['Tabs']) if local else 0)
+        log('Safari cloud tabs synchronized: devices=%d tabs=%d changed=%s'%(len(devices),count,changed),flush=True)
+    if 'bookmarks' in requested:
+        try:details['bookmarks']=bookmarks.synchronize(account,lambda:current_account()==account)
+        except Exception as error:
+            details['bookmarks']={'state':'waiting-for-native-event','error':type(error).__name__}
+            log('Safari bookmark sync stopped: '+type(error).__name__,flush=True)
+    if 'history' in requested:
+        try:details['history']=history.synchronize(account,lambda:current_account()==account)
+        except Exception as error:
+            details['history']={'state':'waiting-for-native-event','error':type(error).__name__}
+            log('Safari History sync stopped: '+type(error).__name__,flush=True)
+    status('ok',**details)
     return client
 
 
-def synchronize_with_refresh(client=None,cached=False):
-    try:return synchronize(client,cached)
+def synchronize_with_refresh(client=None,cached=False,features=None):
+    try:return synchronize(client,cached,features=features)
     except (CloudError,CloudHTTPError) as error:
         authentication=(isinstance(error,CloudHTTPError) and error.status==401) or (isinstance(error,CloudError) and error.client in (11,12))
         if not authentication:raise
@@ -162,7 +173,7 @@ def synchronize_with_refresh(client=None,cached=False):
         # Refresh only in response to an authentication failure during a native
         # sync event. There is no independent credential or refresh timer.
         fresh.renew_credentials()
-        return synchronize(fresh,cached)
+        return synchronize(fresh,cached,features=features)
 
 
 def main():
@@ -177,21 +188,22 @@ def main():
         os.close(lock)
         if error.errno in (errno.EACCES,errno.EAGAIN):return
         raise
-    channel=Channel('org.aquatransport.cloudtabs.refresh.%d'%os.getuid()) if args.listen else None
-    client=None
+    channels=Channels({feature:'org.aquatransport.cloudtabs.%srefresh.%d'%(feature+'.' if feature else '',os.getuid())
+                       for feature in ('','tabs','bookmarks','history')}) if args.listen else None
+    client=None;features=None
     try:
         while True:
-            try:client=synchronize_with_refresh(client,args.cached)
+            try:client=synchronize_with_refresh(client,args.cached,features)
             except Exception as error:
                 client=None
                 status('waiting-for-sync-event',error=type(error).__name__)
                 if not args.listen:raise
             if not args.listen:return
-            # Block on Safari's existing save/show/change events. Drain queued
-            # notifications to coalesce them; no refresh timer or polling loop.
-            channel.wait()
+            # Each native feature wakes only its own network path. The empty key
+            # is the account/startup request and deliberately refreshes all three.
+            ready=channels.wait();features=None if '' in ready else ready
     finally:
-        if channel:channel.close()
+        if channels:channels.close()
         os.close(lock)
 
 
