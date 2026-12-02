@@ -72,7 +72,10 @@ class PublishTests(unittest.TestCase):
   self.assertEqual(publish.tab_ids(self.value),list(reversed(ids)))
   self.value['Tabs'].append(dict(self.value['Tabs'][0]))
   self.assertEqual(len(set(publish.tab_ids(self.value))),3)
-  self.value['Tabs'][0]['URL']='file:///private/fixture'
+  self.value['Tabs'][0]['URL']='data:text/plain,caf\N{LATIN SMALL LETTER E WITH ACUTE}'
+  client.private_write('local-tabs.plist',plists.dumps(self.value,fmt=plists.FMT_BINARY))
+  self.assertEqual(publish.snapshot('fixture'),self.value)
+  self.value['Tabs'][0]['URL']='x'*131073
   client.private_write('local-tabs.plist',plists.dumps(self.value,fmt=plists.FMT_BINARY))
   with self.assertRaises(ValueError):publish.snapshot('fixture')
 if __name__=='__main__':unittest.main()

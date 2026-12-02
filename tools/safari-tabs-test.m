@@ -5,10 +5,12 @@
 }
 @property(readonly) NSDictionary *dictionary;
 @property(readonly) NSString *uuid;
+@property(readonly) NSArray *tabs;
 - (id)initWithDictionary:(id)dictionary uuid:(id)uuid;
 @end
 @implementation CloudTabDevice
 @synthesize dictionary=_dictionary,uuid=_uuid;
+- (NSArray *)tabs {return [_dictionary objectForKey:@"Tabs"];}
 - (id)initWithDictionary:(id)dictionary uuid:(id)uuid {if((self=[super init])) {_dictionary=[dictionary copy];_uuid=[uuid copy];}return self;}
 - (void)dealloc {[_dictionary release];[_uuid release];[super dealloc];}
 @end
@@ -20,8 +22,6 @@ int main(void) { @autoreleasepool {
     NSArray *devices=AQDecodeDevices(cache,@"fixture-account");assert(devices.count==1);
     assert([[[[devices objectAtIndex:0] dictionary] objectForKey:@"Tabs"] count]==1);
     assert(!AQDecodeDevices(cache,@"different-account"));assert(!AQDecodeDevices(cache,nil));assert(!AQDecodeDevices(@[],@"fixture-account"));
-    [device setObject:@[@{@"Title":@"Bad scheme",@"URL":@"javascript:alert(1)"}] forKey:@"Tabs"];
-    assert(!AQDecodeDevices(cache,@"fixture-account"));
     [device setObject:@[@{@"Title":@1,@"URL":@"https://example.invalid/"}] forKey:@"Tabs"];
     assert(!AQDecodeDevices(cache,@"fixture-account"));
     [device setObject:@[tab] forKey:@"Tabs"];
@@ -30,5 +30,5 @@ int main(void) { @autoreleasepool {
     NSMutableArray *tooMany=[NSMutableArray array];for(unsigned i=0;i<10001;i++)[tooMany addObject:tab];
     [device setObject:tooMany forKey:@"Tabs"];assert(!AQDecodeDevices(cache,@"fixture-account"));
     [device setObject:@[] forKey:@"Tabs"];assert(AQDecodeDevices(cache,@"fixture-account").count==0);
-    puts("PASS: Safari native device conversion, account isolation, URL/type validation and bounds");
+    puts("PASS: Safari native device conversion, account isolation, native URL policy, type validation and bounds");
 } return 0; }

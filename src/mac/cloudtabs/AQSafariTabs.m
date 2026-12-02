@@ -68,14 +68,14 @@ static NSArray *AQDecodeDevices(id cache, NSString *account) {
             if(![tab isKindOfClass:[NSDictionary class]]) return nil;
             id title=[tab objectForKey:@"Title"],address=[tab objectForKey:@"URL"];
             if(![title isKindOfClass:[NSString class]] || [title length]>65536 || ![address isKindOfClass:[NSString class]] || [address length]>131072) return nil;
-            NSURL *url=[NSURL URLWithString:address];NSString *scheme=[[url scheme] lowercaseString];
-            if(![@[@"http",@"https",@"ftp"] containsObject:scheme?:@""]) return nil;
             [clean addObject:@{@"Title":title,@"URL":address}];
         }
         if(!clean.count) continue;
         NSDictionary *dictionary=@{@"DeviceName":name,@"LastModified":modified,@"Tabs":clean};
         id object=((id(*)(id,SEL,id,id))objc_msgSend)([native alloc],NSSelectorFromString(@"initWithDictionary:uuid:"),dictionary,identifier);
         if(!object) return nil;
+        id nativeTabs=[object respondsToSelector:NSSelectorFromString(@"tabs")]?((id(*)(id,SEL))objc_msgSend)(object,NSSelectorFromString(@"tabs")):nil;
+        if(![nativeTabs isKindOfClass:[NSArray class]] || ![nativeTabs count]) {[object release];continue;}
         [result addObject:object];[object release];
     }
     return result;
@@ -221,7 +221,6 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
         if(![tab isKindOfClass:[NSDictionary class]])return;
         id title=[tab objectForKey:@"Title"],url=[tab objectForKey:@"URL"];
         if(![title isKindOfClass:[NSString class]] || [title length]>65536 || ![url isKindOfClass:[NSString class]] || [url length]>131072)return;
-        if(![@[@"http",@"https",@"ftp"] containsObject:[[[NSURL URLWithString:url] scheme] lowercaseString]?:@""])continue;
         [clean addObject:@{@"Title":title,@"URL":url}];
     }
     NSString *directory=AQCloudTabsStateDirectory();struct stat info;

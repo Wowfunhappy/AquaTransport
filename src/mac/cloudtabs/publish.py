@@ -2,7 +2,7 @@
 from __future__ import absolute_import,division,print_function,unicode_literals
 import datetime,hashlib,json,struct,uuid,zlib
 import plists
-from compat import text_type,MissingFile,uuid5,urlsplit
+from compat import text_type,MissingFile,uuid5
 from client import pb,varint,parse,sub,text,one,private_read,private_write
 from pcs import zone_record_keys
 
@@ -21,7 +21,6 @@ def snapshot(account):
         if not isinstance(tab,dict) or set(tab)!=set(['Title','URL']):raise ValueError('Invalid native Safari tab')
         if not isinstance(tab['Title'],text_type) or len(tab['Title'])>65536 or not isinstance(tab['URL'],text_type) or len(tab['URL'])>131072:
             raise ValueError('Invalid native Safari tab text')
-        if urlsplit(tab['URL']).scheme.lower() not in ('http','https','ftp'):raise ValueError('Unsupported native Safari tab URL')
     return value
 
 def device_id(value):return text_type(uuid5(DEVICE_NAMESPACE,value['DeviceID'].upper())).upper()

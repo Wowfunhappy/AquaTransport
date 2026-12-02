@@ -11,7 +11,6 @@ import os
 import plists as plistlib
 import subprocess
 import sys
-from compat import urlsplit
 import uuid
 import zlib
 from compat import Path
@@ -53,7 +52,6 @@ def devices_from_records(records):
         elif record['type']=='CloudTab':
             url=string_value(fields['URL']);title=string_value(fields['Title'])
             if len(url)>131072 or len(title)>65536:raise ValueError('Cloud tab exceeds length limit')
-            if urlsplit(url).scheme.lower() not in ('http','https','ftp'):continue
             owner=fields.get('OwningDevice')
             position=fields.get('Position',b'')
             if not isinstance(position,binary_type):raise ValueError('Invalid cloud tab ordering field')
