@@ -39,8 +39,11 @@ pass=0; fail=0
 # The load command stores the path as a literal string, so the file's bytes answer this without
 # otool, which a stock 10.6 does not have.
 SECBIN=/System/Library/Frameworks/Security.framework/Versions/A/Security
-if LC_ALL=C grep -q -a -F "$T/aquatransport.dylib" "$SECBIN" 2>/dev/null ||
-   LC_ALL=C grep -q -a -F /usr/share/aquatransport/aquatransport.dylib "$SECBIN" 2>/dev/null; then
+stage_patched=0; installed_patched=0
+LC_ALL=C grep -q -a -F "$T/aquatransport.dylib" "$SECBIN" 2>/dev/null && stage_patched=1
+LC_ALL=C grep -q -a -F /usr/share/aquatransport/aquatransport.dylib "$SECBIN" 2>/dev/null && installed_patched=1
+if [ "$stage_patched" = 1 ] ||
+   { [ "$installed_patched" = 1 ] && [ -e /usr/share/aquatransport/aquatransport_engine.dylib ]; }; then
     echo "Security.framework is patched: the 'stock' probes would load the library and succeed."
     echo "uninstall first, then re-run:"
     echo '    bash "packaging/DMG Image/Uninstall.command"'
@@ -373,8 +376,10 @@ else
 fi
 
 echo "== deny list =="
-# The gate matches on process name, so a copy named ocspd must pass straight through.
+# Trust services intentionally use AquaTransport's modern TLS transport. Verify
+# that the explicit deny list still leaves a named process on the stock stack.
 cp "$PROBE" "$DIR/build/ocspd"
+printf 'ocspd\n' > "$T/disabled.txt"
 check "process named ocspd is skipped" "$STOCKFAIL" "$(run "$DIR/build/ocspd" https://api.twitter.com/)"
 rm -f "$DIR/build/ocspd"
 
