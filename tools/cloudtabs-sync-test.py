@@ -47,5 +47,14 @@ class SyncIdentityTests(unittest.TestCase):
   devices=sync.devices_from_records(records)
   self.assertEqual(len(devices),1)
   self.assertEqual(list(devices.values())[0]['Tabs'],[{'Title':'Fixture','URL':address}])
+ def test_close_queue_is_published_before_the_updated_notification(self):
+  self.session();events=[]
+  self.assertTrue(hasattr(sync,'save_close_queue'))
+  self.patch(sync,'save_close_queue',lambda account,snapshot,records:events.append(('queue',account,snapshot,records)) or True)
+  self.patch(sync,'save_devices',lambda account,devices:events.append(('devices',account,devices)) or False)
+  self.patch(sync,'post',lambda name:events.append(('post',name)))
+  sync.synchronize(CloudFixture(self.session()))
+  self.assertEqual([event[0] for event in events],['queue','devices','post'])
+  self.assertEqual(events[0][1:],('fixture',None,[]))
 
 if __name__=='__main__':unittest.main()

@@ -22,4 +22,5 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python2.7 -E -S -B tools/cloudtabs-crypto-tes
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python2.7 -E -S -B tools/cloudtabs-recover-test.py
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python2.7 -E -S -B tools/cloudtabs-sync-test.py
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python2.7 -E -S -B tools/cloudtabs-publish-test.py
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python2.7 -E -S -B tools/cloudtabs-close-test.py
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python2.7 -E -S -B tools/bookmark-state-test.py

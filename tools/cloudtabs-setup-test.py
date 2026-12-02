@@ -68,6 +68,7 @@ class SetupTests(unittest.TestCase):
  def test_disable_preserves_lock_inode_and_removes_authorization(self):
   client.private_write('sync.lock',b'');stamp=os.stat(str(setup.STATE/'sync.lock')).st_ino
   self.assertEqual(self.prepare(),0)
+  client.private_write('close-requests.plist',b'fixture');client.private_write('close-ack.plist',b'fixture')
   self.patch(setup,'post',lambda name:None)
   self.assertEqual(setup.service_main(['--disable']),0)
   self.assertEqual(os.listdir(self.directory),['sync.lock'])

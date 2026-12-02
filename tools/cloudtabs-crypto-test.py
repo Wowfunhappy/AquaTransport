@@ -24,6 +24,7 @@ import client
 from der import decode,encode
 import keychain
 from keychain import unarchive
+import pcs,publish
 
 class CryptoTests(unittest.TestCase):
  def test_rfc5297(self):
@@ -185,6 +186,18 @@ class CryptoTests(unittest.TestCase):
   def field(name,value):return pb((1,pb((1,name))),(2,pb((1,3),(7,value))))
   record=parse(pb((7,field('Title','first')),(7,field('Title','second'))))
   with self.assertRaises(ValueError):keychain.fields(record)
+ def test_malformed_encrypted_close_record_does_not_hide_valid_tabs(self):
+  zone_id=pb((1,pb((1,'CloudTabs'))));raw_zone=pb((1,zone_id),(3,pb((1,b'fixture-protection'))))
+  def record(name,kind,values):
+   return pb((2,publish.identifier(name,zone_id)),(3,pb((1,kind))),*((7,value) for value in values))
+  valid=record('tab-1','CloudTab',[publish.field('Title',3,'Fixture'),publish.field('URL',3,'https://example.invalid/')])
+  malformed=record('close-1','CloudTabCloseRequest',[pb((1,pb((1,'TabURL'))),(2,pb((1,3),(2,b'bad'),(13,1))))])
+  class FakeProtection(object):
+   def __init__(self,value):pass
+   def unlock(self,keys):return [],[]
+  with patch.object(pcs,'service_key_for_zone',return_value=[]),patch.object(pcs,'Protection',FakeProtection):
+   decoded=pcs.decrypt_zone({'zone':raw_zone,'records':[valid,malformed]})
+  self.assertEqual(decoded,[{'id':'tab-1','type':'CloudTab','fields':{'Title':'Fixture','URL':'https://example.invalid/'}}])
  def test_non_target_recoverable_share_is_ignored(self):
   share=pb((1,'OtherService'),(2,pb((1,b'view-key'))),(3,pb((2,b'share-record'))))
   response=pb((1,share))

@@ -20,6 +20,7 @@ from keychain import unarchive
 from pcs import decrypt_zone
 from events import Channels, post
 from publish import snapshot as local_snapshot,publish,device_id
+from close import save_queue as save_close_queue
 import bookmarks
 import history
 
@@ -97,13 +98,13 @@ def previous_status():
 def synchronize(client=None,cached=False,preparing_account=None,features=None):
     flags=Path('/usr/share/aquatransport/config/flags.txt')
     if flags.is_file() and 'disable-safari-cloudtabs' in flags.read_text().splitlines():
-        save_devices('',{});status('disabled');return None
+        save_close_queue('',None,[]);save_devices('',{});status('disabled');return None
     account=current_account(preparing_account is None)
     saved=plistlib.loads(private_read('session.plist'))
     if preparing_account is not None and account!=preparing_account:
         raise RuntimeError('The active iCloud account changed during authorization')
     if not account or account!=local_account(saved):
-        save_devices('',{});status('account-unavailable');return None
+        save_close_queue('',None,[]);save_devices('',{});status('account-unavailable');return None
     requested=set(features or ('tabs','bookmarks','history'))
     if not requested.issubset(set(('tabs','bookmarks','history'))):raise ValueError('Unsupported Safari sync feature')
     run_tabs=preparing_account is not None or 'tabs' in requested
@@ -144,7 +145,10 @@ def synchronize(client=None,cached=False,preparing_account=None,features=None):
         return client
     prior=previous_status();details={key:prior[key] for key in ('devices','tabs','publishedTabs','bookmarks','history') if key in prior}
     if run_tabs:
-        changed=save_devices(account,devices);count=sum(len(device['Tabs']) for device in devices.values())
+        queue_changed=save_close_queue(account,local,records)
+        changed=save_devices(account,devices)
+        if queue_changed and not changed:post('org.aquatransport.cloudtabs.updated.%d'%os.getuid())
+        count=sum(len(device['Tabs']) for device in devices.values())
         details.update(devices=len(devices),tabs=count,publishedTabs=len(local['Tabs']) if local else 0)
         log('Safari cloud tabs synchronized: devices=%d tabs=%d changed=%s'%(len(devices),count,changed),flush=True)
     if 'bookmarks' in requested:
