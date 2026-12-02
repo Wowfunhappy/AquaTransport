@@ -20,7 +20,7 @@ from keychain import unarchive
 from pcs import decrypt_zone
 from events import Channels, post
 from publish import snapshot as local_snapshot,publish,device_id
-from close import save_queue as save_close_queue
+from close import save_queue as save_close_queue,acknowledge as acknowledge_close
 import bookmarks
 import history
 
@@ -132,6 +132,7 @@ def synchronize(client=None,cached=False,preparing_account=None,features=None):
                 decoded=decrypt_zone(cache)
                 if local and preparing_account is None:
                     own,_=publish(client,raw,items,decoded,local,lambda:current_account()==account)
+                    acknowledge_close(client,raw,items,decoded,account,local,lambda:current_account()==account)
                 records.extend(record for record in decoded if own is None or (record['id']!=own and record['fields'].get('OwningDevice')!=own));tab_zones+=1
             if not tab_zones:
                 # An empty, successful container read is a valid cleared tab list.

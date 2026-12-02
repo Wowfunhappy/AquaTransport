@@ -56,5 +56,23 @@ class SyncIdentityTests(unittest.TestCase):
   sync.synchronize(CloudFixture(self.session()))
   self.assertEqual([event[0] for event in events],['queue','devices','post'])
   self.assertEqual(events[0][1:],('fixture',None,[]))
+ def test_local_publication_precedes_close_acknowledgement_and_next_queue(self):
+  session=self.session();events=[]
+  snapshot={'Version':2,'Account':'fixture','DeviceID':'11111111-2222-4333-8444-555555555555','DeviceName':'Fixture','LastModified':datetime.datetime(2026,12,1),'Tabs':[]}
+  zone_id=client.pb((1,client.pb((1,'CloudTabs'))));zone=client.pb((1,zone_id));decoded=[{'id':'close','type':'CloudTabCloseRequest','fields':{}}]
+  class Connection(object):
+   account=session
+   def zones(self):return [zone]
+   def records(self,identifier):return [b'raw-record']
+  self.assertTrue(hasattr(sync,'acknowledge_close'))
+  self.patch(sync,'local_snapshot',lambda account:snapshot)
+  self.patch(sync,'decrypt_zone',lambda cache:decoded)
+  self.patch(sync,'publish',lambda *args:events.append(('publish',)) or ('owner',True))
+  self.patch(sync,'acknowledge_close',lambda *args:events.append(('acknowledge',)) or 1)
+  self.patch(sync,'save_close_queue',lambda *args:events.append(('queue',)) or True)
+  self.patch(sync,'save_devices',lambda *args:events.append(('devices',)) or False)
+  self.patch(sync,'post',lambda name:events.append(('post',)))
+  sync.synchronize(Connection(),features=('tabs',))
+  self.assertEqual([event[0] for event in events],['publish','acknowledge','queue','devices','post'])
 
 if __name__=='__main__':unittest.main()
