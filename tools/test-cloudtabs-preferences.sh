@@ -6,6 +6,11 @@ clang -Wall -Wextra -Wno-deprecated-declarations -arch x86_64 -arch i386 -mmacos
     tools/cloudtabs-preferences-test.m -framework AppKit -o build/cloudtabs-preferences-test
 arch -x86_64 build/cloudtabs-preferences-test
 arch -i386 build/cloudtabs-preferences-test
+GSA_CC="${AQUATRANSPORT_GSA_CC:-$DIR/build/gsa-toolchain/bin/clang}"
+[ -x "$GSA_CC" ] || GSA_CC="${AQUATRANSPORT_GSA_CC:-clang}"
+"$GSA_CC" -Wall -Wextra -Wno-deprecated-declarations -fobjc-gc -arch x86_64 -mmacosx-version-min=10.7 \
+    tools/cloudtabs-preferences-test.m -framework AppKit -o build/cloudtabs-preferences-test-gc
+arch -x86_64 build/cloudtabs-preferences-test-gc
 TEST="$DIR/build/cloudtabs-preferences-lazy"
 mkdir -p "$TEST/AOSUI.framework"
 clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -framework Foundation -dynamiclib \

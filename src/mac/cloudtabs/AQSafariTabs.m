@@ -118,6 +118,7 @@ static BOOL AQRefresh(void) {
 + (void)requestTabsRefresh;
 + (void)requestBookmarksRefresh;
 + (void)requestHistoryRefresh;
++ (BOOL)requestRefreshForAccount:(NSString *)expectedAccount;
 + (void)startForCurrentProcess;
 + (void)applicationDidLaunch:(NSNotification *)notification;
 + (void)savedDictionary:(id)dictionary forKey:(id)key;
@@ -279,19 +280,23 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
     // module loads. Bridge that first access once; later reads use the cache.
     [self requestRefresh];
 }
-+ (void)requestRefreshForFeature:(NSString *)feature {
-    if(tf_flag("disable-safari-cloudtabs") || !AQCurrentAccount().length) return;
++ (BOOL)requestRefreshForFeature:(NSString *)feature account:(NSString *)expectedAccount {
+    if(tf_flag("disable-safari-cloudtabs")) return NO;
+    NSString *account=AQCurrentAccount();
+    if(!account.length || (expectedAccount.length && ![expectedAccount isEqual:account])) return NO;
     NSString *name=feature.length?[NSString stringWithFormat:@"org.aquatransport.cloudtabs.%@.refresh.%u",feature,getuid()]:[NSString stringWithFormat:@"org.aquatransport.cloudtabs.refresh.%u",getuid()];
     notify_post(name.UTF8String);
     // Register through the existing coordinator in this GUI session. Calls
     // are coalesced while it runs; there is no login watcher or refresh timer.
     if(__sync_bool_compare_and_swap(&AQBootstrapPending,0,1))
         dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),NULL,AQEnsureWorker);
+    return YES;
 }
-+ (void)requestRefresh {[self requestRefreshForFeature:nil];}
-+ (void)requestTabsRefresh {[self requestRefreshForFeature:@"tabs"];}
-+ (void)requestBookmarksRefresh {[self requestRefreshForFeature:@"bookmarks"];}
-+ (void)requestHistoryRefresh {[self requestRefreshForFeature:@"history"];}
++ (BOOL)requestRefreshForAccount:(NSString *)expectedAccount {return [self requestRefreshForFeature:nil account:expectedAccount];}
++ (void)requestRefresh {[self requestRefreshForFeature:nil account:nil];}
++ (void)requestTabsRefresh {[self requestRefreshForFeature:@"tabs" account:nil];}
++ (void)requestBookmarksRefresh {[self requestRefreshForFeature:@"bookmarks" account:nil];}
++ (void)requestHistoryRefresh {[self requestRefreshForFeature:@"history" account:nil];}
 + (void)cacheChanged {
     @synchronized(self) {AQRefresh();AQScheduleForModernDevices();}
     // A getter may already have read the new file before this completion

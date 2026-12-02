@@ -1,6 +1,9 @@
 /* The user explicitly toggled Safari. Prepare credentials out of process;
  * commit the native enable only on success. No initialization on observation. */
 #include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #import <AppKit/AppKit.h>
 #include "prompt_channel.h"
 #ifndef AQ_CLOUDTABS_COORDINATOR
@@ -161,13 +164,44 @@ static void AQServiceQueueOperation(id service,BOOL enable,AQServiceSetter origi
     dispatch_async_f(AQServiceQueue,op,AQServiceRun);
     [op release];
 }
+#ifndef AQ_CLOUDTABS_RETRY_SCHEDULE
+static void AQCloudTabsRetrySchedule(NSTimeInterval delay,void *context,dispatch_function_t function) {
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),context,function);
+}
+#define AQ_CLOUDTABS_RETRY_SCHEDULE AQCloudTabsRetrySchedule
+#endif
+typedef struct {
+    size_t length;
+    unsigned char bytes[];
+} AQCloudTabsRetryContext;
+static AQCloudTabsRetryContext *AQServiceRetryContextCreate(NSString *account) {
+    NSData *encoded=[account dataUsingEncoding:NSUTF8StringEncoding];NSUInteger length=[encoded length];
+    if(!length || length>SIZE_MAX-sizeof(AQCloudTabsRetryContext))return NULL;
+    AQCloudTabsRetryContext *context=malloc(sizeof(*context)+length);if(!context)return NULL;
+    context->length=length;memcpy(context->bytes,[encoded bytes],length);return context;
+}
+static void AQServiceRetryRefresh(void *context) {
+    NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];AQCloudTabsRetryContext *retry=context;
+    NSString *account=[[NSString alloc] initWithBytes:retry->bytes length:retry->length encoding:NSUTF8StringEncoding];
+    free(retry);if(account)[AQSafariTabsAdapter requestRefreshForAccount:account];[account release];[pool drain];
+}
 static void AQServiceComplete(void *context) {
     AQSafariServiceOperation *op=context;
     if(op->enable && !op->cancelled) {
         BOOL commit=op->succeeded && [op->account isEqual:AQSignedInAccount()] && !tf_flag("disable-safari-cloudtabs");
         op->native(op->service,sel_registerName("_setEnabled:"),commit);
         BOOL enabled=((BOOL(*)(id,SEL))objc_msgSend)(op->service,sel_registerName("isEnabled"));
-        if(commit && enabled) [AQSafariTabsAdapter requestRefresh];
+        if(commit && enabled) {
+            BOOL requested=[AQSafariTabsAdapter requestRefreshForAccount:op->account];
+            if(!requested && !tf_flag("disable-safari-cloudtabs")) {
+                NSString *current=AQCurrentAccount();
+                if(!current.length) {
+                    AQCloudTabsRetryContext *retry=AQServiceRetryContextCreate(op->account);
+                    if(retry) AQ_CLOUDTABS_RETRY_SCHEDULE(10,retry,AQServiceRetryRefresh);
+                }
+                else if([op->account isEqual:current]) [AQSafariTabsAdapter requestRefreshForAccount:op->account];
+            }
+        }
         else AQServiceQueueOperation(op->service,NO,op->native,op->account);
         // Use the system model's normal update path to restore the checkbox.
         for(NSString *name in @[@"reconcileEnableStatus",@"_updateUI"])
