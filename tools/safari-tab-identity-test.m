@@ -21,6 +21,12 @@ typedef struct {
 - (NSString *)URLString {return _url;}
 @end
 
+static unsigned FixtureLifetimeDeallocs;
+@interface FixtureLifetimeTabItem : FixtureTabItem @end
+@implementation FixtureLifetimeTabItem
+- (void)dealloc {FixtureLifetimeDeallocs++;[super dealloc];}
+@end
+
 @interface FixtureStore : NSObject
 - (BOOL)_browserTabShouldBeSynced:(void *)tab;
 @end
@@ -69,6 +75,17 @@ int main(void) { @autoreleasepool {
     assert([[[paired objectAtIndex:1] objectForKey:@"Identifier"] unsignedIntValue]==33);
     assert(!AQPairTabIdentitySnapshot(snapshot(@[@"https://wrong.invalid/",@"https://same.invalid/"]),captured));
 
+    FixtureBrowserTab lifetimeTab={44,YES};
+    FixtureLifetimeTabItem *lifetimeItem=[[FixtureLifetimeTabItem alloc] initWithTab:&lifetimeTab URL:@"https://lifetime.invalid/"];
+    NSDictionary *lifetimeEntry=[[NSDictionary alloc] initWithObjectsAndKeys:@44,@"Identifier",lifetimeItem,@"Item",nil];
+    NSArray *lifetimeCaptured=[[NSArray alloc] initWithObjects:lifetimeEntry,nil];[lifetimeEntry release];
+    NSAutoreleasePool *lifetimePool=[[NSAutoreleasePool alloc] init];
+    NSArray *lifetimePaired=[AQPairTabIdentitySnapshot(snapshot(@[@"https://lifetime.invalid/"]),lifetimeCaptured) retain];
+    [lifetimePool drain];[lifetimeCaptured release];[lifetimeItem release];
+    assert(FixtureLifetimeDeallocs==0);
+    assert([[lifetimePaired objectAtIndex:0] objectForKey:@"Item"]!=nil);
+    [lifetimePaired release];assert(FixtureLifetimeDeallocs==1);
+
     FixtureBrowserTab duplicate={11,YES};void *duplicateStorage[]={&one,&duplicate};
     AQTabVector duplicateVector={duplicateStorage,2,2};
     FixtureTabItem *duplicateItem=[[[FixtureTabItem alloc] initWithTab:&duplicate URL:@"https://other.invalid/"] autorelease];
@@ -79,6 +96,6 @@ int main(void) { @autoreleasepool {
     AQTabVector excessive={storage,10001,10001};
     assert(!AQCaptureTabIdentities(store,&excessive,@[oneItem,hiddenItem,threeItem],[FixturePersistentState class]));
 
-    assert(!AQMethodMatchesSafari([FixtureStore class],NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c",YES));
+    assert(!AQMethodMatchesSafari([FixtureStore class],NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c","^"));
     puts("PASS: Safari native tab identifiers remain exact across duplicate URLs, filtering, bounds and runtime provenance");
   } return 0; }

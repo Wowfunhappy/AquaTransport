@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <notify.h>
 #include <dispatch/dispatch.h>
@@ -28,6 +29,13 @@ static IMP AQNativeGetter, AQNativeShow, AQNativeChange, AQNativeSave, AQNativeA
 static IMP AQNativeHistoryChanged,AQNativeHistoryTitle,AQNativeDictionaryForTabs;
 static NSArray *AQTabIdentitySnapshot;
 static NSDictionary *AQTabIdentityDictionary;
+static NSDictionary *AQCurrentCloseSnapshot,*AQPendingClose;
+static NSArray *AQCurrentCloseIdentities;
+static NSString *AQCurrentSnapshotDigest;
+static NSMutableSet *AQRefusedCloseRecords;
+static BOOL AQCloseBridgeAvailable;
+static Class AQCloseControllerClass;
+static IMP AQNativeClose;
 static int AQBootstrapPending;
 
 typedef struct {
@@ -122,15 +130,210 @@ static const char *AQUnqualifiedObjCType(const char *type) {
     return type;
 }
 
-static BOOL AQMethodMatchesSafari(Class cls,SEL selector,unsigned arguments,const char *expectedReturn,BOOL pointerArgument) {
+static BOOL AQMethodMatchesSafari(Class cls,SEL selector,unsigned arguments,const char *expectedReturn,const char *expectedArgument) {
     Method method=cls?class_getInstanceMethod(cls,selector):NULL;if(!method || method_getNumberOfArguments(method)!=arguments)return NO;
     char type[32]={0};method_getReturnType(method,type,sizeof type);
     const char *actual=AQUnqualifiedObjCType(type);
     BOOL result=expectedReturn[0]=='^' ? actual[0]=='^' : (!strcmp(actual,expectedReturn) || (!strcmp(expectedReturn,"c") && !strcmp(actual,"B")));
     if(!result)return NO;
-    if(pointerArgument){memset(type,0,sizeof type);method_getArgumentType(method,2,type,sizeof type);actual=AQUnqualifiedObjCType(type);if(actual[0]!='^')return NO;}
+    if(expectedArgument){memset(type,0,sizeof type);method_getArgumentType(method,2,type,sizeof type);actual=AQUnqualifiedObjCType(type);if(actual[0]!=expectedArgument[0])return NO;}
     Dl_info owner;IMP implementation=method_getImplementation(method);
     return dladdr((void *)implementation,&owner) && owner.dli_fname && strstr(owner.dli_fname,"/Safari.framework/");
+}
+
+static BOOL AQUnsignedNumber(id value,uint32_t *result,BOOL allowZero) {
+    if(![value isKindOfClass:[NSNumber class]] || CFGetTypeID((CFTypeRef)value)==CFBooleanGetTypeID())return NO;
+    const char *type=[value objCType];if(!type || !strchr("cCsSiIlLqQ",type[0]))return NO;
+    unsigned long long number=[value unsignedLongLongValue];
+    if((!allowZero && !number) || number>UINT32_MAX || [value longLongValue]<0)return NO;
+    if(result)*result=(uint32_t)number;return YES;
+}
+
+static BOOL AQUUIDBytes(NSString *value,unsigned char bytes[16]) {
+    if(![value isKindOfClass:[NSString class]] || [value length]!=36)return NO;
+    const char *text=[value UTF8String];if(!text || strlen(text)!=36)return NO;
+    unsigned output=0,high=0;BOOL haveHigh=NO;
+    for(unsigned index=0;index<36;index++){
+        if(index==8 || index==13 || index==18 || index==23){if(text[index]!='-')return NO;continue;}
+        int digit=text[index]>='0'&&text[index]<='9'?text[index]-'0':text[index]>='A'&&text[index]<='F'?text[index]-'A'+10:text[index]>='a'&&text[index]<='f'?text[index]-'a'+10:-1;
+        if(digit<0)return NO;if(!haveHigh){high=(unsigned)digit;haveHigh=YES;}else{if(output>=16)return NO;bytes[output++]=(unsigned char)((high<<4)|digit);haveHigh=NO;}
+    }
+    return output==16 && !haveHigh;
+}
+
+static NSString *AQUUID5(const unsigned char namespaceBytes[16],NSData *name) {
+    if(!name)return nil;CC_SHA1_CTX context;unsigned char digest[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1_Init(&context);CC_SHA1_Update(&context,namespaceBytes,16);CC_SHA1_Update(&context,[name bytes],(CC_LONG)[name length]);CC_SHA1_Final(digest,&context);
+    digest[6]=(digest[6]&0x0f)|0x50;digest[8]=(digest[8]&0x3f)|0x80;
+    return [NSString stringWithFormat:@"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+            digest[0],digest[1],digest[2],digest[3],digest[4],digest[5],digest[6],digest[7],digest[8],digest[9],digest[10],digest[11],digest[12],digest[13],digest[14],digest[15]];
+}
+
+static NSString *AQDerivedDeviceID(NSString *nativeID) {
+    unsigned char namespaceBytes[16];if(!AQUUIDBytes(@"97FD4D6E-A5C7-4C72-A990-0E80B1D796F1",namespaceBytes))return nil;
+    return AQUUID5(namespaceBytes,[[nativeID uppercaseString] dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO]);
+}
+
+static NSString *AQDerivedTabID(NSString *nativeID,uint32_t identifier) {
+    NSString *device=AQDerivedDeviceID(nativeID);unsigned char namespaceBytes[16];if(!AQUUIDBytes(device,namespaceBytes))return nil;
+    NSMutableData *name=[NSMutableData dataWithBytes:"native-tab\0" length:11];
+    NSData *number=[[NSString stringWithFormat:@"%u",identifier] dataUsingEncoding:NSUTF8StringEncoding];[name appendData:number];
+    return AQUUID5(namespaceBytes,name);
+}
+
+static BOOL AQDigestText(CC_SHA256_CTX *context,id value) {
+    if(![value isKindOfClass:[NSString class]])return NO;NSData *data=[value dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
+    if(!data || [data length]>UINT32_MAX)return NO;uint32_t length=CFSwapInt32HostToBig((uint32_t)[data length]);
+    CC_SHA256_Update(context,&length,sizeof length);CC_SHA256_Update(context,[data bytes],(CC_LONG)[data length]);return YES;
+}
+
+static NSString *AQSnapshotDigest(NSDictionary *snapshot) {
+    if(![snapshot isKindOfClass:[NSDictionary class]] || ![[snapshot objectForKey:@"Version"] isEqual:@2])return nil;
+    id tabs=[snapshot objectForKey:@"Tabs"],date=[snapshot objectForKey:@"LastModified"];
+    if(![tabs isKindOfClass:[NSArray class]] || [tabs count]>10000 || ![date isKindOfClass:[NSDate class]])return nil;
+    CC_SHA256_CTX context;CC_SHA256_Init(&context);const char prefix[]="AQSafariCloseSnapshot";
+    CC_SHA256_Update(&context,prefix,sizeof prefix);uint32_t version=CFSwapInt32HostToBig(2);CC_SHA256_Update(&context,&version,sizeof version);
+    if(!AQDigestText(&context,[snapshot objectForKey:@"Account"]) || !AQDigestText(&context,[snapshot objectForKey:@"DeviceID"]) || !AQDigestText(&context,[snapshot objectForKey:@"DeviceName"]))return nil;
+    NSTimeInterval seconds=[date timeIntervalSinceReferenceDate];if(!isfinite(seconds) || seconds>LLONG_MAX/1000000.0 || seconds<LLONG_MIN/1000000.0)return nil;
+    uint64_t micros=CFSwapInt64HostToBig((uint64_t)((int64_t)llround(seconds*1000000.0)));CC_SHA256_Update(&context,&micros,sizeof micros);
+    uint32_t count=CFSwapInt32HostToBig((uint32_t)[tabs count]);CC_SHA256_Update(&context,&count,sizeof count);
+    NSMutableSet *seen=[NSMutableSet set];
+    for(id tab in tabs){
+        uint32_t identifier;if(![tab isKindOfClass:[NSDictionary class]] || !AQUnsignedNumber([tab objectForKey:@"Identifier"],&identifier,NO))return nil;
+        NSNumber *number=[NSNumber numberWithUnsignedInt:identifier];if([seen containsObject:number])return nil;[seen addObject:number];
+        uint32_t big=CFSwapInt32HostToBig(identifier);CC_SHA256_Update(&context,&big,sizeof big);
+        if(!AQDigestText(&context,[tab objectForKey:@"Title"]) || !AQDigestText(&context,[tab objectForKey:@"URL"]))return nil;
+    }
+    unsigned char bytes[CC_SHA256_DIGEST_LENGTH];CC_SHA256_Final(bytes,&context);NSMutableString *result=[NSMutableString stringWithCapacity:64];
+    for(unsigned index=0;index<sizeof bytes;index++)[result appendFormat:@"%02X",bytes[index]];return result;
+}
+
+static id AQReadPrivatePlistAtPath(NSString *path) {
+    int fd=[path isKindOfClass:[NSString class]]?open([path fileSystemRepresentation],O_RDONLY|O_NOFOLLOW):-1;struct stat info;
+    BOOL valid=fd>=0 && !fstat(fd,&info) && S_ISREG(info.st_mode) && info.st_uid==getuid() && !(info.st_mode&077) && info.st_size>0 && info.st_size<=4*1024*1024;
+    NSMutableData *data=valid?[NSMutableData dataWithLength:(NSUInteger)info.st_size]:nil;char *output=[data mutableBytes];size_t left=[data length];
+    while(valid && left){ssize_t count=read(fd,output,left);if(count<0 && errno==EINTR)continue;if(count<=0){valid=NO;break;}output+=count;left-=count;}
+    if(fd>=0)close(fd);if(!valid)return nil;return [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
+}
+
+static NSArray *AQValidateCloseQueue(id queue,NSString *account,NSString *device,NSString *digest,NSArray *identities,NSArray *liveItems) {
+    if(![queue isKindOfClass:[NSDictionary class]] || ![[queue objectForKey:@"Version"] isEqual:@1] || ![[queue objectForKey:@"Account"] isEqual:account] || ![[queue objectForKey:@"DeviceID"] isEqual:device] || ![[queue objectForKey:@"SnapshotDigest"] isEqual:digest] || ![identities isKindOfClass:[NSArray class]] || ![liveItems isKindOfClass:[NSArray class]])return nil;
+    id requests=[queue objectForKey:@"Requests"];if(![requests isKindOfClass:[NSArray class]] || [requests count]>1000)return nil;
+    NSMutableArray *result=[NSMutableArray array];NSMutableSet *records=[NSMutableSet set];
+    for(id request in requests){
+        if(![request isKindOfClass:[NSDictionary class]] || [request count]!=5)return nil;
+        id record=[request objectForKey:@"RecordID"],uuid=[request objectForKey:@"TabUUID"],url=[request objectForKey:@"TabURL"];uint32_t index,identifier;
+        if(![record isKindOfClass:[NSString class]] || ![record length] || [record length]>1024 || [records containsObject:record] ||
+           ![uuid isKindOfClass:[NSString class]] || [uuid length]!=36 || ![url isKindOfClass:[NSString class]] || ![url length] || [url length]>131072 ||
+           !AQUnsignedNumber([request objectForKey:@"Index"],&index,YES) || index>=[identities count] || !AQUnsignedNumber([request objectForKey:@"Identifier"],&identifier,NO))return nil;
+        id identity=[identities objectAtIndex:index],item=[identity objectForKey:@"Item"];BOOL live=NO;for(id candidate in liveItems)if(candidate==item){live=YES;break;}
+        if(![[identity objectForKey:@"TabUUID"] isEqual:uuid] || ![[identity objectForKey:@"URL"] isEqual:url] || [[identity objectForKey:@"Identifier"] unsignedIntValue]!=identifier || !item || !live || ![item respondsToSelector:NSSelectorFromString(@"URLString")] || ![((id(*)(id,SEL))objc_msgSend)(item,NSSelectorFromString(@"URLString")) isEqual:url])return nil;
+        [records addObject:record];NSMutableDictionary *validated=[request mutableCopy];[validated setObject:item forKey:@"Item"];
+        [validated setObject:account forKey:@"Account"];[validated setObject:device forKey:@"DeviceID"];[validated setObject:digest forKey:@"SnapshotDigest"];[result addObject:validated];[validated release];
+    }
+    return result;
+}
+
+static BOOL AQInvokeNativeClose(id controller,id item) {
+    SEL close=NSSelectorFromString(@"tryToCloseTab:");
+    if(!controller || !item || !AQCloseControllerClass || !AQNativeClose || ![controller isKindOfClass:AQCloseControllerClass] || class_getMethodImplementation([controller class],close)!=AQNativeClose)return NO;
+    @try {((void(*)(id,SEL,id))AQNativeClose)(controller,close,item);return YES;}
+    @catch(NSException *exception) {(void)exception;return NO;}
+}
+
+static NSDictionary *AQAcknowledgementIfClosed(NSDictionary *pending,NSDictionary *snapshot,NSArray *identities,NSArray *liveItems) {
+    id item=[pending objectForKey:@"Item"];
+    if(!item || ![liveItems isKindOfClass:[NSArray class]])return nil;for(id live in liveItems)if(live==item)return nil;
+    if(![[snapshot objectForKey:@"Version"] isEqual:@2] || ![[snapshot objectForKey:@"Account"] isEqual:[pending objectForKey:@"Account"]] || ![AQDerivedDeviceID([snapshot objectForKey:@"DeviceID"]) isEqual:[pending objectForKey:@"DeviceID"]] || !AQSnapshotDigest(snapshot))return nil;
+    for(id identity in identities)if([[identity objectForKey:@"TabUUID"] isEqual:[pending objectForKey:@"TabUUID"]])return nil;
+    return @{ @"RecordID":[pending objectForKey:@"RecordID"],@"TabUUID":[pending objectForKey:@"TabUUID"],@"TabURL":[pending objectForKey:@"TabURL"],@"Identifier":[pending objectForKey:@"Identifier"] };
+}
+
+static BOOL AQPendingCloseWasRefused(NSDictionary *pending,NSString *digest,NSArray *identities,NSArray *liveItems) {
+    if(![digest isKindOfClass:[NSString class]] || [digest isEqual:[pending objectForKey:@"SnapshotDigest"]] || ![identities isKindOfClass:[NSArray class]] || ![liveItems isKindOfClass:[NSArray class]])return NO;
+    id uuid=[pending objectForKey:@"TabUUID"];
+    for(id identity in identities){
+        if(![[identity objectForKey:@"TabUUID"] isEqual:uuid])continue;id item=[identity objectForKey:@"Item"];
+        for(id live in liveItems)if(live==item)return YES;
+    }
+    return NO;
+}
+
+static NSDictionary *AQNextCloseRequest(NSArray *requests,NSSet *refused) {
+    for(id request in requests)if(![refused containsObject:[request objectForKey:@"RecordID"]])return request;
+    return nil;
+}
+
+static void AQReconcileRefusedCloseRecords(NSArray *requests) {
+    if(!AQRefusedCloseRecords || !requests)return;NSMutableSet *present=[NSMutableSet set];
+    for(id request in requests){id record=[request objectForKey:@"RecordID"];if(record)[present addObject:record];}
+    [AQRefusedCloseRecords intersectSet:present];
+    if(![AQRefusedCloseRecords count]){[AQRefusedCloseRecords release];AQRefusedCloseRecords=nil;}
+}
+
+static BOOL AQValidAcknowledgement(id value) {
+    if(![value isKindOfClass:[NSDictionary class]] || [value count]!=4)return NO;
+    uint32_t identifier;id record=[value objectForKey:@"RecordID"],uuid=[value objectForKey:@"TabUUID"],url=[value objectForKey:@"TabURL"];
+    return [record isKindOfClass:[NSString class]] && [record length] && [record length]<=1024 &&
+           [uuid isKindOfClass:[NSString class]] && [uuid length]==36 && [url isKindOfClass:[NSString class]] && [url length] && [url length]<=131072 && AQUnsignedNumber([value objectForKey:@"Identifier"],&identifier,NO);
+}
+
+static NSDictionary *AQMergeAcknowledgement(id existing,NSString *account,NSString *device,NSDictionary *acknowledgement) {
+    if(![account isKindOfClass:[NSString class]] || ![account length] || ![device isKindOfClass:[NSString class]] || ![device length] || !AQValidAcknowledgement(acknowledgement))return nil;
+    NSArray *old=@[];
+    if(existing){
+        if(![existing isKindOfClass:[NSDictionary class]] || ![[existing objectForKey:@"Version"] isEqual:@1] || ![[existing objectForKey:@"Account"] isEqual:account] || ![[existing objectForKey:@"DeviceID"] isEqual:device])return nil;
+        old=[existing objectForKey:@"Acknowledgements"];if(![old isKindOfClass:[NSArray class]] || [old count]>1000)return nil;
+    }
+    NSMutableArray *result=[NSMutableArray array];NSMutableSet *records=[NSMutableSet set];BOOL present=NO;
+    for(id item in old){
+        if(!AQValidAcknowledgement(item))return nil;id record=[item objectForKey:@"RecordID"];
+        if([records containsObject:record])return nil;[records addObject:record];[result addObject:item];
+        if([record isEqual:[acknowledgement objectForKey:@"RecordID"]]){if(![item isEqual:acknowledgement])return nil;present=YES;}
+    }
+    if(!present){if([result count]>=1000)return nil;[result addObject:acknowledgement];}
+    return @{ @"Version":@1,@"Account":account,@"DeviceID":device,@"Acknowledgements":result };
+}
+
+static BOOL AQWritePrivatePlistAtPath(NSString *path,id value) {
+    NSString *directory=[path stringByDeletingLastPathComponent];struct stat info;
+    if(lstat([directory fileSystemRepresentation],&info) || !S_ISDIR(info.st_mode) || info.st_uid!=getuid() || (info.st_mode&077))return NO;
+    NSData *data=[NSPropertyListSerialization dataWithPropertyList:value format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];if(![data length] || [data length]>4*1024*1024)return NO;
+    NSString *temporary=[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"close-ack-%@.new",[[NSProcessInfo processInfo] globallyUniqueString]]];
+    int fd=open([temporary fileSystemRepresentation],O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);if(fd<0)return NO;
+    const char *bytes=[data bytes];size_t left=[data length];BOOL ok=YES;
+    while(left){ssize_t count=write(fd,bytes,left);if(count<0 && errno==EINTR)continue;if(count<=0){ok=NO;break;}bytes+=count;left-=count;}
+    if(fsync(fd))ok=NO;if(close(fd))ok=NO;
+    if(ok)ok=!rename([temporary fileSystemRepresentation],[path fileSystemRepresentation]);if(!ok)unlink([temporary fileSystemRepresentation]);return ok;
+}
+
+static NSArray *AQCloseIdentitiesForSnapshot(NSDictionary *snapshot,NSArray *identities) {
+    NSArray *tabs=[snapshot objectForKey:@"Tabs"];
+    if(!AQSnapshotDigest(snapshot) || ![identities isKindOfClass:[NSArray class]] || [tabs count]!=[identities count])return nil;
+    NSMutableArray *result=[NSMutableArray arrayWithCapacity:[tabs count]];
+    for(NSUInteger index=0;index<[tabs count];index++){
+        id tab=[tabs objectAtIndex:index],identity=[identities objectAtIndex:index];uint32_t identifier;
+        if(!AQUnsignedNumber([tab objectForKey:@"Identifier"],&identifier,NO) || ![[identity objectForKey:@"Identifier"] isEqual:[tab objectForKey:@"Identifier"]] || ![[identity objectForKey:@"URL"] isEqual:[tab objectForKey:@"URL"]] || ![identity objectForKey:@"Item"])return nil;
+        NSString *uuid=AQDerivedTabID([snapshot objectForKey:@"DeviceID"],identifier);if(!uuid)return nil;
+        [result addObject:@{ @"Identifier":[tab objectForKey:@"Identifier"],@"URL":[tab objectForKey:@"URL"],@"TabUUID":uuid,@"Item":[identity objectForKey:@"Item"] }];
+    }
+    return result;
+}
+
+static id AQControllerForItem(id item) {
+    SEL ordered=NSSelectorFromString(@"orderedTabViewItems");
+    for(id window in [NSApp windows]){
+        id controller=[window windowController];if(!AQCloseControllerClass || ![controller isKindOfClass:AQCloseControllerClass] || ![controller respondsToSelector:ordered])continue;id items=((id(*)(id,SEL))objc_msgSend)(controller,ordered);
+        if(![items isKindOfClass:[NSArray class]])continue;for(id candidate in items)if(candidate==item)return controller;
+    }
+    return nil;
+}
+
+static BOOL AQStoreAcknowledgement(NSDictionary *acknowledgement,NSString *account,NSString *device) {
+    NSString *path=[AQCloudTabsStateDirectory() stringByAppendingPathComponent:@"close-ack.plist"];struct stat info;id existing=nil;
+    if(!lstat([path fileSystemRepresentation],&info)){existing=AQReadPrivatePlistAtPath(path);if(!existing)return NO;}
+    else if(errno!=ENOENT)return NO;
+    NSDictionary *merged=AQMergeAcknowledgement(existing,account,device,acknowledgement);return merged && AQWritePrivatePlistAtPath(path,merged);
 }
 
 static NSArray *AQCaptureTabIdentities(id store,const AQTabVector *vector,NSArray *items,Class stateClass) {
@@ -164,7 +367,7 @@ static NSArray *AQPairTabIdentitySnapshot(NSDictionary *dictionary,NSArray *capt
         id url=[tab isKindOfClass:[NSDictionary class]]?[tab objectForKey:@"URL"]:nil,item=[entry objectForKey:@"Item"],number=[entry objectForKey:@"Identifier"];
         if(![url isKindOfClass:[NSString class]] || ![number isKindOfClass:[NSNumber class]] || ![item respondsToSelector:NSSelectorFromString(@"URLString")])return nil;
         id live=((id(*)(id,SEL))objc_msgSend)(item,NSSelectorFromString(@"URLString"));if(![url isEqual:live])return nil;
-        [result addObject:@{@"Identifier":number,@"URL":url,@"ItemPointer":[NSValue valueWithNonretainedObject:item]}];
+        [result addObject:@{@"Identifier":number,@"URL":url,@"Item":item}];
     }
     return result;
 }
@@ -204,6 +407,8 @@ static id AQDictionaryForTabs(id self,SEL command,AQTabVector *vector) {
 + (void)applicationDidLaunch:(NSNotification *)notification;
 + (void)savedDictionary:(id)dictionary forKey:(id)key;
 + (void)removedDictionaryForKey:(id)key;
++ (void)processCloseRequests;
++ (void)finishPendingClose;
 @end
 
 
@@ -222,7 +427,9 @@ static void AQSaved(id self,SEL cmd) {
     ((void(*)(id,SEL))AQNativeSave)(self,cmd);[AQSafariTabsAdapter requestTabsRefresh];
 }
 static void AQAccountChanged(id self,SEL cmd,id notification) {
-    ((void(*)(id,SEL,id))AQNativeAccount)(self,cmd,notification);[AQSafariTabsAdapter cacheChanged];[AQSafariTabsAdapter requestRefresh];
+    ((void(*)(id,SEL,id))AQNativeAccount)(self,cmd,notification);
+    @synchronized([AQSafariTabsAdapter class]){[AQCurrentCloseSnapshot release];AQCurrentCloseSnapshot=nil;[AQCurrentCloseIdentities release];AQCurrentCloseIdentities=nil;[AQCurrentSnapshotDigest release];AQCurrentSnapshotDigest=nil;[AQPendingClose release];AQPendingClose=nil;}
+    [AQSafariTabsAdapter cacheChanged];[AQSafariTabsAdapter requestRefresh];
     Class bookmarks=NSClassFromString(@"AQSafariBookmarksAdapter");if(bookmarks)((void(*)(id,SEL))objc_msgSend)(bookmarks,NSSelectorFromString(@"startEvents"));
 }
 static void AQHistoryChanged(id self,SEL cmd,BOOL removals) {
@@ -269,14 +476,17 @@ static BOOL AQBridgeTabIdentity(void) {
     Class store=NSClassFromString(@"CloudTabStore"),state=NSClassFromString(@"BrowserTabPersistentState");
     Class item=NSClassFromString(@"BrowserTabViewItem"),controller=NSClassFromString(@"BrowserWindowControllerMac");
     SEL dictionary=NSSelectorFromString(@"_dictionaryForCurrentDeviceWithBrowserTabs:");
-    if(!AQMethodMatchesSafari(store,dictionary,3,"@",YES) ||
-       !AQMethodMatchesSafari(store,NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c",YES) ||
-       !AQMethodMatchesSafari(state,NSSelectorFromString(@"initWithBrowserTab:"),3,"@",YES) ||
-       !AQMethodMatchesSafari(state,NSSelectorFromString(@"tabIdentifier"),2,"I",NO) ||
-       !AQMethodMatchesSafari(item,NSSelectorFromString(@"browserTab"),2,"^",NO) ||
-       !AQMethodMatchesSafari(item,NSSelectorFromString(@"URLString"),2,"@",NO) ||
-       !AQMethodMatchesSafari(controller,NSSelectorFromString(@"orderedTabViewItems"),2,"@",NO))return NO;
+    if(!AQMethodMatchesSafari(store,dictionary,3,"@","^") ||
+       !AQMethodMatchesSafari(store,NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c","^") ||
+       !AQMethodMatchesSafari(state,NSSelectorFromString(@"initWithBrowserTab:"),3,"@","^") ||
+       !AQMethodMatchesSafari(state,NSSelectorFromString(@"tabIdentifier"),2,"I",NULL) ||
+       !AQMethodMatchesSafari(item,NSSelectorFromString(@"browserTab"),2,"^",NULL) ||
+       !AQMethodMatchesSafari(item,NSSelectorFromString(@"URLString"),2,"@",NULL) ||
+       !AQMethodMatchesSafari(controller,NSSelectorFromString(@"orderedTabViewItems"),2,"@",NULL))return NO;
     AQNativeDictionaryForTabs=method_setImplementation(class_getInstanceMethod(store,dictionary),(IMP)AQDictionaryForTabs);
+    SEL close=NSSelectorFromString(@"tryToCloseTab:");AQCloseBridgeAvailable=AQMethodMatchesSafari(controller,close,3,"v","@");
+    if(AQCloseBridgeAvailable){AQCloseControllerClass=controller;AQNativeClose=method_getImplementation(class_getInstanceMethod(controller,close));}
+    else {AQCloseControllerClass=Nil;AQNativeClose=NULL;}
     return AQNativeDictionaryForTabs!=NULL;
 }
 static void AQEnsureWorker(void *unused) {
@@ -332,10 +542,11 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
         }
         clean=identified;
     }
-    [identities release];
     NSString *directory=AQCloudTabsStateDirectory();struct stat info;
-    if(lstat(directory.fileSystemRepresentation,&info) || !S_ISDIR(info.st_mode) || info.st_uid!=getuid() || (info.st_mode&077))return;
     NSDictionary *snapshot=@{@"Version":exact?@2:@1,@"Account":account,@"DeviceID":key,@"DeviceName":name,@"Tabs":clean,@"LastModified":modified};
+    NSArray *closeIdentities=exact?AQCloseIdentitiesForSnapshot(snapshot,identities):nil;NSString *closeDigest=closeIdentities?AQSnapshotDigest(snapshot):nil;
+    [identities release];
+    if(lstat(directory.fileSystemRepresentation,&info) || !S_ISDIR(info.st_mode) || info.st_uid!=getuid() || (info.st_mode&077))return;
     NSData *data=[NSPropertyListSerialization dataWithPropertyList:snapshot format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
     if(!data.length || data.length>4*1024*1024)return;
     NSString *temporary=[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"local-tabs-%@.new",[[NSUUID UUID] UUIDString]]];
@@ -345,13 +556,57 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
     if(fsync(fd))ok=NO;close(fd);
     if(ok)ok=!rename(temporary.fileSystemRepresentation,[[directory stringByAppendingPathComponent:@"local-tabs.plist"] fileSystemRepresentation]);
     if(!ok)unlink(temporary.fileSystemRepresentation);
-    if(ok){[self startEvents];[self requestTabsRefresh];}
+    if(ok){
+        @synchronized(self){
+            BOOL sameScope=[[AQCurrentCloseSnapshot objectForKey:@"Account"] isEqual:[snapshot objectForKey:@"Account"]] && [[AQCurrentCloseSnapshot objectForKey:@"DeviceID"] isEqual:[snapshot objectForKey:@"DeviceID"]];
+            [AQCurrentCloseSnapshot release];AQCurrentCloseSnapshot=closeIdentities?[snapshot copy]:nil;
+            [AQCurrentCloseIdentities release];AQCurrentCloseIdentities=[closeIdentities copy];
+            [AQCurrentSnapshotDigest release];AQCurrentSnapshotDigest=[closeDigest copy];
+            if(!closeIdentities || !sameScope){[AQPendingClose release];AQPendingClose=nil;[AQRefusedCloseRecords release];AQRefusedCloseRecords=nil;}
+        }
+        [self startEvents];[self finishPendingClose];[self processCloseRequests];[self requestTabsRefresh];
+    }
 }
 + (void)removedDictionaryForKey:(id)key {
     id store=((id(*)(id,SEL))objc_msgSend)(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"sharedCloudTabStore"));
     if(![store respondsToSelector:NSSelectorFromString(@"_currentDeviceName")])return;
     id name=((id(*)(id,SEL))objc_msgSend)(store,NSSelectorFromString(@"_currentDeviceName"));
     if(name)[self savedDictionary:@{@"DeviceName":name,@"LastModified":[NSDate date],@"Tabs":@[]} forKey:key];
+}
++ (void)finishPendingClose {
+    if(![NSThread isMainThread])return;NSDictionary *pending=nil,*snapshot=nil;NSArray *identities=nil;NSString *digest=nil;
+    @synchronized(self){pending=[AQPendingClose copy];snapshot=[AQCurrentCloseSnapshot copy];identities=[AQCurrentCloseIdentities copy];digest=[AQCurrentSnapshotDigest copy];}
+    if(!pending || !snapshot || !identities){[pending release];[snapshot release];[identities release];[digest release];return;}
+    NSArray *liveItems=AQLiveTabItems();NSDictionary *acknowledgement=AQAcknowledgementIfClosed(pending,snapshot,identities,liveItems);
+    BOOL stored=acknowledgement && AQStoreAcknowledgement(acknowledgement,[pending objectForKey:@"Account"],[pending objectForKey:@"DeviceID"]);
+    if(stored){@synchronized(self){if(AQPendingClose==pending || [AQPendingClose isEqual:pending]){[AQPendingClose release];AQPendingClose=nil;}}[self requestTabsRefresh];}
+    else if(!acknowledgement && AQPendingCloseWasRefused(pending,digest,identities,liveItems)){
+        @synchronized(self){if(AQPendingClose==pending || [AQPendingClose isEqual:pending]){if(!AQRefusedCloseRecords)AQRefusedCloseRecords=[[NSMutableSet alloc] init];if([AQRefusedCloseRecords count]<1000)[AQRefusedCloseRecords addObject:[pending objectForKey:@"RecordID"]];[AQPendingClose release];AQPendingClose=nil;}}
+    }
+    [pending release];[snapshot release];[identities release];[digest release];
+}
++ (void)processCloseRequests {
+    if(![NSThread isMainThread] || !AQCloseBridgeAvailable || tf_flag("disable-safari-cloudtabs"))return;
+    NSDictionary *snapshot=nil,*pending=nil;NSArray *identities=nil;NSString *digest=nil;
+    @synchronized(self){snapshot=[AQCurrentCloseSnapshot copy];identities=[AQCurrentCloseIdentities copy];digest=[AQCurrentSnapshotDigest copy];pending=[AQPendingClose copy];}
+    if(pending){[pending release];[snapshot release];[identities release];[digest release];[self finishPendingClose];return;}
+    NSString *account=AQCurrentAccount(),*device=AQDerivedDeviceID([snapshot objectForKey:@"DeviceID"]);
+    NSString *path=[AQCloudTabsStateDirectory() stringByAppendingPathComponent:@"close-requests.plist"];id queue=AQReadPrivatePlistAtPath(path);
+    NSArray *liveItems=AQLiveTabItems();NSArray *requests=AQValidateCloseQueue(queue,account,device,digest,identities,liveItems);AQReconcileRefusedCloseRecords(requests);NSDictionary *request=AQNextCloseRequest(requests,AQRefusedCloseRecords);
+    if(queue && !requests){
+        id store=((id(*)(id,SEL))objc_msgSend)(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"sharedCloudTabStore"));SEL save=NSSelectorFromString(@"saveTabsForCurrentDeviceSoon");if([store respondsToSelector:save])((void(*)(id,SEL))objc_msgSend)(store,save);
+        [self requestTabsRefresh];
+    }
+    id item=[[request objectForKey:@"Item"] retain],controller=AQControllerForItem(item);
+    if(request && item && controller){
+        @synchronized(self){[AQPendingClose release];AQPendingClose=[request copy];}
+        if(!AQInvokeNativeClose(controller,item)){@synchronized(self){[AQPendingClose release];AQPendingClose=nil;}}
+        else {
+            [self finishPendingClose];BOOL live=NO;for(id candidate in AQLiveTabItems())if(candidate==item){live=YES;break;}
+            if(!live){id store=((id(*)(id,SEL))objc_msgSend)(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"sharedCloudTabStore"));SEL save=NSSelectorFromString(@"saveTabsForCurrentDeviceSoon");if([store respondsToSelector:save])((void(*)(id,SEL))objc_msgSend)(store,save);}
+        }
+    }
+    [item release];[snapshot release];[identities release];[digest release];
 }
 + (id)devicesForStore:(id)store native:(id)native {
     if(tf_flag("disable-safari-cloudtabs") || ![store respondsToSelector:NSSelectorFromString(@"cloudTabsSupported")] || !((BOOL(*)(id,SEL))objc_msgSend)(store,NSSelectorFromString(@"cloudTabsSupported"))) return native;
@@ -413,6 +668,7 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
 + (void)requestHistoryRefresh {[self requestRefreshForFeature:@"history" account:nil];}
 + (void)cacheChanged {
     @synchronized(self) {AQRefresh();AQScheduleForModernDevices();}
+    [self processCloseRequests];
     // A getter may already have read the new file before this completion
     // notification reaches the main queue. Still forward the change to views.
     id store=((id(*)(id,SEL))objc_msgSend)(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"sharedCloudTabStore"));

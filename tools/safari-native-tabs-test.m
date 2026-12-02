@@ -7,14 +7,14 @@
 int main(void) {@autoreleasepool {
     void *safari=dlopen("/System/Library/PrivateFrameworks/Safari.framework/Versions/A/Safari",RTLD_NOW|RTLD_LOCAL);
     assert(safari && NSClassFromString(@"CloudTabDevice"));
-    assert(AQMethodMatchesSafari(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"_dictionaryForCurrentDeviceWithBrowserTabs:"),3,"@",YES));
-    assert(AQMethodMatchesSafari(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c",YES));
-    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabPersistentState"),NSSelectorFromString(@"initWithBrowserTab:"),3,"@",YES));
-    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabPersistentState"),NSSelectorFromString(@"tabIdentifier"),2,"I",NO));
-    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabViewItem"),NSSelectorFromString(@"browserTab"),2,"^",NO));
-    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabViewItem"),NSSelectorFromString(@"URLString"),2,"@",NO));
-    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserWindowControllerMac"),NSSelectorFromString(@"orderedTabViewItems"),2,"@",NO));
-    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserWindowControllerMac"),NSSelectorFromString(@"tryToCloseTab:"),3,"v",NO));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"_dictionaryForCurrentDeviceWithBrowserTabs:"),3,"@","^"));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c","^"));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabPersistentState"),NSSelectorFromString(@"initWithBrowserTab:"),3,"@","^"));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabPersistentState"),NSSelectorFromString(@"tabIdentifier"),2,"I",NULL));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabViewItem"),NSSelectorFromString(@"browserTab"),2,"^",NULL));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabViewItem"),NSSelectorFromString(@"URLString"),2,"@",NULL));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserWindowControllerMac"),NSSelectorFromString(@"orderedTabViewItems"),2,"@",NULL));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserWindowControllerMac"),NSSelectorFromString(@"tryToCloseTab:"),3,"v","@"));
     NSString *path=@"https://example.invalid/caf\u00e9";
     NSString *host=@"https://b\u00fccher.invalid/";
     assert(![NSURL URLWithString:path]);
