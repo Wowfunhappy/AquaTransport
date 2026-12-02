@@ -19,9 +19,10 @@ def temporary_directory(prefix):
  finally:shutil.rmtree(name)
 
 from crypto import *
-from client import pb,parse,one,unframe,varint
+from client import pb,parse,one,sub,text,unframe,varint
 import client
 from der import decode,encode
+import keychain
 from keychain import unarchive
 
 class CryptoTests(unittest.TestCase):
@@ -163,5 +164,39 @@ class CryptoTests(unittest.TestCase):
   self.assertEqual(len(list(unframe(varint(len(message))+message))),1)
   for bad in (b'\0',b'\x0b',b'\x0a\x10short',b'\x08'+b'\xff'*10):
    with self.assertRaises(ValueError):parse(bad)
+ def test_singular_embedded_messages_merge_repeated_wire_occurrences(self):
+  message=pb((1,pb((2,pb((1,'first'))))),(1,pb((2,pb((2,'second'))))))
+  try:merged=sub(sub(parse(message),1),2)
+  except ValueError:self.fail('valid repeated singular embedded messages were rejected')
+  self.assertEqual(text(merged,1),'first')
+  self.assertEqual(text(merged,2),'second')
+ def test_merged_cloudkit_record_fields_use_last_occurrence(self):
+  def field(name,value):return pb((1,pb((1,name))),(2,pb((1,3),(7,value))))
+  record=parse(pb((7,field('receiver','first')),(7,field('receiver','second'))))
+  try:decoded=keychain.record_values(record)
+  except ValueError:self.fail('merged CloudKit record field was rejected')
+  self.assertEqual(decoded,{'receiver':'second'})
+ def test_merged_cloudkit_record_fields_validate_shadowed_values(self):
+  def field(name,value):return pb((1,pb((1,name))),(2,value))
+  malformed=pb((1,99));valid=pb((1,3),(7,'second'))
+  record=parse(pb((7,field('receiver',malformed)),(7,field('receiver',valid))))
+  with self.assertRaises(ValueError):keychain.record_values(record)
+ def test_generic_record_fields_still_reject_duplicates(self):
+  def field(name,value):return pb((1,pb((1,name))),(2,pb((1,3),(7,value))))
+  record=parse(pb((7,field('Title','first')),(7,field('Title','second'))))
+  with self.assertRaises(ValueError):keychain.fields(record)
+ def test_non_target_recoverable_share_is_ignored(self):
+  share=pb((1,'OtherService'),(2,pb((1,b'view-key'))),(3,pb((2,b'share-record'))))
+  response=pb((1,share))
+  class FakeCloudKit(object):
+   def __init__(self,*arguments):pass
+   def function(self,name,payload):
+    self.name,self.payload=name,payload
+    return response
+  with patch.object(keychain,'private_read',return_value=plistlib.dumps({'peer':'fixture-peer'},fmt=plistlib.FMT_BINARY)),\
+       patch.object(keychain,'private_write',lambda *arguments:None),\
+       patch.object(keychain,'CloudKit',FakeCloudKit),\
+       patch.object(keychain,'trust_metadata',lambda client:({},None)):
+   with self.assertRaises(RuntimeError):keychain.obtain_pcs_items()
 
 if __name__=='__main__':unittest.main()

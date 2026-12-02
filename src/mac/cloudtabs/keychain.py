@@ -57,7 +57,13 @@ def value(field):
 
 
 def record_values(record):
-    return {name: value(field) for name, field in fields(record).items()}
+    result={}
+    for raw in record.get(7,[]):
+        field=parse(raw)
+        name=text(sub(field,1),1)
+        if not name:raise ValueError('Invalid record field')
+        result[name]=value(sub(field,2))
+    return result
 
 
 def unarchive(data):

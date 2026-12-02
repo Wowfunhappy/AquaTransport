@@ -8,3 +8,4 @@ arch -x86_64 build/safari-tabs-test
 arch -i386 build/safari-tabs-test
 bash tools/build-cloudtabs-test-runtime.sh
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python2.7 -E -S -B tools/cloudtabs-crypto-test.py
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python2.7 -E -S -B tools/cloudtabs-recover-test.py

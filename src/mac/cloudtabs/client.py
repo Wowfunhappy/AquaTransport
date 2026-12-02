@@ -122,7 +122,12 @@ def one(message, field, default=None):
 
 
 def sub(message, field):
-    return parse(one(message, field, b''))
+    values = message.get(field, [])
+    if any(not isinstance(value, binary_type) for value in values):
+        raise ValueError('Invalid protobuf embedded message')
+    # Protobuf singular embedded-message fields merge repeated wire
+    # occurrences recursively; parsing their concatenation is equivalent.
+    return parse(b''.join(values))
 
 
 def text(message, field, default=''):

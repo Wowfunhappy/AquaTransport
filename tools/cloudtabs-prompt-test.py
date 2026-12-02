@@ -24,10 +24,10 @@ def test(arguments,accepted):
   assert result.returncode==(0 if accepted else 3),(result.returncode,result.stderr)
   assert len(received)==1
   assert received[0]['input']==(arguments==['--prompt'])
-  assert not received[0]['hidden']
+  assert received[0]['hidden']==(arguments==['--prompt'])
   if arguments==['--prompt'] and accepted:assert result.stdout==b'135790'
  finally:
   os.close(198);parent.close();os.environ.pop('AQ_CLOUDTABS_UI_FD',None)
 for arguments in (['--prompt'],['--failure']):
  for accepted in (False,True):test(arguments,accepted)
-print('PASS: inherited prompt socket, input visibility, accepted answers and cancellation; no standalone UI')
+print('PASS: inherited prompt socket, secure passcode input, accepted answers and cancellation; no standalone UI')

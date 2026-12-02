@@ -81,7 +81,7 @@ int main(int argc,char **argv) { @autoreleasepool {
   NSDictionary *options=aq_dict([NSJSONSerialization JSONObjectWithData:input options:0 error:NULL]);
   NSString *title=aq_string([options objectForKey:@"title"]),*message=aq_string([options objectForKey:@"message"]);
   if(!title || !message || title.length>256 || message.length>4096) return 2;
-  NSString *result=secret(title,message,NO);if(!result) return 3;
+  NSString *result=secret(title,message,YES);if(!result) return 3;
   NSData *data=[result dataUsingEncoding:NSUTF8StringEncoding];
   NSFileHandle *output=[NSFileHandle fileHandleWithStandardOutput];[output writeData:data];return 0;
  }
