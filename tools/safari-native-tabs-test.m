@@ -7,6 +7,14 @@
 int main(void) {@autoreleasepool {
     void *safari=dlopen("/System/Library/PrivateFrameworks/Safari.framework/Versions/A/Safari",RTLD_NOW|RTLD_LOCAL);
     assert(safari && NSClassFromString(@"CloudTabDevice"));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"_dictionaryForCurrentDeviceWithBrowserTabs:"),3,"@",YES));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c",YES));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabPersistentState"),NSSelectorFromString(@"initWithBrowserTab:"),3,"@",YES));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabPersistentState"),NSSelectorFromString(@"tabIdentifier"),2,"I",NO));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabViewItem"),NSSelectorFromString(@"browserTab"),2,"^",NO));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabViewItem"),NSSelectorFromString(@"URLString"),2,"@",NO));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserWindowControllerMac"),NSSelectorFromString(@"orderedTabViewItems"),2,"@",NO));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserWindowControllerMac"),NSSelectorFromString(@"tryToCloseTab:"),3,"v",NO));
     NSString *path=@"https://example.invalid/caf\u00e9";
     NSString *host=@"https://b\u00fccher.invalid/";
     assert(![NSURL URLWithString:path]);
@@ -22,5 +30,5 @@ int main(void) {@autoreleasepool {
     NSArray *nativeTabs=[[devices objectAtIndex:0] valueForKey:@"tabs"];
     assert([nativeTabs count]==2);
     for(id tab in nativeTabs) assert([[tab valueForKey:@"url"] isKindOfClass:[NSURL class]]);
-    puts("PASS: Safari 7 native CloudTab construction accepts modern Unicode path and host URLs");
+    puts("PASS: Safari 7 native ABI/provenance and CloudTab construction accept qualified pointers and modern Unicode URLs");
 }}

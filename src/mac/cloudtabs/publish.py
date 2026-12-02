@@ -2,7 +2,7 @@
 from __future__ import absolute_import,division,print_function,unicode_literals
 import datetime,hashlib,json,struct,uuid,zlib
 import plists
-from compat import text_type,MissingFile,uuid5
+from compat import text_type,integer_types,MissingFile,uuid5
 from client import pb,varint,parse,sub,text,one,private_read,private_write
 from pcs import zone_record_keys
 
@@ -11,22 +11,35 @@ DEVICE_NAMESPACE=uuid.UUID('97fd4d6e-a5c7-4c72-a990-0e80b1d796f1')
 def snapshot(account):
     try:value=plists.loads(private_read('local-tabs.plist'))
     except MissingFile:return None
-    if not isinstance(value,dict) or value.get('Version')!=1 or value.get('Account')!=account:return None
+    if not isinstance(value,dict) or value.get('Version') not in (1,2) or value.get('Account')!=account:return None
     identifier=value.get('DeviceID');name=value.get('DeviceName');tabs=value.get('Tabs');date=value.get('LastModified')
     if not isinstance(identifier,text_type) or len(identifier)!=36:raise ValueError('Invalid local device identifier')
     uuid.UUID(identifier)
     if not isinstance(name,text_type) or not name or len(name)>1024 or not isinstance(tabs,list) or len(tabs)>10000 or not isinstance(date,datetime.datetime):
         raise ValueError('Invalid native Safari snapshot')
+    native=value['Version']==2;identifiers=set()
     for tab in tabs:
-        if not isinstance(tab,dict) or set(tab)!=set(['Title','URL']):raise ValueError('Invalid native Safari tab')
+        expected=set(['Title','URL','Identifier'] if native else ['Title','URL'])
+        if not isinstance(tab,dict) or set(tab)!=expected:raise ValueError('Invalid native Safari tab')
         if not isinstance(tab['Title'],text_type) or len(tab['Title'])>65536 or not isinstance(tab['URL'],text_type) or len(tab['URL'])>131072:
             raise ValueError('Invalid native Safari tab text')
+        if native:
+            identifier=tab['Identifier']
+            if isinstance(identifier,bool) or not isinstance(identifier,integer_types) or not 0<identifier<=0xffffffff or identifier in identifiers:
+                raise ValueError('Invalid native Safari tab identifier')
+            identifiers.add(identifier)
     return value
 
 def device_id(value):return text_type(uuid5(DEVICE_NAMESPACE,value['DeviceID'].upper())).upper()
 
+def has_native_tab_ids(value):
+    return isinstance(value,dict) and value.get('Version')==2
+
 def tab_ids(value):
-    namespace=uuid.UUID(device_id(value));seen={};result=[]
+    namespace=uuid.UUID(device_id(value))
+    if has_native_tab_ids(value):
+        return [text_type(uuid5(namespace,'native-tab\0'+text_type(tab['Identifier']))).upper() for tab in value['Tabs']]
+    seen={};result=[]
     for tab in value['Tabs']:
         address=tab['URL'];index=seen.get(address,0);seen[address]=index+1
         result.append(text_type(uuid5(namespace,address+'\0'+text_type(index))).upper())

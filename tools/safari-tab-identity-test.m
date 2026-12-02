@@ -1,0 +1,84 @@
+#import <Foundation/Foundation.h>
+#include <assert.h>
+
+typedef struct {
+    unsigned identifier;
+    BOOL synced;
+} FixtureBrowserTab;
+
+@interface FixtureTabItem : NSObject {
+    FixtureBrowserTab *_tab;
+    NSString *_url;
+}
+- (id)initWithTab:(FixtureBrowserTab *)tab URL:(NSString *)url;
+- (void *)browserTab;
+- (NSString *)URLString;
+@end
+@implementation FixtureTabItem
+- (id)initWithTab:(FixtureBrowserTab *)tab URL:(NSString *)url {if((self=[super init])){_tab=tab;_url=[url copy];}return self;}
+- (void)dealloc {[_url release];[super dealloc];}
+- (void *)browserTab {return _tab;}
+- (NSString *)URLString {return _url;}
+@end
+
+@interface FixtureStore : NSObject
+- (BOOL)_browserTabShouldBeSynced:(void *)tab;
+@end
+@implementation FixtureStore
+- (BOOL)_browserTabShouldBeSynced:(void *)tab {return ((FixtureBrowserTab *)tab)->synced;}
+@end
+
+@interface FixturePersistentState : NSObject {
+    unsigned _identifier;
+}
+- (id)initWithBrowserTab:(void *)tab;
+- (unsigned)tabIdentifier;
+@end
+@implementation FixturePersistentState
+- (id)initWithBrowserTab:(void *)tab {if((self=[super init]))_identifier=((FixtureBrowserTab *)tab)->identifier;return self;}
+- (unsigned)tabIdentifier {return _identifier;}
+@end
+
+#include "../src/mac/cloudtabs/AQSafariTabs.m"
+
+static NSDictionary *snapshot(NSArray *urls) {
+    NSMutableArray *tabs=[NSMutableArray array];
+    for(NSString *url in urls)[tabs addObject:@{@"Title":@"Fixture",@"URL":url}];
+    return @{@"Tabs":tabs};
+}
+
+int main(void) { @autoreleasepool {
+    FixtureBrowserTab one={11,YES},hidden={22,NO},three={33,YES};
+    void *storage[]={&one,&hidden,&three};
+    AQTabVector vector={storage,3,3};
+    FixtureTabItem *oneItem=[[[FixtureTabItem alloc] initWithTab:&one URL:@"https://same.invalid/"] autorelease];
+    FixtureTabItem *hiddenItem=[[[FixtureTabItem alloc] initWithTab:&hidden URL:@"https://hidden.invalid/"] autorelease];
+    FixtureTabItem *threeItem=[[[FixtureTabItem alloc] initWithTab:&three URL:@"https://same.invalid/"] autorelease];
+    FixtureStore *store=[[[FixtureStore alloc] init] autorelease];
+
+    NSArray *captured=AQCaptureTabIdentities(store,&vector,@[threeItem,hiddenItem,oneItem],[FixturePersistentState class]);
+    assert(captured.count==2);
+    assert([[[captured objectAtIndex:0] objectForKey:@"Identifier"] unsignedIntValue]==11);
+    assert([[captured objectAtIndex:0] objectForKey:@"Item"]==oneItem);
+    assert([[[captured objectAtIndex:1] objectForKey:@"Identifier"] unsignedIntValue]==33);
+    assert([[captured objectAtIndex:1] objectForKey:@"Item"]==threeItem);
+
+    NSArray *paired=AQPairTabIdentitySnapshot(snapshot(@[@"https://same.invalid/",@"https://same.invalid/"]),captured);
+    assert(paired.count==2);
+    assert([[[paired objectAtIndex:0] objectForKey:@"Identifier"] unsignedIntValue]==11);
+    assert([[[paired objectAtIndex:1] objectForKey:@"Identifier"] unsignedIntValue]==33);
+    assert(!AQPairTabIdentitySnapshot(snapshot(@[@"https://wrong.invalid/",@"https://same.invalid/"]),captured));
+
+    FixtureBrowserTab duplicate={11,YES};void *duplicateStorage[]={&one,&duplicate};
+    AQTabVector duplicateVector={duplicateStorage,2,2};
+    FixtureTabItem *duplicateItem=[[[FixtureTabItem alloc] initWithTab:&duplicate URL:@"https://other.invalid/"] autorelease];
+    assert(!AQCaptureTabIdentities(store,&duplicateVector,@[oneItem,duplicateItem],[FixturePersistentState class]));
+    assert(!AQCaptureTabIdentities(store,&vector,@[oneItem,hiddenItem],[FixturePersistentState class]));
+    AQTabVector corrupt={storage,2,3};
+    assert(!AQCaptureTabIdentities(store,&corrupt,@[oneItem,hiddenItem,threeItem],[FixturePersistentState class]));
+    AQTabVector excessive={storage,10001,10001};
+    assert(!AQCaptureTabIdentities(store,&excessive,@[oneItem,hiddenItem,threeItem],[FixturePersistentState class]));
+
+    assert(!AQMethodMatchesSafari([FixtureStore class],NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c",YES));
+    puts("PASS: Safari native tab identifiers remain exact across duplicate URLs, filtering, bounds and runtime provenance");
+  } return 0; }

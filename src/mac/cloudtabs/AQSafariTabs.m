@@ -25,8 +25,16 @@ static NSString *AQAccount;
 static struct stat AQStamp;
 static BOOL AQHaveStamp, AQEventsStarted;
 static IMP AQNativeGetter, AQNativeShow, AQNativeChange, AQNativeSave, AQNativeAccount,AQNativeOtherDevice;
-static IMP AQNativeHistoryChanged,AQNativeHistoryTitle;
+static IMP AQNativeHistoryChanged,AQNativeHistoryTitle,AQNativeDictionaryForTabs;
+static NSArray *AQTabIdentitySnapshot;
+static NSDictionary *AQTabIdentityDictionary;
 static int AQBootstrapPending;
+
+typedef struct {
+    void **data;
+    unsigned capacity;
+    unsigned size;
+} AQTabVector;
 
 static BOOL AQEnabled(id value) {return [value isKindOfClass:[NSNumber class]] && [value boolValue];}
 
@@ -109,6 +117,79 @@ static BOOL AQRefresh(void) {
     return changed;
 }
 
+static const char *AQUnqualifiedObjCType(const char *type) {
+    while(type && *type && strchr("rnNoORV",*type))type++;
+    return type;
+}
+
+static BOOL AQMethodMatchesSafari(Class cls,SEL selector,unsigned arguments,const char *expectedReturn,BOOL pointerArgument) {
+    Method method=cls?class_getInstanceMethod(cls,selector):NULL;if(!method || method_getNumberOfArguments(method)!=arguments)return NO;
+    char type[32]={0};method_getReturnType(method,type,sizeof type);
+    const char *actual=AQUnqualifiedObjCType(type);
+    BOOL result=expectedReturn[0]=='^' ? actual[0]=='^' : (!strcmp(actual,expectedReturn) || (!strcmp(expectedReturn,"c") && !strcmp(actual,"B")));
+    if(!result)return NO;
+    if(pointerArgument){memset(type,0,sizeof type);method_getArgumentType(method,2,type,sizeof type);actual=AQUnqualifiedObjCType(type);if(actual[0]!='^')return NO;}
+    Dl_info owner;IMP implementation=method_getImplementation(method);
+    return dladdr((void *)implementation,&owner) && owner.dli_fname && strstr(owner.dli_fname,"/Safari.framework/");
+}
+
+static NSArray *AQCaptureTabIdentities(id store,const AQTabVector *vector,NSArray *items,Class stateClass) {
+    if(!store || !vector || ![items isKindOfClass:[NSArray class]] || !stateClass || vector->size>vector->capacity || vector->size>10000 || (vector->size && !vector->data))return nil;
+    SEL browserTab=NSSelectorFromString(@"browserTab"),eligible=NSSelectorFromString(@"_browserTabShouldBeSynced:");
+    SEL initialize=NSSelectorFromString(@"initWithBrowserTab:"),identifier=NSSelectorFromString(@"tabIdentifier");
+    NSMutableDictionary *byPointer=[NSMutableDictionary dictionary];
+    for(id item in items){
+        if(![item respondsToSelector:browserTab])return nil;
+        void *pointer=((void *(*)(id,SEL))objc_msgSend)(item,browserTab);if(!pointer)return nil;
+        NSValue *key=[NSValue valueWithPointer:pointer];if([byPointer objectForKey:key])return nil;[byPointer setObject:item forKey:key];
+    }
+    NSMutableSet *seen=[NSMutableSet set];NSMutableArray *result=[NSMutableArray array];
+    for(unsigned index=0;index<vector->size;index++){
+        void *pointer=vector->data[index];if(!pointer)return nil;
+        if(!((BOOL(*)(id,SEL,void *))objc_msgSend)(store,eligible,pointer))continue;
+        id item=[byPointer objectForKey:[NSValue valueWithPointer:pointer]];if(!item)return nil;
+        id state=((id(*)(id,SEL,void *))objc_msgSend)([stateClass alloc],initialize,pointer);if(!state)return nil;
+        unsigned value=((unsigned(*)(id,SEL))objc_msgSend)(state,identifier);[state release];
+        NSNumber *number=[NSNumber numberWithUnsignedInt:value];if(!value || [seen containsObject:number])return nil;
+        [seen addObject:number];[result addObject:@{@"Identifier":number,@"Item":item}];
+    }
+    return result;
+}
+
+static NSArray *AQPairTabIdentitySnapshot(NSDictionary *dictionary,NSArray *captured) {
+    id tabs=[dictionary objectForKey:@"Tabs"];if(![tabs isKindOfClass:[NSArray class]] || ![captured isKindOfClass:[NSArray class]] || [tabs count]!=[captured count])return nil;
+    NSMutableArray *result=[NSMutableArray arrayWithCapacity:[tabs count]];
+    for(NSUInteger index=0;index<[tabs count];index++){
+        id tab=[tabs objectAtIndex:index],entry=[captured objectAtIndex:index];
+        id url=[tab isKindOfClass:[NSDictionary class]]?[tab objectForKey:@"URL"]:nil,item=[entry objectForKey:@"Item"],number=[entry objectForKey:@"Identifier"];
+        if(![url isKindOfClass:[NSString class]] || ![number isKindOfClass:[NSNumber class]] || ![item respondsToSelector:NSSelectorFromString(@"URLString")])return nil;
+        id live=((id(*)(id,SEL))objc_msgSend)(item,NSSelectorFromString(@"URLString"));if(![url isEqual:live])return nil;
+        [result addObject:@{@"Identifier":number,@"URL":url,@"ItemPointer":[NSValue valueWithNonretainedObject:item]}];
+    }
+    return result;
+}
+
+static NSArray *AQLiveTabItems(void) {
+    NSMutableArray *result=[NSMutableArray array];SEL ordered=NSSelectorFromString(@"orderedTabViewItems");
+    for(id window in [NSApp windows]){
+        id controller=[window windowController];if(![controller respondsToSelector:ordered])continue;
+        id items=((id(*)(id,SEL))objc_msgSend)(controller,ordered);if(![items isKindOfClass:[NSArray class]])return nil;
+        [result addObjectsFromArray:items];
+    }
+    return result;
+}
+
+static id AQDictionaryForTabs(id self,SEL command,AQTabVector *vector) {
+    id dictionary=((id(*)(id,SEL,AQTabVector *))AQNativeDictionaryForTabs)(self,command,vector);
+    NSArray *captured=AQCaptureTabIdentities(self,vector,AQLiveTabItems(),NSClassFromString(@"BrowserTabPersistentState"));
+    NSArray *paired=[dictionary isKindOfClass:[NSDictionary class]]?AQPairTabIdentitySnapshot(dictionary,captured):nil;
+    @synchronized(NSClassFromString(@"AQSafariTabsAdapter")){
+        [AQTabIdentitySnapshot release];AQTabIdentitySnapshot=[paired copy];
+        [AQTabIdentityDictionary release];AQTabIdentityDictionary=paired?[dictionary retain]:nil;
+    }
+    return dictionary;
+}
+
 @interface AQSafariTabsAdapter : NSObject
 + (id)devicesForStore:(id)store native:(id)native;
 + (BOOL)installForCurrentProcess;
@@ -183,6 +264,21 @@ static void AQHook(const char *className,const char *selector,unsigned arguments
     if(!dladdr((void *)implementation,&owner) || !owner.dli_fname || !strstr(owner.dli_fname,"/Safari.framework/")) return;
     *original=method_setImplementation(m,replacement);
 }
+static BOOL AQBridgeTabIdentity(void) {
+    if(AQNativeDictionaryForTabs)return YES;
+    Class store=NSClassFromString(@"CloudTabStore"),state=NSClassFromString(@"BrowserTabPersistentState");
+    Class item=NSClassFromString(@"BrowserTabViewItem"),controller=NSClassFromString(@"BrowserWindowControllerMac");
+    SEL dictionary=NSSelectorFromString(@"_dictionaryForCurrentDeviceWithBrowserTabs:");
+    if(!AQMethodMatchesSafari(store,dictionary,3,"@",YES) ||
+       !AQMethodMatchesSafari(store,NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c",YES) ||
+       !AQMethodMatchesSafari(state,NSSelectorFromString(@"initWithBrowserTab:"),3,"@",YES) ||
+       !AQMethodMatchesSafari(state,NSSelectorFromString(@"tabIdentifier"),2,"I",NO) ||
+       !AQMethodMatchesSafari(item,NSSelectorFromString(@"browserTab"),2,"^",NO) ||
+       !AQMethodMatchesSafari(item,NSSelectorFromString(@"URLString"),2,"@",NO) ||
+       !AQMethodMatchesSafari(controller,NSSelectorFromString(@"orderedTabViewItems"),2,"@",NO))return NO;
+    AQNativeDictionaryForTabs=method_setImplementation(class_getInstanceMethod(store,dictionary),(IMP)AQDictionaryForTabs);
+    return AQNativeDictionaryForTabs!=NULL;
+}
 static void AQEnsureWorker(void *unused) {
     (void)unused;
     char *arguments[]={"aquatransport-bootstrap","--user-features",NULL};
@@ -217,16 +313,29 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
     id name=[dictionary objectForKey:@"DeviceName"];
     id tabs=[dictionary objectForKey:@"Tabs"],modified=[dictionary objectForKey:@"LastModified"];
     if(![name isKindOfClass:[NSString class]] || ![name length] || [name length]>1024 || ![tabs isKindOfClass:[NSArray class]] || [tabs count]>10000 || ![modified isKindOfClass:[NSDate class]])return;
+    NSArray *identities=nil;@synchronized(self){if(dictionary==AQTabIdentityDictionary)identities=[AQTabIdentitySnapshot copy];}
+    BOOL exact=identities && [identities count]==[tabs count];
     NSMutableArray *clean=[NSMutableArray array];
-    for(id tab in tabs) {
-        if(![tab isKindOfClass:[NSDictionary class]])return;
+    for(NSUInteger index=0;index<[tabs count];index++) {
+        id tab=[tabs objectAtIndex:index];
+        if(![tab isKindOfClass:[NSDictionary class]]){[identities release];return;}
         id title=[tab objectForKey:@"Title"],url=[tab objectForKey:@"URL"];
-        if(![title isKindOfClass:[NSString class]] || [title length]>65536 || ![url isKindOfClass:[NSString class]] || [url length]>131072)return;
+        if(![title isKindOfClass:[NSString class]] || [title length]>65536 || ![url isKindOfClass:[NSString class]] || [url length]>131072){[identities release];return;}
+        if(exact){id entry=[identities objectAtIndex:index];if(![[entry objectForKey:@"URL"] isEqual:url] || ![[entry objectForKey:@"Identifier"] isKindOfClass:[NSNumber class]])exact=NO;}
         [clean addObject:@{@"Title":title,@"URL":url}];
     }
+    if(exact){
+        NSMutableArray *identified=[NSMutableArray arrayWithCapacity:[clean count]];
+        for(NSUInteger index=0;index<[clean count];index++){
+            NSDictionary *tab=[clean objectAtIndex:index],*entry=[identities objectAtIndex:index];
+            [identified addObject:@{@"Title":[tab objectForKey:@"Title"],@"URL":[tab objectForKey:@"URL"],@"Identifier":[entry objectForKey:@"Identifier"]}];
+        }
+        clean=identified;
+    }
+    [identities release];
     NSString *directory=AQCloudTabsStateDirectory();struct stat info;
     if(lstat(directory.fileSystemRepresentation,&info) || !S_ISDIR(info.st_mode) || info.st_uid!=getuid() || (info.st_mode&077))return;
-    NSDictionary *snapshot=@{@"Version":@1,@"Account":account,@"DeviceID":key,@"DeviceName":name,@"Tabs":clean,@"LastModified":modified};
+    NSDictionary *snapshot=@{@"Version":exact?@2:@1,@"Account":account,@"DeviceID":key,@"DeviceName":name,@"Tabs":clean,@"LastModified":modified};
     NSData *data=[NSPropertyListSerialization dataWithPropertyList:snapshot format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
     if(!data.length || data.length>4*1024*1024)return;
     NSString *temporary=[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"local-tabs-%@.new",[[NSUUID UUID] UUIDString]]];
@@ -270,8 +379,13 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
     AQHook("CloudTabStore","_iCloudLoggedInStateDidChange:",3,(IMP)AQAccountChanged,&AQNativeAccount);
     AQHook("GlobalHistoryObjC","entriesChangedIncludingRemovals:",3,(IMP)AQHistoryChanged,&AQNativeHistoryChanged);
     AQHook("GlobalHistoryObjC","titleDidChangeForItem:",3,(IMP)AQHistoryTitleChanged,&AQNativeHistoryTitle);
+    BOOL identity=AQBridgeTabIdentity();
     AQBridgeDeviceRegistration();
     @synchronized(self) {AQRefresh();AQScheduleForModernDevices();}
+    if(identity){
+        id store=((id(*)(id,SEL))objc_msgSend)(NSClassFromString(@"CloudTabStore"),NSSelectorFromString(@"sharedCloudTabStore"));
+        if([store respondsToSelector:NSSelectorFromString(@"saveTabsForCurrentDeviceSoon")])((void(*)(id,SEL))objc_msgSend)(store,NSSelectorFromString(@"saveTabsForCurrentDeviceSoon"));
+    }
     Class bookmarks=NSClassFromString(@"AQSafariBookmarksAdapter");
     if(bookmarks)((void(*)(id,SEL))objc_msgSend)(bookmarks,NSSelectorFromString(@"startEvents"));
     Class history=NSClassFromString(@"AQSafariHistoryAdapter");
