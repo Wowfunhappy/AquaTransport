@@ -25,7 +25,7 @@ static NSArray *AQDevices;
 static NSString *AQAccount;
 static struct stat AQStamp;
 static BOOL AQHaveStamp, AQEventsStarted;
-static IMP AQNativeGetter, AQNativeShow, AQNativeChange, AQNativeSave, AQNativeAccount,AQNativeOtherDevice;
+static IMP AQNativeGetter, AQNativeShow, AQNativeToggle, AQNativeChange, AQNativeSave, AQNativeAccount,AQNativeOtherDevice;
 static IMP AQNativeHistoryChanged,AQNativeHistoryTitle,AQNativeDictionaryForTabs;
 static NSArray *AQTabIdentitySnapshot;
 static NSDictionary *AQTabIdentityDictionary;
@@ -420,6 +420,9 @@ static id AQGetter(id self,SEL command) {
 static void AQShown(id self,SEL cmd,id notification) {
     ((void(*)(id,SEL,id))AQNativeShow)(self,cmd,notification);[AQSafariTabsAdapter requestTabsRefresh];
 }
+static void AQToggleCloudTabs(id self,SEL cmd,id sender) {
+    [AQSafariTabsAdapter requestTabsRefresh];((void(*)(id,SEL,id))AQNativeToggle)(self,cmd,sender);
+}
 static void AQChanged(id self,SEL cmd,id notification) {
     ((void(*)(id,SEL,id))AQNativeChange)(self,cmd,notification);[AQSafariTabsAdapter requestTabsRefresh];
 }
@@ -629,6 +632,7 @@ static void AQUpdated(CFNotificationCenterRef center,void *observer,CFStringRef 
     NSString *name=[NSString stringWithFormat:@"org.aquatransport.cloudtabs.updated.%u",getuid()];
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,AQUpdated,(CFStringRef)name,NULL,CFNotificationSuspensionBehaviorDeliverImmediately);
     AQHook("CloudTabsPopoverViewController","popoverWillShow:",3,(IMP)AQShown,&AQNativeShow);
+    AQHook("BrowserWindowControllerMac","toggleCloudTabsPopover:",3,(IMP)AQToggleCloudTabs,&AQNativeToggle);
     AQHook("CloudTabStore","_keyValueStoreDidChangeExternally:",3,(IMP)AQChanged,&AQNativeChange);
     AQHook("CloudTabStore","saveTabsForCurrentDevice",2,(IMP)AQSaved,&AQNativeSave);
     AQHook("CloudTabStore","_iCloudLoggedInStateDidChange:",3,(IMP)AQAccountChanged,&AQNativeAccount);

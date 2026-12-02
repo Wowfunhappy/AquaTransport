@@ -15,6 +15,8 @@ int main(void) {@autoreleasepool {
     assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserTabViewItem"),NSSelectorFromString(@"URLString"),2,"@",NULL));
     assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserWindowControllerMac"),NSSelectorFromString(@"orderedTabViewItems"),2,"@",NULL));
     assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserWindowControllerMac"),NSSelectorFromString(@"tryToCloseTab:"),3,"v","@"));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"CloudTabsPopoverViewController"),NSSelectorFromString(@"popoverWillShow:"),3,"v","@"));
+    assert(AQMethodMatchesSafari(NSClassFromString(@"BrowserWindowControllerMac"),NSSelectorFromString(@"toggleCloudTabsPopover:"),3,"v","@"));
     NSString *path=@"https://example.invalid/caf\u00e9";
     NSString *host=@"https://b\u00fccher.invalid/";
     assert(![NSURL URLWithString:path]);

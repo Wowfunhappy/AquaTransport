@@ -47,6 +47,10 @@ static unsigned FixtureLifetimeDeallocs;
 
 #include "../src/mac/cloudtabs/AQSafariTabs.m"
 
+static unsigned FixtureToggleCalls,FixtureRefreshCalls;
+static void FixtureToggle(id self,SEL command,id sender){(void)self;(void)command;(void)sender;FixtureToggleCalls++;}
+static void FixtureRefresh(id self,SEL command){(void)self;(void)command;FixtureRefreshCalls++;}
+
 static NSDictionary *snapshot(NSArray *urls) {
     NSMutableArray *tabs=[NSMutableArray array];
     for(NSString *url in urls)[tabs addObject:@{@"Title":@"Fixture",@"URL":url}];
@@ -97,5 +101,12 @@ int main(void) { @autoreleasepool {
     assert(!AQCaptureTabIdentities(store,&excessive,@[oneItem,hiddenItem,threeItem],[FixturePersistentState class]));
 
     assert(!AQMethodMatchesSafari([FixtureStore class],NSSelectorFromString(@"_browserTabShouldBeSynced:"),3,"c","^"));
-    puts("PASS: Safari native tab identifiers remain exact across duplicate URLs, filtering, bounds and runtime provenance");
+
+    Method refresh=class_getClassMethod([AQSafariTabsAdapter class],@selector(requestTabsRefresh));
+    IMP nativeRefresh=method_setImplementation(refresh,(IMP)FixtureRefresh);
+    AQNativeToggle=(IMP)FixtureToggle;
+    AQToggleCloudTabs(nil,NSSelectorFromString(@"toggleCloudTabsPopover:"),nil);
+    assert(FixtureToggleCalls==1 && FixtureRefreshCalls==1);
+    method_setImplementation(refresh,nativeRefresh);AQNativeToggle=NULL;
+    puts("PASS: Safari native tab identity and toolbar refresh remain exact across both architectures");
   } return 0; }
