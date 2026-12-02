@@ -59,7 +59,10 @@ int main(int argc, char **argv) {
         NSData *session = [@"synthetic-live-pending-session" dataUsingEncoding:NSUTF8StringEncoding];
         NSError *error = nil;
         assert([[AQNativeAnisette pendingForKey:key owner:nil error:&error] isEqual:session] && !error);
-        assert([AQNativeAnisette removePendingForKey:key owner:nil error:&error] && !error);
+        NSDictionary *headers=aq_anisette(nil,&error);assert(headers && !error);
+        BOOL removed=[AQNativeAnisette removePendingForKey:key owner:nil error:&error];
+        if(!removed || error)fprintf(stderr,"Live synthetic handoff removal failed: code=%ld (%s)\n",(long)[error code],[[error localizedDescription] UTF8String]);
+        assert(removed && !error);
         puts("PASS: replacement process recovered and consumed the synthetic handoff");
         [pool drain]; return 0;
     }
@@ -69,7 +72,9 @@ int main(int argc, char **argv) {
         NSMutableData *key = [NSMutableData dataWithLength:AQ_PENDING_KEY_LENGTH];
         memset([key mutableBytes], 0xa5, [key length]);
         NSData *session = [@"synthetic-live-pending-session" dataUsingEncoding:NSUTF8StringEncoding];
-        assert([AQNativeAnisette storePending:session key:key owner:nil error:&error] && !error);
+        BOOL stored=[AQNativeAnisette storePending:session key:key owner:nil error:&error];
+        if(!stored || error)fprintf(stderr,"Live synthetic handoff store failed: code=%ld (%s)\n",(long)[error code],[[error localizedDescription] UTF8String]);
+        assert(stored && !error);
         pid_t child = 0; char *arguments[] = {argv[0], "--live-handoff", NULL};
         assert(!posix_spawn(&child, argv[0], NULL, NULL, arguments, environ));
         int status = 0; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));

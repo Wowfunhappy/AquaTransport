@@ -115,7 +115,7 @@ def cleanup():
     # Keep the two scoped service credentials used by the worker. The PET,
     # account-recovery authorization and broad keychain keys are temporary.
     saved=plistlib.loads(private_read('session.plist'))
-    minimal={key:saved[key] for key in ('dsid','clientInfo','created')}
+    minimal={key:saved[key] for key in ('dsid','localAccountDSID','clientInfo','created')}
     minimal['tokens']={key:saved['tokens'][key] for key in ('mmeAuthToken','cloudKitToken')}
     private_write('session.plist',plistlib.dumps(minimal,fmt=plistlib.FMT_BINARY))
     removed=0

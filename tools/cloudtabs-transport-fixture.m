@@ -34,12 +34,12 @@ static void AQTestRestartSession(void) {
     assert([[session objectForKey:@"adsid"] isEqual:@"12345"]);
     assert([[session objectForKey:@"DsPrsId"] isEqual:@"67890"]);
     assert([[[[session objectForKey:@"t"] objectForKey:@"com.apple.gs.idms.pet"] objectForKey:@"token"] isEqual:@"fake-pet"]);
-    NSDictionary *credentials=AQCloudTabsCredentials(session,@"67890");
+    NSDictionary *credentials=AQCloudTabsCredentials(session,@"39949667");
     assert([[credentials objectForKey:@"pet"] isEqual:@"fake-pet"]);
     assert([[credentials objectForKey:@"adsid"] isEqual:@"12345"]);
     assert([[credentials objectForKey:@"dsid"] isEqual:@"67890"]);
-    assert(!AQCloudTabsCredentials(session,@"99999"));
-    assert(!AQCloudTabsCredentials(@{@"adsid":@"12345",@"DsPrsId":@"not-a-dsid",@"t":[session objectForKey:@"t"]},nil));
+    assert([[credentials objectForKey:@"localAccountDSID"] isEqual:@"39949667"]);
+    assert(!AQCloudTabsCredentials(@{@"adsid":@"12345",@"DsPrsId":@"not-a-dsid",@"t":[session objectForKey:@"t"]},@"39949667"));
     [AQSessionPending release];AQSessionPending=nil;
 }
 @interface AQTransportFixture : NSURLProtocol @end

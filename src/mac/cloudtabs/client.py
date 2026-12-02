@@ -34,6 +34,11 @@ LIMIT = 4 * 1024 * 1024
 STATE = Path.home() / 'Library/Application Support/AquaTransport/CloudTabs'
 GATEWAY = 'https://gateway.icloud.com'
 
+def local_account(account):
+    if not isinstance(account,dict):return None
+    value=account.get('localAccountDSID') if 'localAccountDSID' in account else account.get('dsid')
+    return value if isinstance(value,text_type) and value else None
+
 
 def varint(n):
     if not isinstance(n, integer_types) or not 0 <= n < 1 << 64:

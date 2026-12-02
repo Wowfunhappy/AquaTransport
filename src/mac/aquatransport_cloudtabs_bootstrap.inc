@@ -43,7 +43,7 @@ static BOOL cloudTabsConfigured(uid_t uid) {
     NSString *account=cloudTabsAccount();
     if(!account.length) return NO;
     NSDictionary *saved=[NSDictionary dictionaryWithContentsOfFile:session];
-    return [saved isKindOfClass:[NSDictionary class]] && [[saved objectForKey:@"dsid"] isEqual:account];
+    return [[AQCloudTabsLocalAccount(saved) description] isEqual:account];
 }
 static BOOL startCloudTabs(void) {
     char *arguments[]={"launchctl","start","org.aquatransport.cloudtabs",NULL};

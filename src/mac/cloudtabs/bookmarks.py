@@ -3,7 +3,7 @@ from __future__ import absolute_import,division,print_function,unicode_literals
 import datetime,hashlib,hmac,json,zlib,collections,uuid
 import plists
 from compat import binary_type,text_type,integer_types,byte_at,equal,MissingFile
-from client import CloudKit,parse,sub,text,one,pb,private_read,private_write,STATE
+from client import CloudKit,parse,sub,text,one,pb,private_read,private_write,STATE,local_account
 from pcs import service_key_for_zone,Protection,decrypt_zone,create_record_protection
 from keychain import fields,unarchive
 from publish import identifier,archive_string
@@ -260,7 +260,7 @@ def synchronize(account,guard):
     state.pop('BlockedToken',None)
     if not guard():return None
     connection=client()
-    if connection.account['dsid']!=account:raise ValueError('Bookmark credential account mismatch')
+    if local_account(connection.account)!=account:raise ValueError('Bookmark credential account mismatch')
     remote=Remote(connection)
     canonical,mapping=model.map_native(local,remote.items,state,snapshot['DeviceID'])
     merged=model.merge(state.get('Base',{}),canonical,remote.items)

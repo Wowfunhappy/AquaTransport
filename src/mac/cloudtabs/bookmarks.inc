@@ -9,7 +9,7 @@ static NSString *AQBookAccount(void) {
     NSString *account=AQCurrentAccount(),*directory=AQCloudTabsStateDirectory();
     if(!account || !AQBookPrivateFile([directory stringByAppendingPathComponent:@"bookmarks-service-keys.plist"]))return nil;
     NSString *session=[directory stringByAppendingPathComponent:@"session.plist"];
-    return AQBookPrivateFile(session) && [[[[NSDictionary dictionaryWithContentsOfFile:session] objectForKey:@"dsid"] description] isEqual:account]?account:nil;
+    return AQBookPrivateFile(session) && [[AQCloudTabsLocalAccount([NSDictionary dictionaryWithContentsOfFile:session]) description] isEqual:account]?account:nil;
 }
 static BOOL AQBookWriteData(NSString *name,NSData *data) {
     NSString *directory=AQCloudTabsStateDirectory();struct stat info;

@@ -16,7 +16,7 @@ import uuid
 import zlib
 from compat import Path
 
-from client import CloudKit, CloudError, CloudHTTPError, STATE, private_read, private_write, parse, sub, text
+from client import CloudKit, CloudError, CloudHTTPError, STATE, private_read, private_write, parse, sub, text, local_account
 from keychain import unarchive
 from pcs import decrypt_zone
 from events import Channels, post
@@ -104,7 +104,7 @@ def synchronize(client=None,cached=False,preparing_account=None,features=None):
     saved=plistlib.loads(private_read('session.plist'))
     if preparing_account is not None and account!=preparing_account:
         raise RuntimeError('The active iCloud account changed during authorization')
-    if not account or account!=saved.get('dsid'):
+    if not account or account!=local_account(saved):
         save_devices('',{});status('account-unavailable');return None
     requested=set(features or ('tabs','bookmarks','history'))
     if not requested.issubset(set(('tabs','bookmarks','history'))):raise ValueError('Unsupported Safari sync feature')
@@ -117,7 +117,7 @@ def synchronize(client=None,cached=False,preparing_account=None,features=None):
             cache=plistlib.loads(private_read('zone-0.plist'))
             records=decrypt_zone(cache)
         else:
-            if client and (client.account.get('dsid')!=account or client.account.get('tokens')!=saved.get('tokens')):client=None
+            if client and (local_account(client.account)!=account or client.account.get('tokens')!=saved.get('tokens')):client=None
             client=client or CloudKit()
             zones=client.zones()
             for raw in zones:
@@ -169,7 +169,7 @@ def synchronize_with_refresh(client=None,cached=False,features=None):
         authentication=(isinstance(error,CloudHTTPError) and error.status==401) or (isinstance(error,CloudError) and error.client in (11,12))
         if not authentication:raise
         fresh=CloudKit()
-        if current_account()!=fresh.account['dsid']:raise
+        if current_account()!=local_account(fresh.account):raise
         # Refresh only in response to an authentication failure during a native
         # sync event. There is no independent credential or refresh timer.
         fresh.renew_credentials()
