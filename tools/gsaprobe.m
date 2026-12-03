@@ -4,21 +4,42 @@
 #import <objc/message.h>
 #include <dlfcn.h>
 #include <assert.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <arpa/inet.h>
+#include <unistd.h>
 #include <zlib.h>
 #include <openssl/bn.h>
 #include <openssl/srp.h>
 #include <openssl/sha.h>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
+#include "../src/mac/aquatransport_anisette_service.h"
+#define AQ_PENDING_STATE_IMPLEMENTATION 1
+#include "../src/mac/aquatransport_pending_state.h"
 #include "local-anisette-fixture.h"
 
 static NSString *mode;
 static int unexpected, anisetteCalls, initCalls, completeCalls, accountCalls, codeCalls, syncCalls, syncHTTPCalls, routingCalls;
+static int pendingStores, pendingLoads, pendingRemoves;
 static NSData *serverB, *serverKey, *serverProof;
 static NSString *grandSlamRequestUUID;
 static BOOL verified, changedPassword;
+static NSMutableDictionary *pendingSessions;
+static const char *pendingSocket;
 static BOOL fixture(NSString *name) { return [mode isEqual:name] || [mode isEqual:[@"ids-" stringByAppendingString:name]]; }
 static BOOL twoFactor(void) { return [mode hasPrefix:@"2fa"] || [mode hasPrefix:@"ids-2fa"]; }
+static BOOL restartPhase(NSString *phase) {
+    return [mode isEqual:[@"ids-2fa-process-restart-" stringByAppendingString:phase]];
+}
+static BOOL scopedTwoFactor(void) {
+    return fixture(@"2fa-scope-url") || fixture(@"2fa-scope-client") || fixture(@"2fa-scope-protocol");
+}
+static BOOL codeOnlyTwoFactor(void) {
+    return fixture(@"2fa-code-only") || fixture(@"2fa-remove-failure") ||
+        fixture(@"2fa-process-restart") || scopedTwoFactor();
+}
+static id parse(NSData *d);
 static NSString *testPassword(void) {
     if (fixture(@"2fa-changed-nondigit") && changedPassword) return @"Alternate:PassWordABCDEF";
     if (fixture(@"2fa-unicode")) return @"P\u00e4ss\U0001f511123456";
@@ -65,6 +86,138 @@ static id localSync(id self, SEL selector, NSData *server, id owner, NSError **e
 static BOOL localStoreRouting(id self, SEL selector, NSString *routing, id owner, NSError **error) {
     routingCalls++; assert([routing isEqual:@"67890"]); return YES;
 }
+static BOOL brokerIO(int fd, void *bytes, size_t length, BOOL writing) {
+    while (length) {
+        ssize_t count = writing ? send(fd, bytes, length, 0) : recv(fd, bytes, length, 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return NO;
+        bytes = (char *)bytes + count; length -= count;
+    }
+    return YES;
+}
+static NSData *pendingBrokerRequest(unsigned char operation, NSData *key, NSData *payload) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0); assert(fd >= 0);
+    struct sockaddr_un address; memset(&address, 0, sizeof address); address.sun_family = AF_UNIX;
+    assert(pendingSocket && strlen(pendingSocket) < sizeof address.sun_path);
+    strlcpy(address.sun_path, pendingSocket, sizeof address.sun_path);
+    assert(!connect(fd, (struct sockaddr *)&address, sizeof address));
+    uid_t uid; gid_t gid; assert(!getpeereid(fd, &uid, &gid) && uid == geteuid());
+    NSMutableData *request = [NSMutableData dataWithData:key];
+    if (payload) [request appendData:payload];
+    uint32_t length = htonl((uint32_t)[request length]);
+    struct aq_pending_peer_claim claim = {
+        htonl((uint32_t)getpid()), htonl((uint32_t)fd)
+    };
+    assert(brokerIO(fd, &operation, 1, YES) && brokerIO(fd, &claim, sizeof claim, YES) &&
+        brokerIO(fd, &length, sizeof length, YES) &&
+        brokerIO(fd, (void *)[request bytes], [request length], YES) && brokerIO(fd, &length, sizeof length, NO));
+    length = ntohl(length); assert(length && length <= AQ_PENDING_MAX_PAYLOAD + 1);
+    NSMutableData *reply = [NSMutableData dataWithLength:length];
+    assert(brokerIO(fd, [reply mutableBytes], length, NO));
+    close(fd); return reply;
+}
+static BOOL localStorePending(id self, SEL selector, NSData *pending, NSData *key, id owner, NSError **error) {
+    pendingStores++; assert([pending length] && [key length] == 32);
+    assert([[parse(pending) objectForKey:@"DsPrsId"] isEqual:@"67890"]);
+    if (pendingSocket) {
+        NSData *reply = pendingBrokerRequest(4, key, pending);
+        return [reply length] == 1 && *(const unsigned char *)[reply bytes] == 1;
+    }
+    if (!pendingSessions) pendingSessions = [NSMutableDictionary new];
+    [pendingSessions setObject:pending forKey:key]; return YES;
+}
+static id localLoadPending(id self, SEL selector, NSData *key, id owner, NSError **error) {
+    pendingLoads++; assert([key length] == 32);
+    if (pendingSocket) {
+        NSData *reply = pendingBrokerRequest(5, key, nil);
+        const unsigned char *bytes = [reply bytes];
+        if ([reply length] == 1 && bytes[0] == 0) return nil;
+        assert([reply length] > 1 && bytes[0] == 1);
+        return [reply subdataWithRange:NSMakeRange(1, [reply length]-1)];
+    }
+    return [pendingSessions objectForKey:key];
+}
+static BOOL localRemovePending(id self, SEL selector, NSData *key, id owner, NSError **error) {
+    pendingRemoves++; assert([key length] == 32);
+    if (fixture(@"2fa-remove-failure")) {
+        *error = [NSError errorWithDomain:@"fixture" code:48 userInfo:
+            @{NSLocalizedDescriptionKey:@"fixture pending removal failure"}];
+        return NO;
+    }
+    if (pendingSocket) {
+        NSData *reply = pendingBrokerRequest(6, key, nil);
+        return [reply length] == 1 && *(const unsigned char *)[reply bytes] == 1;
+    }
+    [pendingSessions removeObjectForKey:key]; return YES;
+}
+
+static int runPendingBroker(const char *path) {
+    NSAutoreleasePool *pool = [NSAutoreleasePool new];
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0); assert(listener >= 0);
+    struct sockaddr_un address; memset(&address, 0, sizeof address); address.sun_family = AF_UNIX;
+    assert(path && strlen(path) < sizeof address.sun_path);
+    strlcpy(address.sun_path, path, sizeof address.sun_path);
+    assert(!bind(listener, (struct sockaddr *)&address, sizeof address) && !listen(listener, 4));
+    alarm(30);
+    struct aq_pending_state sessions; memset(&sessions, 0, sizeof sessions);
+    struct aq_pending_identity identity = {geteuid(), 10, 20};
+    int storeAttempts = 0, stores = 0, loads = 0, removes = 0;
+    BOOL finished = NO;
+    while (!finished) {
+        int client = accept(listener, NULL, NULL); assert(client >= 0);
+        uid_t uid; gid_t gid; assert(!getpeereid(client, &uid, &gid) && uid == geteuid());
+        unsigned char operation = 0; struct aq_pending_peer_claim claim;
+        uint32_t wireLength = 0;
+        assert(brokerIO(client, &operation, 1, NO) && operation >= 4 && operation <= 6 &&
+            brokerIO(client, &claim, sizeof claim, NO) &&
+            (pid_t)ntohl(claim.pid) > 0 && (int)ntohl(claim.descriptor) >= 0 &&
+            brokerIO(client, &wireLength, sizeof wireLength, NO));
+        uint32_t requestLength = ntohl(wireLength);
+        assert(requestLength >= AQ_PENDING_KEY_LENGTH && requestLength <= AQ_PENDING_KEY_LENGTH + AQ_PENDING_MAX_PAYLOAD);
+        NSMutableData *request = [NSMutableData dataWithLength:requestLength];
+        assert(brokerIO(client, [request mutableBytes], requestLength, NO));
+        const unsigned char *requestBytes = [request bytes];
+        NSMutableData *reply = [NSMutableData dataWithBytes:"\0" length:1];
+        if (operation == 4) {
+            assert(requestLength > AQ_PENDING_KEY_LENGTH); storeAttempts++;
+            if (removes) {
+                /* The post-consumption process must start fresh. Reject its
+                 * replacement handoff so the fixture can finish with no state. */
+                finished = YES;
+            } else {
+                int stored = aq_pending_put(&sessions, &identity, requestBytes,
+                    requestBytes + AQ_PENDING_KEY_LENGTH,
+                    requestLength - AQ_PENDING_KEY_LENGTH, 1.0);
+                assert(stored); stores += stored;
+                *(unsigned char *)[reply mutableBytes] = 1;
+            }
+        } else if (operation == 5) {
+            assert(requestLength == AQ_PENDING_KEY_LENGTH); loads++;
+            const struct aq_pending_record *record = aq_pending_get(
+                &sessions, &identity, requestBytes, 1.0);
+            if (record) {
+                *(unsigned char *)[reply mutableBytes] = 1;
+                [reply appendBytes:record->payload length:record->length];
+            }
+        } else {
+            assert(requestLength == AQ_PENDING_KEY_LENGTH && aq_pending_get(
+                &sessions, &identity, requestBytes, 1.0));
+            assert(aq_pending_remove(&sessions, &identity, requestBytes, 1.0));
+            assert(!aq_pending_get(&sessions, &identity, requestBytes, 1.0));
+            *(unsigned char *)[reply mutableBytes] = 1; removes++;
+        }
+        wireLength = htonl((uint32_t)[reply length]);
+        assert(brokerIO(client, &wireLength, sizeof wireLength, YES) &&
+            brokerIO(client, [reply mutableBytes], [reply length], YES));
+        close(client);
+    }
+    assert(storeAttempts == 2 && stores == 1 && loads == 4 && removes == 1 &&
+        !aq_pending_active(&sessions, 1.0));
+    aq_pending_clear(&sessions);
+    close(listener); unlink(path);
+    puts("PASS: temporary pending broker preserved one bounded session across client processes");
+    [pool drain]; return 0;
+}
 
 static NSData *plist(id obj) { return [NSPropertyListSerialization dataWithPropertyList:obj format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL]; }
 static id parse(NSData *d) { return [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL]; }
@@ -85,11 +238,11 @@ static NSData *bnbytes(const BIGNUM *b, BOOL pad) {
     return [NSData dataWithBytes:buf length:n];
 }
 static BIGNUM *number(NSData *d) { return BN_bin2bn([d bytes], (int)[d length], NULL); }
-static void server_start(NSData *clientA) {
+static void server_start(NSData *clientA, NSString *submittedPassword) {
     const SRP_gN *gn = SRP_get_default_gN("2048"); BN_CTX *ctx = BN_CTX_new();
     BIGNUM *A = number(clientA), *b = BN_new(), *v = BN_new(), *B = BN_new(), *tmp = BN_new(), *S = BN_new();
     BN_set_word(b, 1234567);
-    unsigned char derived[32]; NSData *password = hash(bytes(testPassword()));
+    unsigned char derived[32]; NSData *password = hash(bytes(submittedPassword));
     PKCS5_PBKDF2_HMAC([password bytes], 32, (unsigned char *)"ordinarysalt1234", 16, 5, EVP_sha256(), 32, derived);
     NSData *inner = hash(cat([NSArray arrayWithObjects:bytes(@":"), [NSData dataWithBytes:derived length:32], nil]));
     BIGNUM *x = number(hash(cat([NSArray arrayWithObjects:bytes(@"ordinarysalt1234"), inner, nil])));
@@ -109,7 +262,8 @@ static void server_start(NSData *clientA) {
     BN_free(A); BN_free(b); BN_free(v); BN_free(B); BN_free(tmp); BN_free(S); BN_free(x); BN_free(k); BN_free(u); BN_CTX_free(ctx);
 }
 static NSData *encrypted_session(void) {
-    NSMutableDictionary *session = [NSMutableDictionary dictionaryWithObjectsAndKeys:@"12345", @"adsid", @"fake-idms", @"GsIdmsToken", nil];
+    NSMutableDictionary *session = [NSMutableDictionary dictionaryWithObjectsAndKeys:@"12345", @"adsid",
+        @67890, @"DsPrsId", @"fake-idms", @"GsIdmsToken", nil];
     if (twoFactor() && !verified) {
         [session setObject:hash(bytes(@"application-session-key")) forKey:@"sk"];
         [session setObject:@"application-continuation" forKey:@"c"];
@@ -175,7 +329,9 @@ static NSData *encrypted_session(void) {
         assert([[cpd objectForKey:@"X-MMe-Client-Info"] isEqual:expectedClient()]);
         assert([[req valueForHTTPHeaderField:@"X-Mme-Client-Info"] isEqual:[cpd objectForKey:@"X-MMe-Client-Info"]]);
         if (initOperation) {
-            initCalls++; server_start([payload objectForKey:@"A2k"]);
+            initCalls++;
+            server_start([payload objectForKey:@"A2k"],
+                restartPhase(@"consumed") || (scopedTwoFactor() && initCalls == 2) ? @"123456" : testPassword());
             result = [NSDictionary dictionaryWithObjectsAndKeys:@"s2k", @"sp", @5, @"i", bytes(@"ordinarysalt1234"), @"s",
                 [mode isEqual:@"malformed"] ? bytes(@"oversized-invalid") : serverB, @"B", @"continuation", @"c", nil];
             if ([mode isEqual:@"malformed"]) result = [NSDictionary dictionaryWithObject:@"invalid" forKey:@"s"];
@@ -334,7 +490,35 @@ static NSData *finishTwoFactor(BOOL ids, NSURLResponse **response, NSError **err
         assert(!result && *error && codeCalls == 2 && initCalls == 1 && completeCalls == 1 && !accountCalls);
         return nil;
     }
-    if (fixture(@"2fa-code-only")) {
+    if (ids && scopedTwoFactor()) {
+        NSMutableURLRequest *mismatched = idsLogin(@"123456");
+        if (fixture(@"2fa-scope-url"))
+            [mismatched setURL:[NSURL URLWithString:@"https://service.ess.apple.com/WebObjects/VCProfileService.woa/wa/authenticateUser"]];
+        else if (fixture(@"2fa-scope-client"))
+            [mismatched setValue:@"other-client-id" forHTTPHeaderField:@"x-ds-client-id"];
+        else
+            [mismatched setValue:@"8" forHTTPHeaderField:@"x-protocol-version"];
+        *response = nil; *error = nil;
+        NSData *rejected = [NSURLConnection sendSynchronousRequest:mismatched returningResponse:response error:error];
+        assert(!*error && [[parse(rejected) objectForKey:@"status"] integerValue] == 5000);
+        assert(!verified && initCalls == 2 && completeCalls == 2 && codeCalls == 2 && !accountCalls);
+
+        *response = nil; *error = nil;
+        NSData *result = [NSURLConnection sendSynchronousRequest:idsLogin(@"123456")
+            returningResponse:response error:error];
+        assert(!*error && verified && codeCalls == 3 && initCalls == 2 && completeCalls == 2);
+        return result;
+    }
+    if (ids && fixture(@"2fa-remove-failure")) {
+        *response = nil; *error = nil;
+        NSData *result = [NSURLConnection sendSynchronousRequest:idsLogin(@"123456")
+            returningResponse:response error:error];
+        assert(*error || [[parse(result) objectForKey:@"status"] integerValue] == 5000);
+        assert(verified && codeCalls == 2 && initCalls == 1 && completeCalls == 1 &&
+            !accountCalls && pendingRemoves == 1);
+        return nil;
+    }
+    if (codeOnlyTwoFactor()) {
         /* The validation response supplies the PET; no third password request
          * or app-token exchange is necessary. */
         *response = nil; *error = nil;
@@ -367,17 +551,56 @@ static NSData *finishTwoFactor(BOOL ids, NSURLResponse **response, NSError **err
     return data;
 }
 int main(int argc, char **argv) {
-    NSAutoreleasePool *pool = [NSAutoreleasePool new]; mode = argc > 1 ? [NSString stringWithUTF8String:argv[1]] : @"success";
+    mode = argc > 1 ? [NSString stringWithUTF8String:argv[1]] : @"success";
+    if (argc == 3 && restartPhase(@"broker")) return runPendingBroker(argv[2]);
+    NSAutoreleasePool *pool = [NSAutoreleasePool new];
+    if (argc == 3 && [mode hasPrefix:@"ids-2fa-process-restart-"]) pendingSocket = argv[2];
+    else assert(argc <= 2);
 #if __OBJC_GC__
     assert([NSGarbageCollector defaultCollector] != nil);
 #endif
     [NSURLProtocol registerClass:[AQMock class]];
     if (!fixture(@"disabled")) {
         aq_test_install_otp((IMP)localOTP); aq_test_install_sync((IMP)localSync); aq_test_install_routing((IMP)localStoreRouting);
+        aq_test_install_pending((IMP)localStorePending, (IMP)localLoadPending, (IMP)localRemovePending);
+    }
+    if (restartPhase(@"wrong-key")) {
+        NSMutableData *key = [NSMutableData dataWithLength:AQ_PENDING_KEY_LENGTH];
+        memset([key mutableBytes], 0xa5, [key length]);
+        NSError *error = nil;
+        assert(!localLoadPending(nil, 0, key, nil, &error) && !error);
+        puts("PASS: unrelated pending key could not consume the restart handoff");
+        [pool drain]; return 0;
     }
     if ([mode hasPrefix:@"ids-"]) {
         NSURLResponse *response = nil; NSError *error = nil;
-        NSData *data = [NSURLConnection sendSynchronousRequest:idsLogin(testPassword()) returningResponse:&response error:&error];
+        NSString *submitted = restartPhase(@"finish") || restartPhase(@"consumed") ? @"123456" : testPassword();
+        NSData *data = [NSURLConnection sendSynchronousRequest:idsLogin(submitted) returningResponse:&response error:&error];
+        if (restartPhase(@"begin")) {
+            assert(!error && [[parse(data) objectForKey:@"status"] integerValue] == 5000);
+            assert(initCalls == 1 && completeCalls == 1 && codeCalls == 1 && !accountCalls);
+            assert(pendingLoads == 1 && pendingStores == 1 && !pendingRemoves);
+            puts("PASS: first authentication process stored the authenticated 2FA handoff");
+            [pool drain]; return 0;
+        }
+        if (restartPhase(@"finish")) {
+            assert(!error && [(NSHTTPURLResponse *)response statusCode] == 200 && data);
+            NSDictionary *body = parse(data);
+            assert([[body objectForKey:@"status"] integerValue] == 0 &&
+                [[body objectForKey:@"auth-token"] isEqual:@"fixture-ids-token"] &&
+                [[body objectForKey:@"profile-id"] isEqual:@"D:12345"]);
+            assert(!initCalls && !completeCalls && codeCalls == 1 && accountCalls == 1 && verified);
+            assert(pendingLoads == 1 && !pendingStores && pendingRemoves == 1);
+            puts("PASS: replacement authentication process completed code-only 2FA without SRP");
+            [pool drain]; return 0;
+        }
+        if (restartPhase(@"consumed")) {
+            assert(error || [[parse(data) objectForKey:@"status"] integerValue] == 5000);
+            assert(initCalls == 1 && completeCalls == 1 && codeCalls == 1 && !accountCalls);
+            assert(pendingLoads == 1 && pendingStores == 1 && !pendingRemoves);
+            puts("PASS: consumed handoff could not be loaded and a fresh exchange was required");
+            [pool drain]; return 0;
+        }
         if (fixture(@"disabled")) {
             assert(!error && [[parse(data) objectForKey:@"fixture"] isEqual:@"native"]);
             assert(anisetteCalls == 0 && initCalls == 0 && NSClassFromString(@"AQGSAProtocol") == Nil);
@@ -391,6 +614,10 @@ int main(int argc, char **argv) {
             if (twoFactor()) {
                 assert(!error && [[parse(data) objectForKey:@"status"] integerValue] == 5000 && codeCalls == 1 && !accountCalls);
                 data = finishTwoFactor(YES, &response, &error);
+                if (fixture(@"2fa-remove-failure")) {
+                    puts("PASS: failed handoff removal stopped iMessage before delegate authentication");
+                    [pool drain]; return 0;
+                }
                 if (fixture(@"2fa-missing-token")) {
                     assert(error && !accountCalls && initCalls == 1);
                     puts("PASS: missing verification token stops IDS without another password exchange");
@@ -405,7 +632,7 @@ int main(int argc, char **argv) {
                 /* Messages may repeat its successful code-bearing request in
                  * the same agent. It must not restart SRP with that code. */
                 int previousInit=initCalls, previousComplete=completeCalls, previousCode=codeCalls;
-                NSString *input = fixture(@"2fa-code-only") ? @"123456" : [testPassword() stringByAppendingString:@"123456"];
+                NSString *input = codeOnlyTwoFactor() ? @"123456" : [testPassword() stringByAppendingString:@"123456"];
                 response=nil; error=nil;
                 NSData *repeated=[NSURLConnection sendSynchronousRequest:idsLogin(input) returningResponse:&response error:&error];
                 assert(!error && [parse(repeated) isEqual:body]);

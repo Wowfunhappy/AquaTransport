@@ -63,3 +63,17 @@ static IMP aq_test_install_routing(IMP implementation) {
     assert(method && method_getNumberOfArguments(method) == 5);
     return method_setImplementation(method, implementation);
 }
+
+static void aq_test_install_pending(IMP store, IMP load, IMP remove) {
+    Class utility = NSClassFromString(@"AQNativeAnisette");
+    assert(utility);
+    Method method = class_getClassMethod(utility, NSSelectorFromString(@"storePending:key:owner:error:"));
+    assert(method && method_getNumberOfArguments(method) == 6);
+    method_setImplementation(method, store);
+    method = class_getClassMethod(utility, NSSelectorFromString(@"pendingForKey:owner:error:"));
+    assert(method && method_getNumberOfArguments(method) == 5);
+    method_setImplementation(method, load);
+    method = class_getClassMethod(utility, NSSelectorFromString(@"removePendingForKey:owner:error:"));
+    assert(method && method_getNumberOfArguments(method) == 5);
+    method_setImplementation(method, remove);
+}

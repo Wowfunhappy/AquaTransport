@@ -3,6 +3,9 @@
 #include "../src/mac/aquatransport_gsa.m"
 #include <assert.h>
 #include <pthread.h>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
 struct IPCFixture {
     int socket; const void *bytes; size_t length; uint32_t advertised;
     unsigned char operation; const void *request; size_t requestLength;
@@ -18,6 +21,12 @@ static void *serveFixture(void *context) {
     if (n == 1) {
         assert(op == f->operation);
         if (op != 1) {
+            if (op >= 4) {
+                struct aq_pending_peer_claim claim;
+                receiveFixture(client, &claim, sizeof claim);
+                assert(ntohl(claim.pid) == (uint32_t)getpid());
+                assert((int)ntohl(claim.descriptor) >= 0);
+            }
             uint32_t requestLength = 0; receiveFixture(client, &requestLength, sizeof requestLength);
             requestLength = ntohl(requestLength); assert(requestLength == f->requestLength);
             void *request = malloc(requestLength); assert(request);
@@ -44,10 +53,28 @@ static void *serveFixture(void *context) {
 int main(int argc, char **argv) {
     NSAutoreleasePool *pool = [NSAutoreleasePool new];
     [NSURLProtocol registerClass:[AQIPCNoHTTP class]];
+    if (argc == 2 && !strcmp(argv[1], "--live-handoff")) {
+        NSMutableData *key = [NSMutableData dataWithLength:AQ_PENDING_KEY_LENGTH];
+        memset([key mutableBytes], 0xa5, [key length]);
+        NSData *session = [@"synthetic-live-pending-session" dataUsingEncoding:NSUTF8StringEncoding];
+        NSError *error = nil;
+        assert([[AQNativeAnisette pendingForKey:key owner:nil error:&error] isEqual:session] && !error);
+        assert([AQNativeAnisette removePendingForKey:key owner:nil error:&error] && !error);
+        puts("PASS: replacement process recovered and consumed the synthetic handoff");
+        [pool drain]; return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--live")) {
         NSError *error = nil; NSDictionary *headers = aq_anisette(nil, &error);
         if (!headers) { fprintf(stderr, "Local service failed: code=%ld (%s)\n", (long)[error code], [[error localizedDescription] UTF8String]); return 1; }
-        puts("PASS: production local IPC returned native Anisette; values withheld");
+        NSMutableData *key = [NSMutableData dataWithLength:AQ_PENDING_KEY_LENGTH];
+        memset([key mutableBytes], 0xa5, [key length]);
+        NSData *session = [@"synthetic-live-pending-session" dataUsingEncoding:NSUTF8StringEncoding];
+        assert([AQNativeAnisette storePending:session key:key owner:nil error:&error] && !error);
+        pid_t child = 0; char *arguments[] = {argv[0], "--live-handoff", NULL};
+        assert(!posix_spawn(&child, argv[0], NULL, NULL, arguments, environ));
+        int status = 0; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+        assert(![AQNativeAnisette pendingForKey:key owner:nil error:&error] && !error);
+        puts("PASS: production local IPC returned native Anisette and retained an isolated synthetic handoff; values withheld");
         [pool drain]; return 0;
     }
     assert(argc == 1);
@@ -88,7 +115,24 @@ int main(int argc, char **argv) {
         assert(reply && !error && (operation == 2 ? [aq_dict([reply objectForKey:@"synchronization"]) count] == 2 : [[reply objectForKey:@"stored"] boolValue]));
         pthread_join(thread, NULL); close(f.socket); unlink(address.sun_path);
     }
+    NSMutableData *pendingKey = [NSMutableData dataWithLength:AQ_PENDING_KEY_LENGTH];
+    memset([pendingKey mutableBytes], 0x5a, [pendingKey length]);
+    NSData *pendingPayload = [@"synthetic-pending-session" dataUsingEncoding:NSUTF8StringEncoding];
+    for (unsigned char operation = 4; operation <= 6; operation++) {
+        NSMutableData *request = [NSMutableData dataWithData:pendingKey];
+        if (operation == 4) [request appendData:pendingPayload];
+        NSMutableData *response = [NSMutableData dataWithBytes:"\1" length:1];
+        if (operation == 5) [response appendData:pendingPayload];
+        struct IPCFixture f = { socket(AF_UNIX, SOCK_STREAM, 0), [response bytes], [response length],
+            (uint32_t)[response length], operation, [request bytes], [request length] };
+        assert(f.socket >= 0 && !bind(f.socket, (struct sockaddr *)&address, sizeof address) && !listen(f.socket, 1));
+        pthread_t thread; assert(!pthread_create(&thread, NULL, serveFixture, &f));
+        NSError *error = nil;
+        NSData *reply = aq_adi_raw(nil, &error, address.sun_path, geteuid(), operation, request, AQ_PENDING_MAX_PAYLOAD+1);
+        assert(!error && [reply isEqual:response]);
+        pthread_join(thread, NULL); close(f.socket); unlink(address.sun_path);
+    }
     rmdir(directory);
-    puts("PASS: local IPC operations, framing, errors, malformed/oversized/truncated replies, cancellation, unavailable service and wrong peer identity (10 cases)");
+    puts("PASS: local IPC operations, pending-session framing, errors, malformed/oversized/truncated replies, cancellation, unavailable service and wrong peer identity (13 cases)");
     [pool drain]; return 0;
 }

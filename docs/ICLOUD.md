@@ -153,12 +153,18 @@ All clients use `/var/run/org.aquatransport.anisette.sock`. Clients verify the
 server's root identity. The broker obtains each client's user ID from the kernel
 and starts a fresh worker with that user's groups, UID and home directory;
 only the worker calls Apple's native generator. Workers verify the peer again.
+Pending-verification operations stay in the broker and are additionally bound to
+the kernel-derived user ID and the stable device/inode of a root-owned,
+non-writable executable reached only through secure path components.
 The broker supplies the locked machine-state file as descriptor 3; the worker
 validates its ownership and permissions and never opens a user-selected path.
 The socket accepts requests to generate device headers, transform an Apple-issued
-resynchronization message with CoreADI, and persist routing returned by that same
-exchange. Account names, passwords, verification codes and service tokens never
-pass through it. Resynchronization input and output are bounded. There is
+resynchronization message with CoreADI, persist routing returned by that same
+exchange, and retain an opaque verified pre-code session for up to five minutes.
+Account names, passwords, verification codes, final PETs and issued service
+credentials never pass through it. Pending sessions remain only in root-owned
+memory and are wiped on removal, expiry or broker exit. Resynchronization input
+and output are bounded. There is
 no TCP listener, remote provider, provider URL setting, downloaded runtime, or
 remote generation path. Failure stops authentication.
 
@@ -166,8 +172,9 @@ The separate process is necessary on Mavericks: the running Mail, Calendar and
 CalendarAgent sandboxes deny access to Apple's `/Users/Shared/adi` state and to
 the adapter's metadata directory. Generation runs as the requesting user and
 requires no sandbox changes. Launchd starts the broker only when a client uses
-the socket. Each worker handles one request; the broker exits after 30 idle
-seconds. Registration and startup alone do not contact Apple. A missing helper
+the socket. Each worker handles one device request; the broker exits after 30 idle
+seconds unless it is retaining an unexpired verification session. Registration
+and startup alone do not contact Apple. A missing helper
 produces a local-service error.
 
 ```mermaid
@@ -309,18 +316,27 @@ Apple's shared ADI directory.
 
 For trusted-device two-factor authentication, approve the prompt, then retry within
 five minutes using **your password immediately followed by the six-digit code**.
-Keep the same preference-pane/helper process running between attempts. The first
-password exchange must verify the server proof before a pending verification
-session is retained. Code validation must return explicit success and a usable
+The first password exchange must verify the server proof before a pending
+verification session is retained. Mavericks may replace its authentication helper
+between attempts; AquaTransport hands the verified session to the replacement
+through its local broker. Code validation must return explicit success and a usable
 `X-Apple-PE-Token`; its decoded token completes sign-in without another password
 exchange. A code alone also works unless the original password was itself six
 digits long; in that ambiguous case always append the code to the password.
 
-Pending state contains the verified session, device identity, original password
-length and expiry. It contains no plaintext password or password fingerprint,
-is bounded to 32 accounts per process, and expires after five minutes. Expired
-entries are removed on the next attempt or process exit; memory erasure is not
-guaranteed. A changed identity requires restarting sign-in. SMS delivery, account
+Pending state contains only the Apple verification identity token, numeric account
+identifier, device identity, original password length and expiry; the rest of the
+decrypted GrandSlam session is discarded. It contains no plaintext password,
+password fingerprint or account name. The root broker holds it only in memory,
+bounded to 32 entries per user and 64 overall, bound to the requesting user and
+executable, and expiring after five minutes. For iMessage, its opaque key also
+binds the exact accepted URL, client identifier and protocol version. Records are
+wiped on removal, expiry or broker exit. The broker derives the client PID on
+Lion through `proc_pidfdinfo`: the client reports its descriptor, and the broker
+verifies twice that it is the exact peer of the accepted Unix socket before using
+the process executable identity. This avoids relying on `LOCAL_PEERPID`, which is
+not available until Mountain Lion. A changed identity or request context
+requires restarting sign-in. SMS delivery, account
 recovery and terms acceptance are not implemented; an authenticated 409 can retain
 the session for a manually obtained verification code if notification fails.
 
@@ -448,13 +464,19 @@ not establish that interception failed: the HTTP request runs in the XPC agent.
 Use ASL's `Seq` substring operator to find AquaTransport diagnostics; `C` alone is
 case-folded equality, not a contains query.
 
-Adapter 10 passes 98 offline checks, including compressed iMessage sign-in, 2FA,
+Adapter 10's offline matrix covers compressed iMessage sign-in, 2FA,
 failed delegates, missing credentials, malformed statuses, rejected redirects,
 invalid server proofs, decompression limits, endpoint scope and the off flag,
 alongside the existing iCloud/DAV/Mail checks. The user confirmed native iMessage sign-in succeeds with adapter 10 on 2026-09-09.
-The offline 2FA tests run in one process; they do not verify preservation of pending
-verification state across an XPC agent restart. FaceTime uses the same profile
-endpoint, but its use of this delegate and repeated authentication are unverified.
+The `ids-2fa-process-restart` fixture runs two separate authentication clients
+against one temporary Unix-socket broker: the first performs SRP and stores the
+authenticated handoff, while the second submits only the code, performs no SRP
+exchange and consumes the handoff. The separate live broker probe recovers and
+removes a synthetic session in a replacement process. On
+2026-11-30, a real Mavericks Messages login retained its authenticated 409 in PID
+49763, restored it in replacement PID 73414, accepted a code-only retry, obtained
+the Madrid delegate and registered the Mac with iMessage. FaceTime uses the same
+profile endpoint, but its use of this delegate and repeated authentication are unverified.
 
 ### Mail ATOKEN device fields
 
@@ -619,15 +641,21 @@ routines and HTTP replies: the full 64-bit identifier, routing persistence,
 failed-session cleanup, cooldown, invalid Apple responses and request bounds.
 `tools/anisette-service-test.m` runs those provisioning cases and the native
 synchronization/output-bound/routing cases through the helper's actual transport.
-`tools/anisette-ipc-test.m` checks all three local operations, socket framing, error replies,
+`tools/anisette-ipc-test.m` checks the three device operations and the three
+pending-session operations, socket framing, error replies,
 oversized/truncated data, cancellation, an unavailable service and rejection of
 an unexpected server identity on both Intel
 architectures and in a GC host.
 
 With no arguments, `build/gsa-diagnose` checks native provisioning and generates
-local proofs without opening metadata, provisioning, or making HTTP requests. `build/anisette-ipc-test --live` exercises the
-production client and installed helper; only use it after checking native state
-to keep the check offline. Both withhold all device-header values. Mock tests
+local proofs without opening metadata, provisioning, or making HTTP requests. The
+pending-state fixture verifies expiry, per-user/global bounds, slot reuse and
+user/executable isolation. The `ids-2fa-process-restart` fixture proves that a
+code-only retry in a replacement process completes without a second SRP exchange;
+its wrong-key client also proves an unrelated lookup cannot consume the handoff.
+`build/anisette-ipc-test --live` exercises the production client and installed helper,
+including an immediately removed synthetic handoff; only use it after checking
+native state to keep the check offline. Both withhold all device-header values. Mock tests
 alone do not establish usable provisioning or successful Apple sign-in; the live
 results above are recorded separately.
 
