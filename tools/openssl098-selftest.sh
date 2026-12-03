@@ -737,15 +737,143 @@ case "$OSV" in 10.6*|10.9*)
   KCI=$(openssl x509 -in "$FIXTURES/ca2-int.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
   KC2=$(openssl x509 -in "$FIXTURES/ca2.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
   openssl x509 -in "$FIXTURES/ca2-int.pem" -outform DER -out "$DIR/build/ca2-int.der"
-  ca2_trusted() { security verify-cert -c "$FIXTURES/ca2.pem" 2>&1 | grep -q 'certificate verification successful'; }
-  trusted_here=1; ready=1
+  SECURITY=${AQ_SECURITY:-security}
+  ca2_trusted() { "$SECURITY" verify-cert -c "$FIXTURES/ca2.pem" 2>&1 | grep -q 'certificate verification successful'; }
+  # 0 means present, 1 means a successful inventory proved absence, and 2 means the keychain could
+  # not be inspected. Never turn 2 into absence: that would lose the recovery record after a
+  # failed delete, or permit a new mutation while the existing state is unknown.
+  cert_in_system() {
+    local inventory status
+    inventory=$("$SECURITY" find-certificate -a -Z "$KC" 2>/dev/null)
+    status=$?
+    [ $status = 0 ] || return 2
+    printf '%s\n' "$inventory" | grep -q "$1"
+  }
+  cert_state_word() {
+    cert_in_system "$1"
+    case $? in 0) echo present ;; 1) echo absent ;; *) echo unknown ;; esac
+  }
+  # This directory is the recovery record for SIGKILL or power loss. A marker is written before
+  # each mutation, and removed only after that exact certificate has been removed again. The next
+  # run cleans any stale record before inspecting the keychain.
+  KC_STATE="$DIR/build/openssl098-keychain-cleanup"
+  cleanup_keychain_fixture() {
+    local changed=0 failed=0 sha status pem_sha
+    # Temporary files can only precede a mutation: the add is gated on both final marker names.
+    rm -f "$KC_STATE/intermediate.sha1.tmp" "$KC_STATE/root.sha1.tmp" "$KC_STATE/root.pem.tmp"
+    if [ -f "$KC_STATE/intermediate.sha1" ]; then
+      sha=$(cat "$KC_STATE/intermediate.sha1")
+      if ! printf '%s\n' "$sha" | grep -qE '^[0-9A-Fa-f]{40}$'; then
+        echo "openssl098: invalid intermediate recovery marker retained" >&2
+        failed=1
+      else
+        sudo -n "$SECURITY" delete-certificate -Z "$sha" "$KC" >/dev/null 2>&1 || true
+        cert_in_system "$sha"; status=$?
+        case $status in
+          1) rm -f "$KC_STATE/intermediate.sha1"; changed=1 ;;
+          0) echo "openssl098: keychain cleanup left certificate $sha installed; recovery marker retained" >&2; failed=1 ;;
+          *) echo "openssl098: keychain cleanup could not inspect $KC; recovery marker retained" >&2; failed=1 ;;
+        esac
+      fi
+    fi
+    # Once one removal cannot be proved, do not make a second keychain mutation.
+    if [ $failed = 0 ] && { [ -e "$KC_STATE/root.sha1" ] || [ -e "$KC_STATE/root.pem" ]; }; then
+      if [ ! -f "$KC_STATE/root.sha1" ] || [ ! -f "$KC_STATE/root.pem" ]; then
+        echo "openssl098: partial root recovery record retained" >&2
+        failed=1
+      else
+        sha=$(cat "$KC_STATE/root.sha1")
+        pem_sha=$(openssl x509 -in "$KC_STATE/root.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g')
+        if ! printf '%s\n' "$sha" | grep -qE '^[0-9A-Fa-f]{40}$' || [ "$pem_sha" != "$sha" ]; then
+          echo "openssl098: invalid root recovery record retained" >&2
+          failed=1
+        elif ! sudo -n "$SECURITY" remove-trusted-cert -d "$KC_STATE/root.pem" >/dev/null 2>&1; then
+          echo "openssl098: keychain cleanup could not remove admin trust for $sha; recovery record retained" >&2
+          failed=1
+        else
+          changed=1
+          sudo -n "$SECURITY" delete-certificate -Z "$sha" "$KC" >/dev/null 2>&1 || true
+          cert_in_system "$sha"; status=$?
+          case $status in
+            1) rm -f "$KC_STATE/root.sha1" "$KC_STATE/root.pem"; changed=1 ;;
+            0) echo "openssl098: keychain cleanup left certificate $sha installed; recovery marker retained" >&2; failed=1 ;;
+            *) echo "openssl098: keychain cleanup could not inspect $KC; recovery marker retained" >&2; failed=1 ;;
+          esac
+        fi
+      fi
+    fi
+    rmdir "$KC_STATE" >/dev/null 2>&1 || true
+    [ $changed = 0 ] || launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
+    [ $failed = 0 ]
+  }
+  prepare_root_recovery() {
+    mkdir -p "$KC_STATE" || return 1
+    rm -f "$KC_STATE/root.pem.tmp" "$KC_STATE/root.sha1.tmp"
+    cp "$FIXTURES/ca2.pem" "$KC_STATE/root.pem.tmp" &&
+      printf '%s\n' "$KC2" > "$KC_STATE/root.sha1.tmp" &&
+      mv "$KC_STATE/root.pem.tmp" "$KC_STATE/root.pem" &&
+      mv "$KC_STATE/root.sha1.tmp" "$KC_STATE/root.sha1"
+  }
+  prepare_intermediate_recovery() {
+    mkdir -p "$KC_STATE" || return 1
+    rm -f "$KC_STATE/intermediate.sha1.tmp"
+    printf '%s\n' "$KCI" > "$KC_STATE/intermediate.sha1.tmp" &&
+      mv "$KC_STATE/intermediate.sha1.tmp" "$KC_STATE/intermediate.sha1"
+  }
+  keychain_exit() { cleanup_keychain_fixture || true; }
+  keychain_signal() { keychain_exit; exit 130; }
+  keychain_ready=1
+  cleanup_keychain_fixture || keychain_ready=0
+  trap keychain_exit EXIT
+  trap keychain_signal HUP INT TERM
+
+  trusted_here=1; ready=$keychain_ready; preserve_root=0; intermediate_added=0
   if ! ca2_trusted; then
     trusted_here=0
-    sudo -n security add-trusted-cert -d -r trustRoot -k "$KC" "$FIXTURES/ca2.pem" >/dev/null 2>&1 || ready=0
-    launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
-    ca2_trusted || ready=0
+    if [ $ready = 1 ]; then
+      cert_in_system "$KC2"; root_state=$?
+      case $root_state in
+        0)
+          # Its existing trust settings might include a deny. Do not replace state this test did
+          # not create merely to make the fixture runnable.
+          preserve_root=1; ready=0
+          echo "  skip  tea_built_longer (ca2 already exists with non-trusting settings)" ;;
+        1)
+          if prepare_root_recovery; then
+            sudo -n "$SECURITY" add-trusted-cert -d -r trustRoot -k "$KC" "$FIXTURES/ca2.pem" >/dev/null 2>&1 || ready=0
+            launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
+            ca2_trusted || ready=0
+          else
+            rm -f "$KC_STATE/root.sha1" "$KC_STATE/root.pem"
+            ready=0
+          fi ;;
+        *)
+          ready=0
+          echo "  skip  tea_built_longer (System keychain could not be inspected)" ;;
+      esac
+    fi
   fi
-  if [ $ready = 1 ] && sudo -n security add-certificates -k "$KC" "$DIR/build/ca2-int.der" >/dev/null 2>&1; then
+  if [ $ready = 1 ]; then
+    cert_in_system "$KCI"; intermediate_state=$?
+    case $intermediate_state in
+      0) ;;
+      1)
+        if prepare_intermediate_recovery; then
+          if sudo -n "$SECURITY" add-certificates -k "$KC" "$DIR/build/ca2-int.der" >/dev/null 2>&1; then
+            intermediate_added=1
+          else
+            ready=0
+          fi
+        else
+          rm -f "$KC_STATE/intermediate.sha1"
+          ready=0
+        fi ;;
+      *)
+        ready=0
+        echo "  skip  tea_built_longer (System keychain could not be inspected)" ;;
+    esac
+  fi
+  if [ $ready = 1 ]; then
     launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
     for d in 1 0; do
       kl=$(as_stock kl$d "$P" -v -D $d -C "$CA" "$FH:8448/")
@@ -754,23 +882,39 @@ case "$OSV" in 10.6*|10.9*)
       check "tea_built_longer: -D $d, the agent's chain longer than depth + 1" "^built=3$" \
         "$(grep -o 'openssl098: keychain trust .* built=[0-9]*' "$CFG/kl$d.log" | sed 's/.* //')"
     done
-    sudo -n security delete-certificate -Z "$KCI" "$KC" >/dev/null 2>&1
-    launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
-    check "tea_built_longer: ca2's intermediate taken out of the keychain again" "^0$" \
-      "$(security find-certificate -a -Z "$KC" | grep -c "$KCI")"
-    check "tea_built_longer: -D 1, 8448 refused again without it, as stock" \
-      "^exit=1/1 bridged=1 aside=0 same / cb: depth=1 ok=0 err=20 chain=2 .*failed: verify: 20 " \
-      "$(as_stock kd1b "$P" -v -D 1 -C "$CA" "$FH:8448/")"
+    if [ $intermediate_added = 1 ]; then
+      if cleanup_keychain_fixture; then
+        check "tea_built_longer: ca2's intermediate taken out of the keychain again" "^absent$" \
+          "$(cert_state_word "$KCI")"
+        check "tea_built_longer: -D 1, 8448 refused again without it, as stock" \
+          "^exit=1/1 bridged=1 aside=0 same / cb: depth=1 ok=0 err=20 chain=2 .*failed: verify: 20 " \
+          "$(as_stock kd1b "$P" -v -D 1 -C "$CA" "$FH:8448/")"
+      else
+        check "tea_built_longer: keychain fixture cleanup succeeded" "^clean$" "not clean"
+      fi
+    else
+      echo "  skip  intermediate removal/refusal check (certificate pre-existed this test)"
+    fi
   else
-    check "tea_built_longer: ca2 trusted and its intermediate put in the System keychain (sudo -n)" "^added$" "not added"
+    [ $preserve_root = 1 ] ||
+      check "tea_built_longer: ca2 trusted and its intermediate put in the System keychain (sudo -n)" "^added$" "not added"
   fi
   if [ $trusted_here = 0 ]; then
-    sudo -n security remove-trusted-cert -d "$FIXTURES/ca2.pem" >/dev/null 2>&1
-    sudo -n security delete-certificate -Z "$KC2" "$KC" >/dev/null 2>&1
-    launchctl stop com.apple.TrustEvaluationAgent 2>/dev/null
-    check "tea_built_longer: ca2 not trusted again, as it was" "^untrusted 0$" \
-      "$(ca2_trusted && echo trusted || echo untrusted) $(security find-certificate -a -Z "$KC" | grep -c "$KC2")"
-  fi ;;
+    if [ $preserve_root = 0 ]; then
+      if cleanup_keychain_fixture; then
+        check "tea_built_longer: ca2 not trusted again, as it was" "^untrusted absent$" \
+          "$(ca2_trusted && echo trusted || echo untrusted) $(cert_state_word "$KC2")"
+      else
+        check "tea_built_longer: root fixture cleanup succeeded" "^clean$" "not clean"
+      fi
+    fi
+  fi
+  if cleanup_keychain_fixture; then
+    trap - EXIT
+  else
+    check "tea_built_longer: final keychain cleanup succeeded" "^clean$" "not clean"
+  fi
+  trap - HUP INT TERM ;;
 esac
 setup
 
