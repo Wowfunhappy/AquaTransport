@@ -775,7 +775,11 @@ int sh_build_trust(Shadow *s, SecTrustRef *trust) {
 static int g_state = 0;                          // 0 unchecked, 1 active, -1 setup failed
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static void do_ready(void) {
-    OPENSSL_init_ssl(0, NULL);
+    // This image is owned by the host process and remains loaded for its lifetime. exit() runs
+    // atexit handlers while other host threads can still be inside our Secure Transport hooks,
+    // so OPENSSL_cleanup cannot safely run there. The build also configures no-atexit for every
+    // embedded OpenSSL copy; the explicit option preserves the contract if that ever changes.
+    if (OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, NULL) != 1) { g_state = -1; return; }
     gRsaExIdx = RSA_get_ex_new_index(0, NULL, NULL, NULL, NULL);
     gRsaMeth = RSA_meth_dup(RSA_get_default_method());
     if (gRsaMeth) { RSA_meth_set1_name(gRsaMeth, "aquatransport-seckey"); RSA_meth_set_priv_enc(gRsaMeth, rsa_seckey_priv_enc); }

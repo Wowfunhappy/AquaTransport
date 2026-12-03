@@ -32,14 +32,29 @@ rm -f "$BUILD/gsa-gc-check.o"
 LS_SRC="$BUILD/src/openssl-$OPENSSL_VERSION"
 LS_OUT="$BUILD/openssl"
 TARBALL="$DIR/deps/openssl-$OPENSSL_VERSION.tar.gz"
+OPENSSL_OPTIONS=(no-shared no-tests no-docs no-apps no-legacy no-engine no-atexit
+                 --with-rand-seed=devrandom)
+OPENSSL_CONFIG_ID="version=$OPENSSL_VERSION min=$MIN options=${OPENSSL_OPTIONS[*]} i386=-DBROKEN_CLANG_ATOMICS"
+OPENSSL_CONFIG_STAMP="$LS_OUT/.aquatransport-config"
 
 [ -f "$TARBALL" ] || { echo "missing vendored dependency: $TARBALL"; exit 1; }
 
-# ---- 1. OpenSSL (cached; delete build/openssl to force a rebuild) ----------
+# ---- 1. OpenSSL (cached by its complete AquaTransport configuration) -------
 #
 # 3.5 is the current LTS, supported to 2030-04. The engine needs a TLS library that still
 # negotiates TLS 1.0, so that a legacy server stock Secure Transport can reach stays
 # reachable through the engine; OpenSSL does at security level 0.
+#
+# OpenSSL is embedded in dylibs loaded into multithreaded host applications. Their exit()
+# handlers run while other host threads may still be inside AquaTransport, so an automatic
+# OPENSSL_cleanup would race live TLS work. Process exit reclaims all of these process-lifetime
+# allocations; no-atexit is therefore both the safe and the useful ownership model here.
+if [ ! -f "$OPENSSL_CONFIG_STAMP" ] ||
+   [ "$(cat "$OPENSSL_CONFIG_STAMP" 2>/dev/null)" != "$OPENSSL_CONFIG_ID" ]; then
+  # These directories contain only generated dependency output. Keeping an archive configured
+  # with the old options would make a source change appear to build while shipping old code.
+  rm -rf "$LS_OUT" "$BUILD/ossl-x86_64" "$BUILD/ossl-i386"
+fi
 if [ ! -f "$LS_OUT/lib/libssl.a" ] || [ ! -f "$LS_OUT/lib/libcrypto.a" ]; then
   echo "==> building OpenSSL $OPENSSL_VERSION (min $MIN)"
   mkdir -p "$BUILD/src"
@@ -59,8 +74,7 @@ if [ ! -f "$LS_OUT/lib/libssl.a" ] || [ ! -f "$LS_OUT/lib/libcrypto.a" ]; then
       # --with-rand-seed=devrandom keeps the seeding off getentropy(), which is 10.12+ and
       # would bind lazily then kill the process on first use (see the import check below).
       ( cd "$BUILD/ossl-$a" && perl "$LS_SRC/Configure" "$target" \
-          no-shared no-tests no-docs no-apps no-legacy no-engine \
-          --with-rand-seed=devrandom \
+          "${OPENSSL_OPTIONS[@]}" \
           -mmacosx-version-min="$MIN" -O2 -fPIC $extra > configure.log 2>&1 )
       echo "    compile $a"
       ( cd "$BUILD/ossl-$a" && make -j4 build_libs > build.log 2>&1 )
@@ -75,10 +89,16 @@ if [ ! -f "$LS_OUT/lib/libssl.a" ] || [ ! -f "$LS_OUT/lib/libcrypto.a" ]; then
   # They agree across our two targets, so either arch's generated set will do.
   cp -R "$LS_SRC/include/"* "$LS_OUT/include/"
   cp -R "$BUILD/ossl-${ARCHS[0]}/include/"* "$LS_OUT/include/"
+  printf '%s\n' "$OPENSSL_CONFIG_ID" > "$OPENSSL_CONFIG_STAMP"
   echo "    OpenSSL ready"
 else
   echo "==> OpenSSL $OPENSSL_VERSION already built (cached)"
 fi
+for a in "${ARCHS[@]}"; do
+  grep -q 'define OPENSSL_NO_ATEXIT' "$BUILD/ossl-$a/include/openssl/configuration.h" || {
+    echo "FATAL: cached OpenSSL $a was not configured with no-atexit"; exit 1;
+  }
+done
 
 # ---- 2. the dylib ----------------------------------------------------------
 echo "==> building aquatransport.dylib (min $MIN)"
@@ -234,6 +254,19 @@ for a in "${ARCHS[@]}"; do
                      echo "$bad" | sed 's/^/      /'; exit 1; }
 done
 done
+# Every image embedding OpenSSL must inherit the build's process-lifetime ownership. Checking
+# the shipped images, rather than only a generated header, also catches a stale or foreign
+# archive accidentally linked into one component. OPENSSL_cleanup may remain as unused local
+# code; an atexit import is the evidence that automatic process-exit cleanup can be registered.
+for img in aquatransport_engine.dylib aquatransport_gsa.dylib aquatransport-anisette cloudtabs/aquatransport-cloudtabs-authorize cloudtabs/aquatransport_cloudtabs_native.dylib; do
+  for a in "${ARCHS[@]}"; do
+    if nm -arch "$a" -u "$ST/$img" 2>/dev/null | tr -d ' ' | grep -qx '_atexit'; then
+      echo "FATAL: $img $a imports atexit; embedded OpenSSL must be built with no-atexit"
+      exit 1
+    fi
+  done
+done
+echo "    OpenSSL images: no automatic atexit cleanup"
 for a in "${ARCHS[@]}"; do
   native="$ST/cloudtabs/aquatransport_cloudtabs_native.dylib"
   exported=$(nm -arch "$a" -g "$native" | awk '/ (T|D|B|S) _/ {print $NF}' | sort)
