@@ -1,0 +1,17 @@
+# AquaTransport OpenSSL 0.9.8 Apple delegate manifest, schema openssl098-v1.
+# UTF-8 text; blank lines and lines beginning with # are ignored. Every data line has exactly
+# 13 tab-separated fields. Parsers must reject unknown schemas, duplicate product builds, empty
+# fields, extra fields, and values that do not match the grammars below exactly.
+#
+# Columns:
+# schema  product_version  product_build  sha256  slices  i386_uuid  x86_64_uuid  install_name
+# compatibility_version  current_version  dependencies  i386_signature  x86_64_signature
+#
+# sha256 is 64 lowercase hexadecimal digits. slices is the canonical literal i386,x86_64 for
+# this schema. UUIDs are uppercase canonical UUID strings. dependencies is an ordered semicolon-
+# separated list of path|compatibility_version|current_version records and must match every slice.
+# A signature is either absent or present|command_offset|data_offset|data_size, with unsigned
+# decimal offsets relative to that Mach-O slice. A present signature describes the pristine input:
+# exactly one 16-byte LC_CODE_SIGNATURE must start at command_offset and name the in-slice blob at
+# data_offset/data_size. The helper removes the command but deliberately retains those blob bytes.
+openssl098-v1	10.9.5	13F1911	a526546ae6d69e4aa1a79f101714fde7d911296ffb031eb0e50a7a6a242c042f	i386,x86_64	F92BD361-2640-359E-A2EB-AB84B78CA1AD	3F8ADCC3-AE3F-371C-A4D5-FF219D33E507	/usr/lib/libssl.0.9.8.dylib	0.9.8	0.9.8	/usr/lib/libcrypto.0.9.8.dylib|0.9.8|0.9.8;/usr/lib/libSystem.B.dylib|1.0.0|1197.1.1	present|1376|290720|6672	present|1728|298640|6704

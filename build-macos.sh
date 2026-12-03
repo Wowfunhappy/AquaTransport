@@ -159,6 +159,7 @@ gsa_slices=()
 maps_slices=()
 cloudtabs_native_slices=()
 facade_slices=()
+rewrite_id_slices=()
 printf '_AQCloudTabsNativeCall\n_AQCloudTabsNativeFree\n' > "$BUILD/cloudtabs-native.exp"
 for a in "${ARCHS[@]}"; do
   objs=()
@@ -252,6 +253,11 @@ for a in "${ARCHS[@]}"; do
     -install_name /usr/lib/libssl.0.9.8.dylib \
     -compatibility_version 0.9.8 -current_version 0.9.8 -o "$facade"
   facade_slices+=("$facade")
+
+  rewrite_id="$OBJDIR/aquatransport-macho-rewrite-id-$a"
+  "$AQ_CC" -arch "$a" -mmacosx-version-min=10.6 -std=c99 -O2 \
+    -Wall -Wextra -Werror "$DIR/tools/macho-rewrite-id.c" -o "$rewrite_id"
+  rewrite_id_slices+=("$rewrite_id")
   echo "    $a ok"
 done
 
@@ -279,6 +285,9 @@ lipo -create "${loader_slices[@]}" -output "$ST/aquatransport.dylib"
 lipo -create "${gsa_slices[@]}" -output "$ST/aquatransport_gsa.dylib"
 lipo -create "${maps_slices[@]}" -output "$ST/aquatransport_maps.dylib"
 lipo -create "${facade_slices[@]}" -output "$ST/libssl.0.9.8.facade-intel.dylib"
+lipo -create "${rewrite_id_slices[@]}" -output "$ST/aquatransport-macho-rewrite-id"
+chmod 755 "$ST/aquatransport-macho-rewrite-id"
+cp "$DIR/src/mac/openssl098-supported-builds.tsv" "$ST/"
 lipo -create "$OBJDIR/aquatransport-anisette-x86_64" "$OBJDIR/aquatransport-anisette-i386" -output "$ST/aquatransport-anisette"
 cp "$DIR/src/mac/org.aquatransport.anisette.plist" "$ST/"
 lipo -create "$OBJDIR/aquatransport_safari-x86_64.dylib" "$OBJDIR/aquatransport_safari-i386.dylib" -output "$ST/aquatransport_safari.dylib"
@@ -403,6 +412,30 @@ echo "    GSA: GC-compatible, deployment target 10.7"
 otool -arch x86_64 -ov "$ST/aquatransport_maps.dylib" | grep -q 'OBJC_IMAGE_SUPPORTS_GC' ||
   { echo "FATAL: maps module does not support Objective-C garbage collection"; exit 1; }
 echo "    Maps: GC-compatible, deployment target 10.9"
+
+helper="$ST/aquatransport-macho-rewrite-id"
+helper_archs=$(lipo -info "$helper" | sed 's/.* are: //' | tr ' ' '\n' | sort | xargs)
+[ "$helper_archs" = "i386 x86_64" ] || {
+  echo "FATAL: Mach-O helper architectures are '$helper_archs', expected 'i386 x86_64'"
+  exit 1
+}
+for a in "${ARCHS[@]}"; do
+  helper_floor=$(otool -arch "$a" -l "$helper" | awk '
+    /LC_VERSION_MIN_MACOSX/{found=1}
+    found && $1=="version"{print $2; exit}
+  ')
+  [ "$helper_floor" = 10.6 ] || {
+    echo "FATAL: Mach-O helper $a deployment floor is '$helper_floor', expected 10.6"
+    exit 1
+  }
+done
+cmp "$DIR/src/mac/openssl098-supported-builds.tsv" "$ST/openssl098-supported-builds.tsv" || {
+  echo "FATAL: staged OpenSSL 0.9.8 build manifest differs from source"
+  exit 1
+}
+MACHO_REWRITE_ID_BIN="$helper" AQUATRANSPORT_STAGE_DIR="$ST" \
+  AQUATRANSPORT_CC="$AQ_CC" bash "$DIR/tools/test-macho-rewrite-id.sh"
+echo "    OpenSSL 0.9.8 delegate helper: universal, 10.6 floor, tested from stage"
 
 ls -lh "$ST/aquatransport.dylib" "$ST/aquatransport_engine.dylib" | awk '{print "    "$9": "$5}'
 # The loader must stay small: its whole purpose is to be harmless to map.
