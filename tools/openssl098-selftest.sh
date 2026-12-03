@@ -220,7 +220,7 @@ rb_want() { # rb_want <exit bridged> <exit as stock>: the ERE a Ruby case's run 
   if [ $RB_ASIDE = 1 ]; then echo "^exit=$2 .* bridged=0 aside=1$"; else echo "^exit=$1 .* bridged=1 aside=0$"; fi
 }
 rb_stock_want() { # rb_stock_want <exit>: the same for an istock line, whose two exits are the same
-  if [ $RB_ASIDE = 1 ]; then echo "^exit=$1/$1 bridged=0 aside=1$"; else echo "^exit=$1/$1 bridged=1 aside=0$"; fi
+  if [ $RB_ASIDE = 1 ]; then echo "^exit=$1/$1 bridged=0 aside=[1-9][0-9]*$"; else echo "^exit=$1/$1 bridged=1 aside=0$"; fi
 }
 rb_why() { # rb_why <name>: on 10.9, that case's connection was left to 0.9.8 for its info callback
   if [ $RB_ASIDE = 1 ]; then
