@@ -18,10 +18,51 @@ OPENSSL_VERSION="${OPENSSL_VERSION:-3.5.7}"
 MIN="${AQUATRANSPORT_MIN_OS:-10.6}"
 ARCHS=(x86_64 i386)
 
+if ! /usr/bin/awk -v floor="$MIN" 'BEGIN {
+  if (floor !~ /^[0-9][0-9]*\.[0-9][0-9]*(\.[0-9][0-9]*)?$/)
+    exit 1
+  split(floor, version, ".")
+  exit !((version[1] + 0) < 10 ||
+         ((version[1] + 0) == 10 && (version[2] + 0) <= 6))
+}'; then
+  echo "AQUATRANSPORT_MIN_OS must be numeric and 10.6 or older: $MIN"
+  exit 1
+fi
+
+AQ_CC="${AQUATRANSPORT_CC:-/usr/bin/clang}"
+case "$AQ_CC" in
+  /*) ;;
+  *) echo "AQUATRANSPORT_CC must be an absolute compiler path: $AQ_CC"; exit 1 ;;
+esac
+[ -x "$AQ_CC" ] || { echo "AQUATRANSPORT_CC is not executable: $AQ_CC"; exit 1; }
+AQ_CC_VERSION=$("$AQ_CC" --version | sed -n '1p')
+[ -n "$AQ_CC_VERSION" ] || { echo "cannot identify AQUATRANSPORT_CC: $AQ_CC"; exit 1; }
+echo "==> compiler: $AQ_CC ($AQ_CC_VERSION)"
+
+# Prove the selected compiler can link every production architecture before invalidating cached
+# dependencies, replacing production objects, or clearing the stage. A bad explicit compiler is
+# therefore a read-only failure with respect to the last successful build.
+CC_CHECK=$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-cc.XXXXXX") || exit 1
+trap 'rm -rf "$CC_CHECK"' EXIT HUP INT TERM
+for a in "${ARCHS[@]}"; do
+  if ! printf 'int main(void) { return 0; }\n' | \
+      "$AQ_CC" -arch "$a" -mmacosx-version-min="$MIN" -x c - \
+      -o "$CC_CHECK/link-$a" >/dev/null 2>&1; then
+    echo "FATAL: compiler preflight failed for $a at $MIN: $AQ_CC"
+    exit 1
+  fi
+  echo "    compiler preflight: $a at $MIN"
+done
+rm -rf "$CC_CHECK"
+trap - EXIT HUP INT TERM
+
 BUILD="$DIR/build"
 mkdir -p "$BUILD"
 GSA_CC="${AQUATRANSPORT_GSA_CC:-$BUILD/gsa-toolchain/bin/clang}"
-[ -x "$GSA_CC" ] || GSA_CC="${AQUATRANSPORT_GSA_CC:-clang}"
+[ -x "$GSA_CC" ] || {
+  echo "GSA needs AQUATRANSPORT_GSA_CC to name an executable GC-capable compiler."
+  exit 1
+}
 # Clang 3.4 still emits GC write barriers; newer Apple clang cannot. See docs/ICLOUD.md.
 if ! printf '@interface AQGC @end\n@implementation AQGC @end\n' | \
     "$GSA_CC" -x objective-c -fobjc-gc -c -o "$BUILD/gsa-gc-check.o" - 2>/dev/null; then
@@ -34,7 +75,7 @@ LS_OUT="$BUILD/openssl"
 TARBALL="$DIR/deps/openssl-$OPENSSL_VERSION.tar.gz"
 OPENSSL_OPTIONS=(no-shared no-tests no-docs no-apps no-legacy no-engine no-atexit
                  --with-rand-seed=devrandom)
-OPENSSL_CONFIG_ID="version=$OPENSSL_VERSION min=$MIN options=${OPENSSL_OPTIONS[*]} i386=-DBROKEN_CLANG_ATOMICS"
+OPENSSL_CONFIG_ID="version=$OPENSSL_VERSION min=$MIN cc=$AQ_CC cc_version=$AQ_CC_VERSION options=${OPENSSL_OPTIONS[*]} i386=-DBROKEN_CLANG_ATOMICS"
 OPENSSL_CONFIG_STAMP="$LS_OUT/.aquatransport-config"
 
 [ -f "$TARBALL" ] || { echo "missing vendored dependency: $TARBALL"; exit 1; }
@@ -73,11 +114,11 @@ if [ ! -f "$LS_OUT/lib/libssl.a" ] || [ ! -f "$LS_OUT/lib/libcrypto.a" ]; then
       esac
       # --with-rand-seed=devrandom keeps the seeding off getentropy(), which is 10.12+ and
       # would bind lazily then kill the process on first use (see the import check below).
-      ( cd "$BUILD/ossl-$a" && perl "$LS_SRC/Configure" "$target" \
+      ( cd "$BUILD/ossl-$a" && CC="$AQ_CC" perl "$LS_SRC/Configure" "$target" \
           "${OPENSSL_OPTIONS[@]}" \
           -mmacosx-version-min="$MIN" -O2 -fPIC $extra > configure.log 2>&1 )
       echo "    compile $a"
-      ( cd "$BUILD/ossl-$a" && make -j4 build_libs > build.log 2>&1 )
+      ( cd "$BUILD/ossl-$a" && make -j4 CC="$AQ_CC" build_libs > build.log 2>&1 )
     fi
   done
   mkdir -p "$LS_OUT/lib" "$LS_OUT/include"
@@ -117,18 +158,19 @@ loader_slices=()
 gsa_slices=()
 maps_slices=()
 cloudtabs_native_slices=()
+facade_slices=()
 printf '_AQCloudTabsNativeCall\n_AQCloudTabsNativeFree\n' > "$BUILD/cloudtabs-native.exp"
 for a in "${ARCHS[@]}"; do
   objs=()
   for src in "${SRCS[@]}"; do
     o="$OBJDIR/$(basename "${src%.c}")-$a.o"
-    clang -arch "$a" -mmacosx-version-min="$MIN" -O2 -fPIC -fvisibility=hidden \
+    "$AQ_CC" -arch "$a" -mmacosx-version-min="$MIN" -O2 -fPIC -fvisibility=hidden \
       -Wall -Wno-deprecated-declarations -I"$LS_OUT/include" \
       -c "$src" -o "$o"
     objs+=("$o")
   done
   out="$OBJDIR/aquatransport_engine-$a.dylib"
-  clang -arch "$a" -mmacosx-version-min="$MIN" -dynamiclib -o "$out" \
+  "$AQ_CC" -arch "$a" -mmacosx-version-min="$MIN" -dynamiclib -o "$out" \
     -install_name /usr/share/aquatransport/aquatransport_engine.dylib \
     "${objs[@]}" "$LS_OUT/lib/libssl.a" "$LS_OUT/lib/libcrypto.a" \
     -Wl,-lazy_framework,Security -Wl,-lazy_framework,CoreFoundation \
@@ -139,7 +181,7 @@ for a in "${ARCHS[@]}"; do
   # process on the system. It links nothing but libc: see the header of the source for why
   # the engine must not be reachable through a load command.
   lout="$OBJDIR/aquatransport-$a.dylib"
-  clang -arch "$a" -mmacosx-version-min="$MIN" -O2 -fPIC -fvisibility=hidden \
+  "$AQ_CC" -arch "$a" -mmacosx-version-min="$MIN" -O2 -fPIC -fvisibility=hidden \
     -Wall -Wno-deprecated-declarations -dynamiclib -o "$lout" \
     -install_name /usr/share/aquatransport/aquatransport.dylib \
     "$DIR/src/mac/aquatransport_loader.c" \
@@ -153,42 +195,63 @@ for a in "${ARCHS[@]}"; do
     -fobjc-gc -Wall -Wno-deprecated-declarations -I"$LS_OUT/include" \
     -c "$DIR/src/mac/aquatransport_gsa.m" -o "$gobj"
   cobj="$OBJDIR/aquatransport_gsa_crypto-$a.o"
-  clang -arch "$a" -mmacosx-version-min=10.7 -O2 -fPIC -fvisibility=hidden \
+  "$AQ_CC" -arch "$a" -mmacosx-version-min=10.7 -O2 -fPIC -fvisibility=hidden \
     -Wall -Wno-deprecated-declarations -I"$LS_OUT/include" \
     -c "$DIR/src/mac/aquatransport_gsa_crypto.c" -o "$cobj"
   gout="$OBJDIR/aquatransport_gsa-$a.dylib"
-  clang -arch "$a" -mmacosx-version-min=10.7 -dynamiclib -o "$gout" \
+  "$AQ_CC" -arch "$a" -mmacosx-version-min=10.7 -dynamiclib -o "$gout" \
     -install_name /usr/share/aquatransport/aquatransport_gsa.dylib \
     "$gobj" "$cobj" "$OBJDIR/aquatransport_config-$a.o" "$LS_OUT/lib/libcrypto.a" \
     -framework Foundation -framework IOKit -lz -Wl,-exported_symbols_list,"$BUILD/nothing.exp"
   gsa_slices+=("$gout")
   aout="$OBJDIR/aquatransport-anisette-$a"
-  clang -arch "$a" -mmacosx-version-min=10.7 -O2 -fvisibility=hidden -Wall -Wno-deprecated-declarations \
+  "$AQ_CC" -arch "$a" -mmacosx-version-min=10.7 -O2 -fvisibility=hidden -Wall -Wno-deprecated-declarations \
     -I"$LS_OUT/include" "$DIR/src/mac/aquatransport_anisette_service.m" \
     "$LS_OUT/lib/libcrypto.a" -framework Foundation -framework IOKit -lproc \
     -Wl,-exported_symbols_list,"$BUILD/nothing.exp" -o "$aout"
-  mout="$OBJDIR/aquatransport_maps-$a.dylib"
+  mobj="$OBJDIR/aquatransport_maps-$a.o"
   "$GSA_CC" -arch "$a" -mmacosx-version-min=10.9 -O2 -fPIC -fvisibility=hidden \
-    -fobjc-gc -Wall -dynamiclib "$DIR/src/mac/aquatransport_maps.m" \
+    -fobjc-gc -Wall -c "$DIR/src/mac/aquatransport_maps.m" -o "$mobj"
+  mout="$OBJDIR/aquatransport_maps-$a.dylib"
+  "$AQ_CC" -arch "$a" -mmacosx-version-min=10.9 -dynamiclib "$mobj" \
     -framework Foundation -install_name /usr/share/aquatransport/aquatransport_maps.dylib \
     -Wl,-exported_symbols_list,"$BUILD/nothing.exp" -o "$mout"
   maps_slices+=("$mout")
+  safari_obj="$OBJDIR/aquatransport_safari-$a.o"
   "$GSA_CC" -arch "$a" -mmacosx-version-min=10.7 -O2 -fPIC -fvisibility=hidden \
-    -fobjc-gc -Wall -dynamiclib "$DIR/src/mac/cloudtabs/AQSafariTabs.m" \
+    -fobjc-gc -Wall -c "$DIR/src/mac/cloudtabs/AQSafariTabs.m" -o "$safari_obj"
+  "$AQ_CC" -arch "$a" -mmacosx-version-min=10.7 -dynamiclib "$safari_obj" \
     "$OBJDIR/aquatransport_config-$a.o" -framework AppKit \
     -install_name /usr/share/aquatransport/aquatransport_safari.dylib \
     -Wl,-exported_symbols_list,"$BUILD/nothing.exp" -o "$OBJDIR/aquatransport_safari-$a.dylib"
-  clang -arch "$a" -mmacosx-version-min=10.7 -O2 -fvisibility=hidden -Wall -Wno-deprecated-declarations \
+  "$AQ_CC" -arch "$a" -mmacosx-version-min=10.7 -O2 -fvisibility=hidden -Wall -Wno-deprecated-declarations \
     -I"$LS_OUT/include" "$DIR/src/mac/cloudtabs/authorize.m" "$cobj" \
     "$OBJDIR/aquatransport_config-$a.o" "$LS_OUT/lib/libcrypto.a" \
     -framework AppKit -framework IOKit -lz -Wl,-exported_symbols_list,"$BUILD/nothing.exp" \
     -o "$OBJDIR/aquatransport-cloudtabs-authorize-$a"
   nativeout="$OBJDIR/aquatransport_cloudtabs_native-$a.dylib"
-  clang -arch "$a" -mmacosx-version-min=10.7 -O2 -fvisibility=hidden -Wall -Wno-deprecated-declarations \
+  "$AQ_CC" -arch "$a" -mmacosx-version-min=10.7 -O2 -fvisibility=hidden -Wall -Wno-deprecated-declarations \
     -I"$LS_OUT/include" -dynamiclib "$DIR/src/mac/cloudtabs/native.m" "$LS_OUT/lib/libcrypto.a" \
     -framework Foundation -Wl,-exported_symbols_list,"$BUILD/cloudtabs-native.exp" \
     -install_name /usr/share/aquatransport/cloudtabs/aquatransport_cloudtabs_native.dylib -o "$nativeout"
   cloudtabs_native_slices+=("$nativeout")
+
+  # The production facade re-exports a delegate that the installer derives from Apple's pristine
+  # libssl. Build against this empty, build-only image so the output's load command is stable and
+  # no local or installed delegate is required during compilation.
+  delegate_stub="$OBJDIR/libssl.0.9.8.apple-stub-$a.dylib"
+  printf 'static void aquatransport_openssl098_delegate_stub(void) {}\n' | \
+    "$AQ_CC" -arch "$a" -mmacosx-version-min="$MIN" -O2 -fPIC -fvisibility=hidden \
+      -dynamiclib -x c - -install_name /usr/lib/libssl.0.9.8.apple \
+      -Wl,-exported_symbols_list,"$BUILD/nothing.exp" -o "$delegate_stub"
+  facade="$OBJDIR/libssl.0.9.8.facade-$a.dylib"
+  "$AQ_CC" -arch "$a" -mmacosx-version-min="$MIN" -O2 -fPIC -fvisibility=hidden \
+    -Wall -Wextra -Werror -dynamiclib -I"$DIR/src/mac" \
+    "$DIR/src/mac/aquatransport_openssl098_facade.c" \
+    -Wl,-reexport_library,"$delegate_stub" \
+    -install_name /usr/lib/libssl.0.9.8.dylib \
+    -compatibility_version 0.9.8 -current_version 0.9.8 -o "$facade"
+  facade_slices+=("$facade")
   echo "    $a ok"
 done
 
@@ -215,6 +278,7 @@ lipo -create "${slices[@]}" -output "$ST/aquatransport_engine.dylib"
 lipo -create "${loader_slices[@]}" -output "$ST/aquatransport.dylib"
 lipo -create "${gsa_slices[@]}" -output "$ST/aquatransport_gsa.dylib"
 lipo -create "${maps_slices[@]}" -output "$ST/aquatransport_maps.dylib"
+lipo -create "${facade_slices[@]}" -output "$ST/libssl.0.9.8.facade-intel.dylib"
 lipo -create "$OBJDIR/aquatransport-anisette-x86_64" "$OBJDIR/aquatransport-anisette-i386" -output "$ST/aquatransport-anisette"
 cp "$DIR/src/mac/org.aquatransport.anisette.plist" "$ST/"
 lipo -create "$OBJDIR/aquatransport_safari-x86_64.dylib" "$OBJDIR/aquatransport_safari-i386.dylib" -output "$ST/aquatransport_safari.dylib"
@@ -227,7 +291,15 @@ chmod 755 "$ST/cloudtabs/aquatransport-cloudtabs"
 cp "$DIR/src/mac/cloudtabs/org.aquatransport.cloudtabs.plist" "$ST/cloudtabs/"
 
 # AirDrop is a separate Mavericks-only image, loaded after the C eligibility gate.
-bash "$DIR/tools/build-airdrop.sh"
+# It has its own nested configure/make steps and historical literal `clang` commands. A private,
+# generated compiler directory makes every one resolve to AQ_CC without consulting ambient PATH.
+AIR_CC_DIR="$BUILD/aq-compiler-bin"
+rm -rf "$AIR_CC_DIR"
+mkdir -p "$AIR_CC_DIR"
+ln -s "$AQ_CC" "$AIR_CC_DIR/clang"
+ln -s "$AQ_CC" "$AIR_CC_DIR/clang++"
+PATH="$AIR_CC_DIR:/usr/bin:/bin:/usr/sbin:/sbin" CC="$AQ_CC" CXX="$AQ_CC" \
+  bash "$DIR/tools/build-airdrop.sh"
 
 # The OpenSSL 0.9.8 hooks' probes, for tools/openssl098-selftest.sh: one client, three OpenSSLs.
 # Only the first is Apple's /usr/lib/libssl.0.9.8.dylib; the hooks must leave the other two alone.
@@ -243,10 +315,10 @@ done
 install_name_tool -change /usr/lib/libcrypto.0.9.8.dylib @executable_path/private098/libcrypto.0.9.8.dylib \
   "$P098/libssl.0.9.8.dylib"
 PROBE_FLAGS=(-arch x86_64 -arch i386 -mmacosx-version-min="$MIN" -O2 -Wall -Wno-deprecated-declarations)
-clang "${PROBE_FLAGS[@]}" -o "$BUILD/ssl098probe" "$DIR/tools/ssl098probe.c" -lssl -lcrypto
-clang "${PROBE_FLAGS[@]}" -o "$BUILD/ssl098private" "$DIR/tools/ssl098probe.c" \
+"$AQ_CC" "${PROBE_FLAGS[@]}" -o "$BUILD/ssl098probe" "$DIR/tools/ssl098probe.c" -lssl -lcrypto
+"$AQ_CC" "${PROBE_FLAGS[@]}" -o "$BUILD/ssl098private" "$DIR/tools/ssl098probe.c" \
   "$P098/libssl.0.9.8.dylib" "$P098/libcrypto.0.9.8.dylib"
-clang "${PROBE_FLAGS[@]}" -I"$LS_OUT/include" -o "$BUILD/ssl35probe" "$DIR/tools/ssl098probe.c" \
+"$AQ_CC" "${PROBE_FLAGS[@]}" -I"$LS_OUT/include" -o "$BUILD/ssl35probe" "$DIR/tools/ssl098probe.c" \
   "$LS_OUT/lib/libssl.a" "$LS_OUT/lib/libcrypto.a"
 
 
