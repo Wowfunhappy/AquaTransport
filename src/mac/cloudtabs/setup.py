@@ -30,7 +30,7 @@ TEMPORARY = (
 def clear_saved_state():
     # Explicit Safari disable/re-enable only. No discovery or migration of old
     # AquaTransport versions, and never remove the inode used for locking.
-    names=TEMPORARY+('session.plist','safari-service-keys.plist','bookmarks-service-keys.plist','history-service-keys.plist','history-cloud-cache.plist','devices.plist','status.json','local-tabs.plist','publish-state.plist','local-bookmarks.plist','bookmarks-pending.plist','bookmarks-incoming.plist','bookmarks-ack.plist','local-history.plist','local-history-meta.plist','history-state-journal.plist','history-pending.plist','history-incoming.plist','history-ack.plist','history-native-diagnostic.plist')
+    names=TEMPORARY+('session.plist','safari-service-keys.plist','bookmarks-service-keys.plist','history-service-keys.plist','history-cloud-cache.plist','devices.plist','status.json','local-tabs.plist','publish-state.plist','close-requests.plist','close-ack.plist','local-bookmarks.plist','bookmarks-pending.plist','bookmarks-incoming.plist','bookmarks-ack.plist','local-history.plist','local-history-meta.plist','history-state-journal.plist','history-pending.plist','history-incoming.plist','history-ack.plist','history-native-diagnostic.plist')
     for name in names:
         try:(STATE/name).unlink()
         except MissingFile:pass
@@ -115,7 +115,7 @@ def cleanup():
     # Keep the two scoped service credentials used by the worker. The PET,
     # account-recovery authorization and broad keychain keys are temporary.
     saved=plistlib.loads(private_read('session.plist'))
-    minimal={key:saved[key] for key in ('dsid','clientInfo','created')}
+    minimal={key:saved[key] for key in ('dsid','localAccountDSID','clientInfo','created')}
     minimal['tokens']={key:saved['tokens'][key] for key in ('mmeAuthToken','cloudKitToken')}
     private_write('session.plist',plistlib.dumps(minimal,fmt=plistlib.FMT_BINARY))
     removed=0

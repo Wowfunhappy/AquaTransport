@@ -209,6 +209,15 @@ def trust_metadata(client):
     return peers, [parse(value) for value in parse(raw).get(1, [])]
 
 
+def select_recovery_candidate(metadata,bottles):
+    for bottle in bottles:
+        label=text(bottle,1)
+        for item in metadata.get('metadataList',[]):
+            if item.get('label')==label:
+                return bottle,plistlib.loads(b64(item.get('metadata')))
+    raise RuntimeError('Expected at least one matching trusted-device recovery record')
+
+
 def run(helper, authorize=False):
     if authorize:
         run_process([text_type(helper), '--authorize'], check=True)
@@ -217,16 +226,7 @@ def run(helper, authorize=False):
     metadata = escrow.metadata()
     private_write('escrow-records.plist', plistlib.dumps(metadata, fmt=plistlib.FMT_BINARY))
     peers, bottles = trust_metadata(client)
-    candidates = []
-    for bottle in bottles:
-        label = text(bottle, 1)
-        for item in metadata.get('metadataList', []):
-            if item.get('label') == label:
-                meta = plistlib.loads(b64(item.get('metadata')))
-                candidates.append((bottle, meta))
-    if len(candidates) != 1:
-        raise RuntimeError('Expected one matching trusted-device recovery record, found %d' % len(candidates))
-    bottle, meta = candidates[0]
+    bottle,meta=select_recovery_candidate(metadata,bottles)
     details = meta.get('ClientMetadata', {})
     name = details.get('device_name') or details.get('device_model_class') or 'your trusted Apple device'
     name = text_type(name)[:128]

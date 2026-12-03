@@ -65,8 +65,9 @@ static BOOL failure(BOOL credentials) {
 static NSDictionary *AQCloudTabsCredentials(NSDictionary *session,NSString *expected) {
  NSString *pet=aq_string([aq_dict([aq_dict([session objectForKey:@"t"]) objectForKey:@"com.apple.gs.idms.pet"]) objectForKey:@"token"]);
  NSString *adsid=aq_string([session objectForKey:@"adsid"]),*dsid=aq_account_identifier([session objectForKey:@"DsPrsId"]);
- if(!pet || !adsid || !dsid || (expected && ![expected isEqual:dsid]))return nil;
- return @{@"pet":pet,@"adsid":adsid,@"dsid":dsid};
+ NSString *local=aq_account_identifier(expected);
+ if(!pet || !adsid || !dsid || !local)return nil;
+ return @{@"pet":pet,@"adsid":adsid,@"dsid":dsid,@"localAccountDSID":local};
 }
 int main(int argc,char **argv) { @autoreleasepool {
  struct rlimit noCore={0,0}; setrlimit(RLIMIT_CORE,&noCore);
@@ -80,7 +81,7 @@ int main(int argc,char **argv) { @autoreleasepool {
   NSDictionary *options=aq_dict([NSJSONSerialization JSONObjectWithData:input options:0 error:NULL]);
   NSString *title=aq_string([options objectForKey:@"title"]),*message=aq_string([options objectForKey:@"message"]);
   if(!title || !message || title.length>256 || message.length>4096) return 2;
-  NSString *result=secret(title,message,NO);if(!result) return 3;
+  NSString *result=secret(title,message,YES);if(!result) return 3;
   NSData *data=[result dataUsingEncoding:NSUTF8StringEncoding];
   NSFileHandle *output=[NSFileHandle fileHandleWithStandardOutput];[output writeData:data];return 0;
  }
@@ -114,7 +115,8 @@ int main(int argc,char **argv) { @autoreleasepool {
  if(!session) return 4;
  NSDictionary *credentials=AQCloudTabsCredentials(session,expected);if(!credentials)return 5;
  NSString *pet=[credentials objectForKey:@"pet"],*adsid=[credentials objectForKey:@"adsid"],*dsid=[credentials objectForKey:@"dsid"];
- NSDictionary *headers=aq_anisette(nil,&error);if(!headers) return 6;
+ NSString *local=[credentials objectForKey:@"localAccountDSID"];
+ NSDictionary *headers=aq_anisette(nil,&error);if(!headers)return 6;
  NSString *real=aq_client_info();NSRange boundary=[real rangeOfString:@"> <"];
  if(boundary.location==NSNotFound) return 6;
  NSString *client=[NSString stringWithFormat:@"%@ <macOS;13.6;22G120> <com.apple.AOSKit/282>",[real substringToIndex:boundary.location+1]];
@@ -130,7 +132,7 @@ int main(int argc,char **argv) { @autoreleasepool {
   ![[delegate objectForKey:@"status"] isKindOfClass:[NSNumber class]] || [[delegate objectForKey:@"status"] integerValue] || !aq_string([tokens objectForKey:@"cloudKitToken"]) || !aq_string([tokens objectForKey:@"mmeAuthToken"])) {
   fprintf(stderr,"CloudKit authorization failed (HTTP %ld).\n",(long)response.statusCode);return 7;
  }
- NSDictionary *saved=@{@"user":[user lowercaseString],@"dsid":dsid,@"adsid":adsid,@"pet":pet,@"tokens":tokens,@"config":service,@"clientInfo":client,@"created":[NSDate date]};
+ NSDictionary *saved=@{@"user":[user lowercaseString],@"dsid":dsid,@"localAccountDSID":local,@"adsid":adsid,@"pet":pet,@"tokens":tokens,@"config":service,@"clientInfo":client,@"created":[NSDate date]};
  NSData *data=[NSPropertyListSerialization dataWithPropertyList:saved format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
  struct stat st;
  if(!data || data.length>1024*1024 || lstat(directory.fileSystemRepresentation,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=getuid() || (st.st_mode&077)) { fputs("Private Safari sync directory is unavailable.\n",stderr);return 8; }

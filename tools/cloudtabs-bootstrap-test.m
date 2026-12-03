@@ -68,8 +68,9 @@ static int fakeExec(const char *path,char *const args[]) {
 #undef lstat
 
 static void put(NSString *path,NSData *data,mode_t mode) {assert([data writeToFile:path atomically:YES]);assert(!chmod(path.fileSystemRepresentation,mode));}
-static void credentials(NSString *account) {
-    NSDictionary *data=@{@"dsid":account};
+static void credentials(NSString *server,NSString *local) {
+    NSMutableDictionary *data=[NSMutableDictionary dictionaryWithObject:server forKey:@"dsid"];
+    if(local)[data setObject:local forKey:@"localAccountDSID"];
     put([TestState stringByAppendingPathComponent:@"session.plist"],
         [NSPropertyListSerialization dataWithPropertyList:data format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL],0600);
 }
@@ -82,7 +83,7 @@ int main(void) { @autoreleasepool {
     put([state stringByAppendingPathComponent:@"safari-service-keys.plist"],[@"synthetic" dataUsingEncoding:NSUTF8StringEncoding],0600);
     // No credentials: no job query or process launch.
     assert(loadUserFeatures() && !queries && !loads && !starts);
-    credentials(@"fixture");
+    credentials(@"fixture",nil);
     testUID=testEUID=0;assert(loadUserFeatures() && !queries);
     testUID=501;testEUID=0;assert(loadUserFeatures() && !queries);testEUID=501;
     testDarwin=12;assert(loadUserFeatures() && !queries);testDarwin=13;
@@ -91,7 +92,10 @@ int main(void) { @autoreleasepool {
     unsafeState=YES;assert(loadUserFeatures() && !queries);unsafeState=NO;
     wrongOwner=YES;assert(loadUserFeatures() && !queries);wrongOwner=NO;
     enabled=NO;assert(loadUserFeatures() && !queries);enabled=YES;
-    credentials(@"other-account");assert(loadUserFeatures() && !queries);credentials(@"fixture");
+    credentials(@"server-fixture",@"fixture");assert(cloudTabsConfigured(501));
+    credentials(@"server-fixture",@"other-account");assert(!cloudTabsConfigured(501));
+    credentials(@"fixture",nil);assert(cloudTabsConfigured(501));
+    credentials(@"other-account",nil);assert(loadUserFeatures() && !queries);credentials(@"fixture",nil);
     assert(loadUserFeatures() && registered && loads==1 && starts==1);
     assert(loadUserFeatures() && loads==1 && starts==2); // registered jobs aren't loaded twice
     registered=NO;queryError=EACCES;assert(!loadUserFeatures() && loads==1 && starts==2);

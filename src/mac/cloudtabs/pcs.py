@@ -243,7 +243,7 @@ def service_key_for_zone(zone,cache_name='safari-service-keys.plist'):
     return matches
 
 
-def decrypt_zone(cache, persist=False,cache_name='safari-service-keys.plist',record_types=('CloudTab','CloudTabDevice'),field_binding=False):
+def decrypt_zone(cache, persist=False,cache_name='safari-service-keys.plist',record_types=('CloudTab','CloudTabDevice','CloudTabCloseRequest'),field_binding=False):
     zone=parse(cache['zone'])
     service=service_key_for_zone(zone,cache_name)
     zone_keys,private=Protection(one(sub(zone,3),1)).unlock(service)
@@ -255,34 +255,37 @@ def decrypt_zone(cache, persist=False,cache_name='safari-service-keys.plist',rec
         record=parse(raw)
         kind=text(sub(record,3),1)
         if kind not in record_types:continue
-        identifier=sub(record,2)
-        record_name=text(sub(identifier,1),1)
-        zone_name=text(sub(sub(identifier,2),1),1)
-        if not record_name or not zone_name:raise ValueError('Invalid encrypted tab record identifier')
-        keys=default
-        if 13 in record:keys,_=Protection(one(sub(record,13),1)).unlock(private)
-        decoded={}
-        for name,value in fields(record).items():
-            if one(value,13,0):
-                if not keys:raise ValueError('No record decryption keys')
-                encrypted=one(value,2)
-                if not isinstance(encrypted,binary_type) or len(encrypted)<6:raise ValueError('Invalid encrypted tab field')
-                keyid=encrypted[1:3]+encrypted[4:4+byte_at(encrypted,3)]
-                selected=next((key for key in keys if equal(key.identifier()[:len(keyid)],keyid)),None)
-                if selected is None:raise ValueError('Tab field uses an unknown key')
-                binding=name if field_binding else zone_name+'-'+record_name+'-'+name
-                plain=selected.decrypt(encrypted,binding.encode('utf-8'))
-                typ=one(value,1)
-                if typ==3:decoded[name]=text(parse(plain),6)
-                elif typ==2:decoded[name]=datetime.datetime(2001,1,1)+datetime.timedelta(seconds=struct.unpack(b'<d',one(sub(parse(plain),5),1))[0])
-                elif typ==7:decoded[name]=one(parse(plain),3)
-                elif typ==20:decoded[name]=plain
-                else:raise ValueError('Unsupported encrypted tab field type')
-            else:
-                from keychain import value as field_value
-                decoded[name]=field_value(value)
-                if isinstance(decoded[name],datetime.datetime):decoded[name]=decoded[name].astimezone(UTC).replace(tzinfo=None)+datetime.timedelta(seconds=978307200)
-        result.append({'id':record_name,'type':kind,'fields':decoded})
+        try:
+            identifier=sub(record,2)
+            record_name=text(sub(identifier,1),1)
+            zone_name=text(sub(sub(identifier,2),1),1)
+            if not record_name or not zone_name:raise ValueError('Invalid encrypted tab record identifier')
+            keys=default
+            if 13 in record:keys,_=Protection(one(sub(record,13),1)).unlock(private)
+            decoded={}
+            for name,value in fields(record).items():
+                if one(value,13,0):
+                    if not keys:raise ValueError('No record decryption keys')
+                    encrypted=one(value,2)
+                    if not isinstance(encrypted,binary_type) or len(encrypted)<6:raise ValueError('Invalid encrypted tab field')
+                    keyid=encrypted[1:3]+encrypted[4:4+byte_at(encrypted,3)]
+                    selected=next((key for key in keys if equal(key.identifier()[:len(keyid)],keyid)),None)
+                    if selected is None:raise ValueError('Tab field uses an unknown key')
+                    binding=name if field_binding else zone_name+'-'+record_name+'-'+name
+                    plain=selected.decrypt(encrypted,binding.encode('utf-8'))
+                    typ=one(value,1)
+                    if typ==3:decoded[name]=text(parse(plain),6)
+                    elif typ==2:decoded[name]=datetime.datetime(2001,1,1)+datetime.timedelta(seconds=struct.unpack(b'<d',one(sub(parse(plain),5),1))[0])
+                    elif typ==7:decoded[name]=one(parse(plain),3)
+                    elif typ==20:decoded[name]=plain
+                    else:raise ValueError('Unsupported encrypted tab field type')
+                else:
+                    from keychain import value as field_value
+                    decoded[name]=field_value(value)
+                    if isinstance(decoded[name],datetime.datetime):decoded[name]=decoded[name].astimezone(UTC).replace(tzinfo=None)+datetime.timedelta(seconds=978307200)
+            result.append({'id':record_name,'type':kind,'fields':decoded})
+        except (KeyError,TypeError,ValueError,UnicodeError,OverflowError,struct.error):
+            if kind!='CloudTabCloseRequest':raise
     if persist:private_write('decrypted-tabs.plist',plistlib.dumps(result,fmt=plistlib.FMT_BINARY))
     return result
 

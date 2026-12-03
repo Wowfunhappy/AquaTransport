@@ -13,7 +13,7 @@ def tree(prefix):
 def leaf(parent,title,index=0):return {'Kind':'leaf','Title':title,'URL':'https://example.invalid/'+title,'Parent':parent,'Index':index}
 class RemoteFixture(object):
  def __init__(self,items):self.items=copy.deepcopy(items)
-class Connection(object):account={'dsid':'fixture'}
+class Connection(object):account={'dsid':'server-fixture','localAccountDSID':'fixture'}
 
 class StateTests(unittest.TestCase):
  def setUp(self):
@@ -55,6 +55,10 @@ class StateTests(unittest.TestCase):
   self.sync();self.assertEqual(self.uploads[-1]['cloud-a']['Title'],'Edited while syncing')
  def test_account_disabled_does_not_upload(self):
   self.assertIsNone(bookmarks.synchronize('fixture',lambda:False));self.assertEqual(self.uploads,[])
+ def test_legacy_credentials_still_match_the_native_account(self):
+  previous=Connection.account;Connection.account={'dsid':'fixture'}
+  try:self.assertIn(self.sync()['state'],('ok','applying-native-changes'))
+  finally:Connection.account=previous
  def test_native_failure_does_not_spin(self):
   self.sync();plan=bookmarks.read_state('bookmarks-incoming.plist')
   client.private_write('bookmarks-ack.plist',plists.dumps({'Account':'fixture','Transaction':plan['Transaction'],'Applied':False,'Reason':'native-error'},fmt=plists.FMT_BINARY))

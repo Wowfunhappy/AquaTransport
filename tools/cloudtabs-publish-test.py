@@ -1,5 +1,5 @@
 from __future__ import print_function,unicode_literals
-import os,sys,tempfile,shutil,datetime,unittest
+import os,sys,tempfile,shutil,datetime,unittest,copy
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),'build','cloudtabs-system'))
 import publish,client,plists
 from compat import Path,MissingFile
@@ -11,7 +11,7 @@ from sync import devices_from_records
 class PublishTests(unittest.TestCase):
  def setUp(self):
   self.directory=tempfile.mkdtemp(prefix='aquatransport-publish-test-');self.previous=client.STATE;client.STATE=Path(self.directory)
-  self.value={'Version':1,'Account':'fixture','DeviceID':'11111111-2222-4333-8444-555555555555','DeviceName':'Fixture Mac','LastModified':datetime.datetime(2026,11,25),'Tabs':[{'Title':'One','URL':'https://example.invalid/one'},{'Title':'Two','URL':'https://example.invalid/two'}]}
+  self.value={'Version':2,'Account':'fixture','DeviceID':'11111111-2222-4333-8444-555555555555','DeviceName':'Fixture Mac','LastModified':datetime.datetime(2026,11,25),'Tabs':[{'Title':'One','URL':'https://example.invalid/one','Identifier':101},{'Title':'Two','URL':'https://example.invalid/two','Identifier':202}]}
   self.key=PCSKey(b'0123456789abcdef');self.zone_id=pb((1,pb((1,'CloudTabs'),(2,6))),(2,pb((1,'fixture-owner'),(2,7))))
   self.zone=pb((1,self.zone_id),(3,pb((2,'zone-tag'))),(6,pb((2,'record-tag'))))
   self.previous_keys=publish.zone_record_keys;publish.zone_record_keys=lambda zone:[self.key]
@@ -65,14 +65,38 @@ class PublishTests(unittest.TestCase):
   with self.assertRaises(RuntimeError):publish.publish(self,self.zone,[],[],self.value,lambda:True)
   self.assertEqual(self.deleted,[])
   with self.assertRaises(MissingFile):client.private_read('publish-state.plist')
- def test_snapshot_account_scope_and_stable_tab_identity(self):
+ def test_snapshot_account_scope_and_native_tab_identity(self):
   client.private_write('local-tabs.plist',plists.dumps(self.value,fmt=plists.FMT_BINARY))
   self.assertEqual(publish.snapshot('fixture'),self.value);self.assertIsNone(publish.snapshot('other'))
-  ids=publish.tab_ids(self.value);self.value['Tabs'].reverse()
+  ids=['26161C20-F4F8-5A74-BE0D-60DDEADE0590','0FBFEF10-0E8C-5254-B696-508C57C94478']
+  self.assertTrue(publish.has_native_tab_ids(self.value));self.assertEqual(publish.tab_ids(self.value),ids)
+  self.value['Tabs'][0]['Title']='Navigated';self.value['Tabs'][0]['URL']='https://example.invalid/new'
+  self.assertEqual(publish.tab_ids(self.value),ids)
+  self.value['Tabs'].reverse()
   self.assertEqual(publish.tab_ids(self.value),list(reversed(ids)))
-  self.value['Tabs'].append(dict(self.value['Tabs'][0]))
-  self.assertEqual(len(set(publish.tab_ids(self.value))),3)
-  self.value['Tabs'][0]['URL']='file:///private/fixture'
+  self.value['Tabs'][0]['URL']=self.value['Tabs'][1]['URL']
+  self.assertEqual(publish.tab_ids(self.value),list(reversed(ids)))
+  del self.value['Tabs'][1]
+  self.assertEqual(publish.tab_ids(self.value),[ids[1]])
+  self.value['Tabs'][0]['URL']='data:text/plain,caf\N{LATIN SMALL LETTER E WITH ACUTE}'
+  client.private_write('local-tabs.plist',plists.dumps(self.value,fmt=plists.FMT_BINARY))
+  self.assertEqual(publish.snapshot('fixture'),self.value)
+  self.value['Tabs'][0]['URL']='x'*131073
   client.private_write('local-tabs.plist',plists.dumps(self.value,fmt=plists.FMT_BINARY))
   with self.assertRaises(ValueError):publish.snapshot('fixture')
+ def test_snapshot_rejects_invalid_native_identifiers(self):
+  for invalid in [0,-1,0x100000000,True,'101']:
+   value=copy.deepcopy(self.value);value['Tabs'][0]['Identifier']=invalid
+   client.private_write('local-tabs.plist',plists.dumps(value,fmt=plists.FMT_BINARY))
+   with self.assertRaises(ValueError):publish.snapshot('fixture')
+  value=copy.deepcopy(self.value);value['Tabs'][1]['Identifier']=101
+  client.private_write('local-tabs.plist',plists.dumps(value,fmt=plists.FMT_BINARY))
+  with self.assertRaises(ValueError):publish.snapshot('fixture')
+ def test_version_one_snapshot_remains_readable_but_has_no_native_identity(self):
+  value=copy.deepcopy(self.value);value['Version']=1
+  for tab in value['Tabs']:del tab['Identifier']
+  client.private_write('local-tabs.plist',plists.dumps(value,fmt=plists.FMT_BINARY))
+  self.assertEqual(publish.snapshot('fixture'),value)
+  self.assertFalse(publish.has_native_tab_ids(value))
+  self.assertEqual(len(set(publish.tab_ids(value))),2)
 if __name__=='__main__':unittest.main()
