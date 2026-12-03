@@ -108,9 +108,9 @@ SRCS=("$DIR/src/aquatransport_engine.c" "$DIR/src/mac/aquatransport_hooks_mac.c"
       "$DIR/deps/fishhook/fishhook.c")
 OBJDIR="$BUILD/obj"; rm -rf "$OBJDIR"; mkdir -p "$OBJDIR"
 : > "$BUILD/nothing.exp"
-# The engine exports exactly one symbol: the URL-rewrite hook a patched WebKit resolves by name.
-# Nothing else -- the OpenSSL namespace stays hidden, checked below.
-printf '_WKExternalURLRewrite\n' > "$BUILD/engine.exp"
+# The engine exports exactly two symbols: the URL-rewrite hook a patched WebKit resolves by name,
+# and the versioned OpenSSL 0.9.8 facade entry. Nothing else -- the OpenSSL namespace stays hidden.
+printf '_AQOpenSSL098BridgeV1\n_WKExternalURLRewrite\n' > "$BUILD/engine.exp"
 
 slices=()
 loader_slices=()
@@ -254,8 +254,8 @@ clang "${PROBE_FLAGS[@]}" -I"$LS_OUT/include" -o "$BUILD/ssl35probe" "$DIR/tools
 # and has no Objective-C dependency. The GSA image is loaded at request time.
 
 # ---- 3. verify the invariants ----------------------------------------------
-# Per slice: the architecture is present; nothing is exported (OpenSSL's whole SSL_*/EVP_*
-# namespace must not leak into host processes); and
+# Per slice: the architecture is present; only each image's intentional interface is exported
+# (OpenSSL's whole SSL_*/EVP_* namespace must not leak into host processes); and
 # nothing is imported that postdates the deployment target. Post-10.6 imports bind lazily, so
 # the dylib would load and then crash the process on first use -- checked per slice because
 # i386 legitimately imports $UNIX2003 variants x86_64 never has.
@@ -268,8 +268,27 @@ echo "    $img architectures:$have"
 POST106='^_(strndup|strnlen|getline|getdelim|memmem|getentropy|clock_gettime|clock_gettime_nsec_np|arc4random_buf|dispatch_activate|os_unfair_lock_lock)$'
 for a in "${ARCHS[@]}"; do
   echo "$have" | grep -qw "$a" || { echo "FATAL: $img missing $a slice; $a processes would go unpatched"; exit 1; }
-  leak=$(nm -arch "$a" -g "$ST/$img" 2>/dev/null | grep -E " (T|D|B|S) _" | awk '{print $NF}' | grep -vxF '_WKExternalURLRewrite' || true)
-  [ -z "$leak" ] || { echo "FATAL: $img $a exports symbols beyond the WebKit hook (OpenSSL namespace would leak):"; echo "$leak" | sed 's/^/      /'; exit 1; }
+  exported=$(nm -arch "$a" -g "$ST/$img" 2>/dev/null | awk '/ (T|D|B|S) _/ {print $NF}' | sort)
+  if [ "$img" = aquatransport_engine.dylib ]; then
+    expected=$(sort "$BUILD/engine.exp")
+    [ "$exported" = "$expected" ] || {
+      echo "FATAL: $img $a must export exactly AQOpenSSL098BridgeV1 and WKExternalURLRewrite"
+      echo "$exported" | sed 's/^/      /'
+      exit 1
+    }
+    openssl_leak=$(echo "$exported" | grep -E '^_(SSL|X509|OPENSSL|EVP)_' || true)
+    [ -z "$openssl_leak" ] || {
+      echo "FATAL: $img $a exports the OpenSSL namespace:"
+      echo "$openssl_leak" | sed 's/^/      /'
+      exit 1
+    }
+  else
+    [ -z "$exported" ] || {
+      echo "FATAL: $img $a unexpectedly exports symbols:"
+      echo "$exported" | sed 's/^/      /'
+      exit 1
+    }
+  fi
   bad=$(nm -arch "$a" -u "$ST/$img" 2>/dev/null | tr -d ' ' | grep -E "$POST106" || true)
   [ -z "$bad" ] || { echo "FATAL: $img $a imports symbols absent on $MIN (would crash on first use):"
                      echo "$bad" | sed 's/^/      /'; exit 1; }
@@ -297,7 +316,7 @@ for a in "${ARCHS[@]}"; do
   [ -z "$bad" ] || { echo "FATAL: unsupported native CloudTabs import ($a): $bad"; exit 1; }
 done
 echo "    CloudTabs: two native bridge exports; OpenSSL symbols remain private"
-echo "    per slice: present, only the WebKit hook exported, no post-$MIN imports"
+echo "    per slice: present, only intentional bridge exports, no OpenSSL namespace or post-$MIN imports"
 for img in aquatransport_gsa.dylib aquatransport-anisette; do
   for a in "${ARCHS[@]}"; do
     target=$(otool -arch "$a" -l "$ST/$img" | awk '/LC_VERSION_MIN_MACOSX/{found=1} found && $1=="version"{print $2; exit}')

@@ -104,6 +104,7 @@ typedef struct {
 void       tf_guard_enter(void);
 void       tf_guard_leave(void);
 int        tf_reentrant(void);
+int        tf_process_eligible(void);
 
 int        ensure_ready(void);
 Shadow    *sh_get(SSLContextRef c);

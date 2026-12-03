@@ -1,20 +1,15 @@
-// OpenSSL 0.9.8 hooks for AquaTransport (10.6 - 10.9).
+// OpenSSL 0.9.8 bridge for AquaTransport (10.6 - 10.9).
 //
 // Mac OS X ships OpenSSL 0.9.8 as /usr/lib/libssl.0.9.8.dylib, and plenty of the system still
 // speaks TLS through it rather than Secure Transport: curl on 10.6 - 10.8, and Python's and
 // Ruby's SSL modules through 10.9. It negotiates TLS 1.0 at most, which most hosts now refuse,
-// and nothing the Secure Transport hooks do reaches it. This group hooks its client entry
-// points and runs each connection it can on the engine instead, over the caller's own socket.
+// and nothing the Secure Transport hooks do reaches it. The libssl facade asks this bridge for
+// replacements for its client entry points and runs each supported connection on the engine.
 //
-// Only Apple's copy is touched. fishhook matches an import by its name and by the library its
-// two-level ordinal names, and the one provider here is /usr/lib/libssl.0.9.8.dylib, exactly.
-// A program on an OpenSSL of its own -- MacPorts', Homebrew's, a private copy of 0.9.8 under
-// another install name, one linked statically -- imports from some other library, or imports
-// nothing at all, and is never rebound. The engine's own OpenSSL 3.5 is linked statically and
-// hidden, so it has no such imports either: its SSL_connect is a direct call inside the image.
-//
-// disable-openssl098 in flags.txt leaves the group out entirely, so 0.9.8 runs as stock in every
-// process; disabled.txt still excludes a process from this group along with everything else.
+// Only Apple's copy is touched. The facade keeps Apple's implementation as the runtime delegate
+// /usr/lib/libssl.0.9.8.apple, and this bridge resolves originals only from that retained image.
+// A program on an OpenSSL of its own never loads the facade and never reaches this entry point.
+// disabled.txt still excludes a process from this bridge along with everything else.
 //
 // THE BRIDGE
 //
@@ -47,6 +42,7 @@
 
 #include "../aquatransport.h"
 #include "aquatransport_openssl098.h"
+#include "aquatransport_openssl098_dispatch.h"
 #include "aquatransport_config.h"
 #include "aquatransport_symbols.h"
 #include <openssl/err.h>
@@ -62,10 +58,12 @@
 #include <malloc/malloc.h>
 #include <sys/utsname.h>
 
-static const char *const kSSL098Providers[]    = { "/usr/lib/libssl.0.9.8.dylib", NULL };
+static const char kSSL098Delegate[] = "/usr/lib/libssl.0.9.8.apple";
 static const char *const kCrypto098Providers[] = { "/usr/lib/libcrypto.0.9.8.dylib", NULL };
+static void *gSSL098Handle;
+static void *gCrypto098Handle;
 
-// The real 0.9.8 entry points the group hooks. Resolved at first use; see resolve_098.
+// The real 0.9.8 entry points the facade replaces. Resolved at registration; see resolve_098.
 static int             (*o_SSL_connect)(ssl098 *);
 static int             (*o_SSL_do_handshake)(ssl098 *);
 static int             (*o_SSL_read)(ssl098 *, void *, int);
@@ -198,11 +196,9 @@ static int g_098_ok = 0;
 
 static void resolve_098(void);
 
-// True once every original is resolved, which is when the group does anything of its own. The
-// hooks are installed before libssl.0.9.8 need be loaded, so resolution waits for the first
-// hook entered: a call into 0.9.8 is what put that call site there, so by then it is loaded.
-// Every hook calls this before its first o_* call, pass-throughs included: it is what fills
-// the slot.
+// True once every original is resolved. Registration resolves the retained Apple delegate before
+// the facade can select any replacement, so a missing entry point leaves the whole facade on its
+// original dispatch table.
 static int ssl098_ready(void) {
     pthread_once(&g_098_once, resolve_098);
     return g_098_ok;
@@ -1732,32 +1728,31 @@ static long ssl098_unavailable(void) { return 0; }
 
 static const struct {
     const char *name;
-    void       *repl;
     void      **orig;
 } kHooks098[] = {
-    { "SSL_connect",                   (void *)my_SSL_connect,                   (void **)&o_SSL_connect },
-    { "SSL_do_handshake",              (void *)my_SSL_do_handshake,              (void **)&o_SSL_do_handshake },
-    { "SSL_read",                      (void *)my_SSL_read,                      (void **)&o_SSL_read },
-    { "SSL_peek",                      (void *)my_SSL_peek,                      (void **)&o_SSL_peek },
-    { "SSL_write",                     (void *)my_SSL_write,                     (void **)&o_SSL_write },
-    { "SSL_pending",                   (void *)my_SSL_pending,                   (void **)&o_SSL_pending },
-    { "SSL_get_error",                 (void *)my_SSL_get_error,                 (void **)&o_SSL_get_error },
-    { "SSL_want",                      (void *)my_SSL_want,                      (void **)&o_SSL_want },
-    { "SSL_state",                     (void *)my_SSL_state,                     (void **)&o_SSL_state },
-    { "SSL_shutdown",                  (void *)my_SSL_shutdown,                  (void **)&o_SSL_shutdown },
-    { "SSL_get_shutdown",              (void *)my_SSL_get_shutdown,              (void **)&o_SSL_get_shutdown },
-    { "SSL_set_shutdown",              (void *)my_SSL_set_shutdown,              (void **)&o_SSL_set_shutdown },
-    { "SSL_free",                      (void *)my_SSL_free,                      (void **)&o_SSL_free },
-    { "SSL_clear",                     (void *)my_SSL_clear,                     (void **)&o_SSL_clear },
-    { "SSL_ctrl",                      (void *)my_SSL_ctrl,                      (void **)&o_SSL_ctrl },
-    { "SSL_get_peer_certificate",      (void *)my_SSL_get_peer_certificate,      (void **)&o_SSL_get_peer_certificate },
-    { "SSL_get_peer_cert_chain",       (void *)my_SSL_get_peer_cert_chain,       (void **)&o_SSL_get_peer_cert_chain },
-    { "SSL_get_verify_result",         (void *)my_SSL_get_verify_result,         (void **)&o_SSL_get_verify_result },
-    { "SSL_get_current_cipher",        (void *)my_SSL_get_current_cipher,        (void **)&o_SSL_get_current_cipher },
-    { "SSL_get_version",               (void *)my_SSL_get_version,               (void **)&o_SSL_get_version },
-    { "SSL_get1_session",              (void *)my_SSL_get1_session,              (void **)&o_SSL_get1_session },
-    { "SSL_get_session",               (void *)my_SSL_get_session,               (void **)&o_SSL_get_session },
-    { "SSL_set_session",               (void *)my_SSL_set_session,               (void **)&o_SSL_set_session },
+    { "SSL_connect",                   (void **)&o_SSL_connect },
+    { "SSL_do_handshake",              (void **)&o_SSL_do_handshake },
+    { "SSL_read",                      (void **)&o_SSL_read },
+    { "SSL_peek",                      (void **)&o_SSL_peek },
+    { "SSL_write",                     (void **)&o_SSL_write },
+    { "SSL_pending",                   (void **)&o_SSL_pending },
+    { "SSL_get_error",                 (void **)&o_SSL_get_error },
+    { "SSL_want",                      (void **)&o_SSL_want },
+    { "SSL_state",                     (void **)&o_SSL_state },
+    { "SSL_shutdown",                  (void **)&o_SSL_shutdown },
+    { "SSL_get_shutdown",              (void **)&o_SSL_get_shutdown },
+    { "SSL_set_shutdown",              (void **)&o_SSL_set_shutdown },
+    { "SSL_free",                      (void **)&o_SSL_free },
+    { "SSL_clear",                     (void **)&o_SSL_clear },
+    { "SSL_ctrl",                      (void **)&o_SSL_ctrl },
+    { "SSL_get_peer_certificate",      (void **)&o_SSL_get_peer_certificate },
+    { "SSL_get_peer_cert_chain",       (void **)&o_SSL_get_peer_cert_chain },
+    { "SSL_get_verify_result",         (void **)&o_SSL_get_verify_result },
+    { "SSL_get_current_cipher",        (void **)&o_SSL_get_current_cipher },
+    { "SSL_get_version",               (void **)&o_SSL_get_version },
+    { "SSL_get1_session",              (void **)&o_SSL_get1_session },
+    { "SSL_get_session",               (void **)&o_SSL_get_session },
+    { "SSL_set_session",               (void **)&o_SSL_set_session },
 };
 #define NHOOKS098 (sizeof kHooks098 / sizeof kHooks098[0])
 
@@ -1767,39 +1762,39 @@ static const struct {
     const char        *name;
     void             **orig;
 } kHelpers098[] = {
-    { kSSL098Providers,    "SSL_get_fd",                  (void **)&o_SSL_get_fd },
-    { kSSL098Providers,    "SSL_get_rbio",                (void **)&o_SSL_get_rbio },
-    { kSSL098Providers,    "SSL_get_wbio",                (void **)&o_SSL_get_wbio },
-    { kSSL098Providers,    "SSL_get_certificate",         (void **)&o_SSL_get_certificate },
-    { kSSL098Providers,    "SSL_set_connect_state",       (void **)&o_SSL_set_connect_state },
-    { kSSL098Providers,    "SSL_set_accept_state",        (void **)&o_SSL_set_accept_state },
-    { kSSL098Providers,    "SSL_get_verify_mode",         (void **)&o_SSL_get_verify_mode },
-    { kSSL098Providers,    "SSL_get_quiet_shutdown",      (void **)&o_SSL_get_quiet_shutdown },
-    { kSSL098Providers,    "SSL_get_servername",          (void **)&o_SSL_get_servername },
-    { kSSL098Providers,    "SSL_get_SSL_CTX",             (void **)&o_SSL_get_SSL_CTX },
-    { kSSL098Providers,    "SSL_get_info_callback",       (void **)&o_SSL_get_info_callback },
-    { kSSL098Providers,    "SSL_CTX_get_info_callback",   (void **)&o_SSL_CTX_get_info_callback },
-    { kSSL098Providers,    "SSL_CTX_sess_get_new_cb",     (void **)&o_SSL_CTX_sess_get_new_cb },
-    { kSSL098Providers,    "SSL_CTX_sess_get_remove_cb",  (void **)&o_SSL_CTX_sess_get_remove_cb },
-    { kSSL098Providers,    "SSL_CTX_sess_get_get_cb",     (void **)&o_SSL_CTX_sess_get_get_cb },
-    { kSSL098Providers,    "SSL_CTX_get_client_cert_cb",  (void **)&o_SSL_CTX_get_client_cert_cb },
-    { kSSL098Providers,    "SSL_CTX_get_cert_store",      (void **)&o_SSL_CTX_get_cert_store },
-    { kSSL098Providers,    "SSL_get_verify_callback",     (void **)&o_SSL_get_verify_callback },
-    { kSSL098Providers,    "SSL_get_verify_depth",        (void **)&o_SSL_get_verify_depth },
-    { kSSL098Providers,    "SSL_get_ex_data_X509_STORE_CTX_idx", (void **)&o_SSL_get_ex_data_X509_STORE_CTX_idx },
-    { kSSL098Providers,    "SSL_get_ciphers",             (void **)&o_SSL_get_ciphers },
-    { kSSL098Providers,    "SSL_CIPHER_get_version",      (void **)&o_SSL_CIPHER_get_version },
-    { kSSL098Providers,    "SSL_CIPHER_get_name",         (void **)&o_SSL_CIPHER_get_name },
-    { kSSL098Providers,    "SSL_CIPHER_get_bits",         (void **)&o_SSL_CIPHER_get_bits },
-    { kSSL098Providers,    "TLSv1_client_method",         (void **)&o_TLSv1_client_method },
-    { kSSL098Providers,    "SSLv23_method",               (void **)&o_SSLv23_method },
-    { kSSL098Providers,    "SSLv23_client_method",        (void **)&o_SSLv23_client_method },
-    { kSSL098Providers,    "SSL_get_ssl_method",          (void **)&o_SSL_get_ssl_method },
-    { kSSL098Providers,    "SSL_CTX_new",                 (void **)&o_SSL_CTX_new },
-    { kSSL098Providers,    "SSL_CTX_free",                (void **)&o_SSL_CTX_free },
-    { kSSL098Providers,    "SSL_new",                     (void **)&o_SSL_new },
-    { kSSL098Providers,    "SSL_set_verify_depth",        (void **)&o_SSL_set_verify_depth },
-    { kSSL098Providers,    "SSL_CTX_set_cert_verify_callback", (void **)&o_SSL_CTX_set_cert_verify_callback },
+    { NULL,                "SSL_get_fd",                  (void **)&o_SSL_get_fd },
+    { NULL,                "SSL_get_rbio",                (void **)&o_SSL_get_rbio },
+    { NULL,                "SSL_get_wbio",                (void **)&o_SSL_get_wbio },
+    { NULL,                "SSL_get_certificate",         (void **)&o_SSL_get_certificate },
+    { NULL,                "SSL_set_connect_state",       (void **)&o_SSL_set_connect_state },
+    { NULL,                "SSL_set_accept_state",        (void **)&o_SSL_set_accept_state },
+    { NULL,                "SSL_get_verify_mode",         (void **)&o_SSL_get_verify_mode },
+    { NULL,                "SSL_get_quiet_shutdown",      (void **)&o_SSL_get_quiet_shutdown },
+    { NULL,                "SSL_get_servername",          (void **)&o_SSL_get_servername },
+    { NULL,                "SSL_get_SSL_CTX",             (void **)&o_SSL_get_SSL_CTX },
+    { NULL,                "SSL_get_info_callback",       (void **)&o_SSL_get_info_callback },
+    { NULL,                "SSL_CTX_get_info_callback",   (void **)&o_SSL_CTX_get_info_callback },
+    { NULL,                "SSL_CTX_sess_get_new_cb",     (void **)&o_SSL_CTX_sess_get_new_cb },
+    { NULL,                "SSL_CTX_sess_get_remove_cb",  (void **)&o_SSL_CTX_sess_get_remove_cb },
+    { NULL,                "SSL_CTX_sess_get_get_cb",     (void **)&o_SSL_CTX_sess_get_get_cb },
+    { NULL,                "SSL_CTX_get_client_cert_cb",  (void **)&o_SSL_CTX_get_client_cert_cb },
+    { NULL,                "SSL_CTX_get_cert_store",      (void **)&o_SSL_CTX_get_cert_store },
+    { NULL,                "SSL_get_verify_callback",     (void **)&o_SSL_get_verify_callback },
+    { NULL,                "SSL_get_verify_depth",        (void **)&o_SSL_get_verify_depth },
+    { NULL,                "SSL_get_ex_data_X509_STORE_CTX_idx", (void **)&o_SSL_get_ex_data_X509_STORE_CTX_idx },
+    { NULL,                "SSL_get_ciphers",             (void **)&o_SSL_get_ciphers },
+    { NULL,                "SSL_CIPHER_get_version",      (void **)&o_SSL_CIPHER_get_version },
+    { NULL,                "SSL_CIPHER_get_name",         (void **)&o_SSL_CIPHER_get_name },
+    { NULL,                "SSL_CIPHER_get_bits",         (void **)&o_SSL_CIPHER_get_bits },
+    { NULL,                "TLSv1_client_method",         (void **)&o_TLSv1_client_method },
+    { NULL,                "SSLv23_method",               (void **)&o_SSLv23_method },
+    { NULL,                "SSLv23_client_method",        (void **)&o_SSLv23_client_method },
+    { NULL,                "SSL_get_ssl_method",          (void **)&o_SSL_get_ssl_method },
+    { NULL,                "SSL_CTX_new",                 (void **)&o_SSL_CTX_new },
+    { NULL,                "SSL_CTX_free",                (void **)&o_SSL_CTX_free },
+    { NULL,                "SSL_new",                     (void **)&o_SSL_new },
+    { NULL,                "SSL_set_verify_depth",        (void **)&o_SSL_set_verify_depth },
+    { NULL,                "SSL_CTX_set_cert_verify_callback", (void **)&o_SSL_CTX_set_cert_verify_callback },
     { kCrypto098Providers, "BIO_method_type",             (void **)&o_BIO_method_type },
     { kCrypto098Providers, "d2i_X509",                    (void **)&o_d2i_X509 },
     { kCrypto098Providers, "i2d_X509",                    (void **)&o_i2d_X509 },
@@ -1859,22 +1854,31 @@ static const struct {
     { kCrypto098Providers, "ERR_put_error",               (void **)&o_ERR_put_error },
     { kCrypto098Providers, "ERR_peek_error",              (void **)&o_ERR_peek_error },
     { kCrypto098Providers, "ERR_clear_error",             (void **)&o_ERR_clear_error },
-    { kSSL098Providers,    "SSL_get_ex_new_index",        (void **)&o_SSL_get_ex_new_index },
-    { kSSL098Providers,    "SSL_set_ex_data",             (void **)&o_SSL_set_ex_data },
+    { NULL,                "SSL_get_ex_new_index",        (void **)&o_SSL_get_ex_new_index },
+    { NULL,                "SSL_set_ex_data",             (void **)&o_SSL_set_ex_data },
     { kCrypto098Providers, "ERR_get_next_error_library",  (void **)&o_ERR_get_next_error_library },
     { kCrypto098Providers, "ERR_load_strings",            (void **)&o_ERR_load_strings },
     { kCrypto098Providers, "ERR_reason_error_string",     (void **)&o_ERR_reason_error_string },
 };
 #define NHELPERS098 (sizeof kHelpers098 / sizeof kHelpers098[0])
 
-// Only libssl.0.9.8's and libcrypto.0.9.8's exports are searched, as Secure Transport's
-// originals are only Security's. One missing entry point leaves the whole group inert -- every
-// hook a plain pass-through -- since a bridge that has some of a connection's calls and not
-// others would be worse than none.
+// Only the retained Apple delegate's and Apple's exact libcrypto's exports are searched. One
+// missing entry point leaves registration unavailable, so the facade keeps every call on its
+// complete original table rather than splitting a connection between implementations.
 static void resolve_098(void) {
     int ok = 1;
+    gSSL098Handle = dlopen(kSSL098Delegate, RTLD_LAZY | RTLD_LOCAL | RTLD_FIRST);
+    gCrypto098Handle = dlopen(kCrypto098Providers[0], RTLD_LAZY | RTLD_LOCAL | RTLD_FIRST);
+    if (!gSSL098Handle) {
+        tf_log("could not load 0.9.8 delegate %s", kSSL098Delegate);
+        ok = 0;
+    }
+    if (!gCrypto098Handle) {
+        tf_log("could not load 0.9.8 crypto %s", kCrypto098Providers[0]);
+        ok = 0;
+    }
     for (size_t i = 0; i < NHOOKS098; i++) {
-        void *real = fishhook_resolve(kSSL098Providers, kHooks098[i].name);
+        void *real = gSSL098Handle ? dlsym(gSSL098Handle, kHooks098[i].name) : NULL;
         if (!real) {
             tf_log("could not resolve 0.9.8 %s", kHooks098[i].name);
             real = (void *)ssl098_unavailable;
@@ -1883,7 +1887,8 @@ static void resolve_098(void) {
         *(kHooks098[i].orig) = real;
     }
     for (size_t i = 0; i < NHELPERS098; i++) {
-        void *real = fishhook_resolve(kHelpers098[i].providers, kHelpers098[i].name);
+        void *handle = kHelpers098[i].providers ? gCrypto098Handle : gSSL098Handle;
+        void *real = handle ? dlsym(handle, kHelpers098[i].name) : NULL;
         if (!real) {
             tf_log("could not resolve 0.9.8 %s", kHelpers098[i].name);
             real = (void *)ssl098_unavailable;
@@ -1893,19 +1898,47 @@ static void resolve_098(void) {
     }
     if (ok) register_lib();
     g_098_ok = ok;
-    tf_log(ok ? "OpenSSL 0.9.8 resolved" : "OpenSSL 0.9.8 incomplete; its hooks pass through");
+    tf_log(ok ? "OpenSSL 0.9.8 delegate resolved" : "OpenSSL 0.9.8 bridge unavailable");
 }
 
-// Collects the group. Called from the engine constructor once the process is found eligible,
-// so excluded processes never carry it. As with Secure Transport, rebinding needs nothing
-// loaded: fishhook's add-image callback rebinds libssl.0.9.8's callers whenever they arrive.
-struct tf_hook_group tf_openssl098_hooks(void) {
-    static struct rebinding r[NHOOKS098];
-    if (tf_flag("disable-openssl098")) {
-        if (tf_debug()) tf_log("OpenSSL 0.9.8 hooks off: disable-openssl098");
-        return (struct tf_hook_group){ NULL, 0 };
+__attribute__((visibility("default")))
+int AQOpenSSL098BridgeV1(uint32_t requested_abi, size_t table_size,
+                         AQOpenSSL098DispatchV1 *out) {
+    if (!out) return 0;
+    if (requested_abi != AQ_SSL098_BRIDGE_ABI_V1 || table_size != sizeof(*out)) {
+        memset(out, 0, table_size < sizeof(*out) ? table_size : sizeof(*out));
+        return 0;
     }
-    for (size_t i = 0; i < NHOOKS098; i++)
-        r[i] = (struct rebinding){ kHooks098[i].name, kHooks098[i].repl, NULL, kSSL098Providers };
-    return (struct tf_hook_group){ r, NHOOKS098 };
+    memset(out, 0, sizeof(*out));
+    if (!tf_process_eligible() || !ssl098_ready()) return 0;
+
+    AQOpenSSL098DispatchV1 dispatch = {
+        .abi_version = AQ_SSL098_BRIDGE_ABI_V1,
+        .struct_size = sizeof dispatch,
+        .SSL_connect = my_SSL_connect,
+        .SSL_do_handshake = my_SSL_do_handshake,
+        .SSL_read = my_SSL_read,
+        .SSL_peek = my_SSL_peek,
+        .SSL_write = my_SSL_write,
+        .SSL_pending = my_SSL_pending,
+        .SSL_get_error = my_SSL_get_error,
+        .SSL_want = my_SSL_want,
+        .SSL_state = my_SSL_state,
+        .SSL_shutdown = my_SSL_shutdown,
+        .SSL_get_shutdown = my_SSL_get_shutdown,
+        .SSL_set_shutdown = my_SSL_set_shutdown,
+        .SSL_free = my_SSL_free,
+        .SSL_clear = my_SSL_clear,
+        .SSL_ctrl = my_SSL_ctrl,
+        .SSL_get_peer_certificate = my_SSL_get_peer_certificate,
+        .SSL_get_peer_cert_chain = my_SSL_get_peer_cert_chain,
+        .SSL_get_verify_result = my_SSL_get_verify_result,
+        .SSL_get_current_cipher = my_SSL_get_current_cipher,
+        .SSL_get_version = my_SSL_get_version,
+        .SSL_get1_session = my_SSL_get1_session,
+        .SSL_get_session = my_SSL_get_session,
+        .SSL_set_session = my_SSL_set_session,
+    };
+    *out = dispatch;
+    return 1;
 }

@@ -1,4 +1,4 @@
-// Apple's OpenSSL 0.9.8, as the hooks in aquatransport_openssl098.c see it.
+// Apple's OpenSSL 0.9.8, as the facade bridge in aquatransport_openssl098.c sees it.
 //
 // The engine compiles against OpenSSL 3.5's headers, which name the same types and functions
 // with a different layout and ABI. So 0.9.8's headers cannot be included alongside them, and
