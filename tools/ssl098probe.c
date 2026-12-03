@@ -9,7 +9,7 @@
 //
 //   ssl098probe [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-N | -F] [-H] [-E] [-S] [-b bufsize]
 //               [-v | -V | -O | -W] [-A] [-X] [-Y] [-Z] [-P] [-D depth] [-L] [-R] [-I n] [-T] [-G | -1] [-h]
-//               [-M] [-Q] [-U] [-s] [-w] [-m n[,n...]] URL [URL...]
+//               [-M] [-Q] [-U] [-s] [-w] [-B | -K] [-m n[,n...]] URL [URL...]
 //     -n  non-blocking socket: the handshake and I/O wait out SSL_ERROR_WANT_READ/WRITE
 //     -k  SSL_VERIFY_NONE; by default SSL_VERIFY_PEER, against -C or the default verify paths
 //     -C  a CA file, through SSL_CTX_load_verify_locations
@@ -66,6 +66,10 @@
 //         the caller says its close_notify has gone, so SSL_shutdown sends none
 //     -w  shutdown(2) the socket's write side before SSL_shutdown, so a close_notify SSL_shutdown
 //         tries to send fails, and shows (SIGPIPE ignored)
+//     -B  after the handshake, replace the write BIO with a memory BIO while retaining a socket
+//         read BIO on the same descriptor; the bridge must stop bypassing the SSL's BIOs
+//     -K  after the handshake, wrap a same-descriptor socket BIO in a buffering filter for both
+//         directions; the bridge must stop bypassing that filter
 //     -m  after the given requests (counted from 1, on one thread), the process's resident size
 //         from ps -o rss, and the bytes malloc has in use, as "rss@<n>: <KB> heap=<bytes>"
 //
@@ -107,6 +111,7 @@ static int opt_verifycb, opt_appverify, opt_crlcheck, opt_crlall, opt_sslflags, 
 static int opt_nonblock, opt_insecure, opt_noclear, opt_biofree, opt_rehandshake, opt_staleerr, opt_resetfd, opt_threads = 1, opt_repeats = 1, opt_bufsize = 16384;
 static int opt_loadcf, opt_session, opt_infocb, opt_connstate, opt_generic, opt_tls1;
 static int opt_dohandshake, opt_msgcb, opt_quiet, opt_early, opt_setsent, opt_wrclosed;
+static int opt_splitbio, opt_filterbio;
 static int msgcb_calls;          // -M: counts for the request running, with one thread
 static const char *opt_cafile, *opt_rss;
 static char **urls;
@@ -287,6 +292,34 @@ static int request(SSL *ssl, const struct url *u, int tag, SSL_SESSION **session
     char req[1400];
     int reqlen = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: ssl098probe\r\n"
                           "Connection: close\r\n\r\n", u->path, u->host);
+    if (opt_splitbio || opt_filterbio) {
+        BIO *socket_bio = BIO_new_socket(fd, BIO_NOCLOSE);
+        BIO *rb = socket_bio, *wb = NULL;
+        if (opt_splitbio) wb = BIO_new(BIO_s_mem());
+        else {
+            rb = BIO_new(BIO_f_buffer());
+            if (rb && socket_bio) BIO_push(rb, socket_bio);
+            wb = rb;
+        }
+        if (!rb || !wb) {
+            if (rb && rb != socket_bio) BIO_free_all(rb);
+            else if (socket_bio) BIO_free(socket_bio);
+            if (wb && wb != rb) BIO_free(wb);
+            fprintf(stderr, "BIO mutation setup failed\n");
+            goto out;
+        }
+        SSL_set_bio(ssl, rb, wb);
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        rv = SSL_write(ssl, req, reqlen);
+        int mutation_error = rv <= 0 ? SSL_get_error(ssl, rv) : 0;
+        long pending = opt_splitbio ? BIO_ctrl_pending(wb) : 0;
+        pthread_mutex_lock(&out_lock);
+        printf("bio-mutation: %s write=%d error=%d pending=%ld\n",
+               opt_splitbio ? "split-memory" : "socket-filter", rv, mutation_error, pending);
+        pthread_mutex_unlock(&out_lock);
+        ok = opt_splitbio ? pending > 0 : 1;
+        goto out;
+    }
     for (int off = 0; off < reqlen; ) {
         if ((rv = SSL_write(ssl, req + off, reqlen - off)) > 0) { off += rv; continue; }
         if (!again(ssl, fd, rv, &err)) { report_error("SSL_write", err); goto out; }
@@ -424,7 +457,7 @@ static unsigned long id_cb(void) { return (unsigned long)pthread_self(); }
 
 int main(int argc, char **argv) {
     int c;
-    while ((c = getopt(argc, argv, "nkC:j:r:NFHESb:vVOWAXYZPD:LRI:TG1hMQUswm:")) != -1) {
+    while ((c = getopt(argc, argv, "nkC:j:r:NFHESb:vVOWAXYZPD:LRI:TG1hMQUswBKm:")) != -1) {
         switch (c) {
         case 'n': opt_nonblock = 1; break;
         case 'k': opt_insecure = 1; break;
@@ -459,6 +492,8 @@ int main(int argc, char **argv) {
         case 'U': opt_early = 1; break;
         case 's': opt_setsent = 1; break;
         case 'w': opt_wrclosed = 1; break;
+        case 'B': opt_splitbio = 1; break;
+        case 'K': opt_filterbio = 1; break;
         case 'm': opt_rss = optarg; break;
         default: goto usage;
         }
@@ -467,7 +502,7 @@ int main(int argc, char **argv) {
     if (nurls < 1 || opt_threads < 1 || opt_repeats < 1 || opt_bufsize < 1) {
     usage:
         fprintf(stderr, "usage: %s [-n] [-k] [-C cafile] [-j threads] [-r repeats] [-N | -F] [-H] [-E] [-S] [-b bufsize]"
-                " [-v | -V | -O | -W] [-A] [-X] [-Y] [-Z] [-P] [-D depth] [-L] [-R] [-I n] [-T] [-G | -1] [-h] [-M] [-Q] [-U] [-s] [-w]"
+                " [-v | -V | -O | -W] [-A] [-X] [-Y] [-Z] [-P] [-D depth] [-L] [-R] [-I n] [-T] [-G | -1] [-h] [-M] [-Q] [-U] [-s] [-w] [-B | -K]"
                 " [-m n[,n...]] URL [URL...]\n", argv[0]);
         return 2;
     }

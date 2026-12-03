@@ -398,6 +398,15 @@ check "rehandshake_noop: SSL_do_handshake after SSL_connect" "^exit=0 .* bridged
 # same connection: it goes on.
 check "same_fd: SSL_set_fd again, same descriptor, after the handshake" "^exit=0 .* bridged=1 aside=0 / status: HTTP/1.0 200 ok end: rv=0 err=6$" \
   "$(run sf "$P" -k -S "$FH:8441/") / $(grep -E '^(status|end):' "$CFG/sf" | tr '\n' ' ' | sed 's/ $//')"
+# Once a caller changes the BIO topology, the bridge must not keep bypassing those BIOs merely
+# because the read side still resolves to the same numeric descriptor.
+check "bio_changed: split memory write BIO receives 0.9.8 output" \
+  "^exit=0 .* bridged=1 aside=0 / bio-mutation: split-memory write=.* pending=[1-9][0-9]*$" \
+  "$(run bm "$P" -k -B "$FH:8441/") / $(grep '^bio-mutation:' "$CFG/bm")"
+check "bio_changed: split memory BIO drops the bridged transport" "^1$" \
+  "$(grep -c 'openssl098: transport changed; the old connection' "$CFG/bm.log")"
+check "bio_changed: socket filter drops the bridged transport" "^1$" \
+  "$(run bf "$P" -k -K "$FH:8441/" >/dev/null; grep -c 'openssl098: transport changed; the old connection' "$CFG/bf.log")"
 # How a connection closes, as stock: SSL_get_shutdown once the server's close_notify is read,
 # SSL_shutdown's answer, and whether it writes a close_notify at all -- -w closes the socket's write
 # side first, so one it writes fails, and shows.

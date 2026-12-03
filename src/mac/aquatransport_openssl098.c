@@ -296,12 +296,14 @@ static void b098_ex_free(void *parent, void *ptr, void *ad, int idx, long argl, 
         tf_log("openssl098: SSL freed; its entry goes");
 }
 
-// Whether the SSL is still on the socket its entry was decided on. The descriptor is what counts,
-// not the BIO: SSL_set_fd with the same descriptor, or SSL_set_bio with a new socket BIO on it,
-// leaves a stock connection running, and so leaves this one. A memory BIO or another descriptor
-// is another transport.
+// Whether the SSL is still on the plain, shared socket BIO its entry was decided on.
+// SSL_set_fd with the same descriptor, or SSL_set_bio with one new socket BIO for both directions,
+// leaves a stock connection running, and so leaves this one. Split BIOs, a filter or memory BIO,
+// or another descriptor are another transport; the bridge must not bypass what the caller put in.
 static int same_transport(const Bridge098 *b, const ssl098 *ssl) {
-    return (o_SSL_get_rbio(ssl) ? o_SSL_get_fd(ssl) : -1) == b->fd;
+    bio098 *rb = o_SSL_get_rbio(ssl);
+    return rb && rb == o_SSL_get_wbio(ssl) && o_BIO_method_type(rb) == BIO098_TYPE_SOCKET &&
+           o_SSL_get_fd(ssl) == b->fd;
 }
 
 // A bridged connection: one the engine carries. Stepped-aside and undecided SSLs are not, and
