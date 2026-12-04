@@ -1,8 +1,7 @@
 #!/bin/bash
-# Test suite for the OpenSSL 0.9.8 hooks (src/mac/aquatransport_openssl098.c). Touches no
+# Test suite for the OpenSSL 0.9.8 facade and engine (src/mac/aquatransport_openssl098.c). Touches no
 # system state, but for one keychain change on 10.6 and 10.9, undone (see below): everything runs with
-# DYLD_INSERT_LIBRARIES on individual commands, with its own rule directory, as tools/selftest.sh
-# does.
+# isolated stock/facade roots selected with DYLD_ROOT_PATH and its own rule directory.
 #
 #   tools/tls-fixtures.sh start DIR        # on the machine the guest reaches as FIXTURE_HOST
 #   ./build-macos.sh && FIXTURES=DIR ./tools/openssl098-selftest.sh
@@ -12,7 +11,7 @@
 #
 # FIXTURES also needs ca2.pem and ca2-int.pem; ca-reject.pem, ca-clientonly.pem, ca-expired.pem
 # and their ca2- counterparts; and client.pem and client-key.pem for the client-certificate cases.
-# The trust cases compare the bridge with stock 0.9.8 (disable-openssl098) wherever stock reaches
+# The trust cases compare the facade bridge with an explicit stock root wherever stock reaches
 # the server; on 10.6 they expect ca2.pem trusted in the System keychain, as on the test guest,
 # and one group of them (10.6 and 10.9) puts ca2-int.pem in that keychain for its own cases, and
 # on 10.9, where ca2 is not trusted, ca2.pem too, and takes them out again, with sudo -n: the one
@@ -30,7 +29,7 @@
 # was before the install, byte for byte (<sha256>, taken then), and nothing names the library.
 #
 # Each case reads the engine's debug log, /tmp/aquatransport-<uid>.log, written when "debug" is
-# in flags.txt. The group logs its decisions there as "openssl098: ..." lines -- each connection
+# in flags.txt. The engine logs its decisions there as "openssl098: ..." lines -- each connection
 # it bridges, each it leaves to 0.9.8 and why, each handshake's outcome -- so a process's lines
 # say whether its calls reached the group, and what it did with them.
 
@@ -39,21 +38,54 @@ T="$DIR/build/stage/usr/share/aquatransport"
 D="$T/aquatransport.dylib"
 FIXTURES="${FIXTURES:-$DIR/build/fixtures}"
 FIXTURE_HOST="${FIXTURE_HOST:-10.0.2.2}"
-CFG="$DIR/build/openssl098-selftest"
+CFG=$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-openssl098-output.XXXXXX")
+STATE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-openssl098-state.XXXXXX")
 LOG="/tmp/aquatransport-$(id -u).log"
 URL="https://$FIXTURE_HOST:8441/"
 pass=0; fail=0
-MODE=""; case "${1:-}" in --installed) MODE=installed ;; --uninstalled) MODE=uninstalled; BEFORE=${2:-} ;; esac
-# What each command runs with: the build's library inserted, or, installed, nothing at all.
-INSERT=(DYLD_INSERT_LIBRARIES="$D")
+MODE=facade-roots; case "${1:-}" in
+  --facade-roots) MODE=facade-roots ;;
+  --installed) MODE=installed ;;
+  --uninstalled) MODE=uninstalled; BEFORE=${2:-} ;;
+esac
 
-if [ -z "$MODE" ]; then
+if [ "$MODE" = facade-roots ] || [ "$MODE" = installed ]; then
+  ROOT_BUILDER="$DIR/tools/openssl098-facade-roots.sh"
+  [ -x "$ROOT_BUILDER" ] || {
+    echo "no executable facade-root builder: $ROOT_BUILDER" >&2
+    exit 1
+  }
+fi
+FACADE_ROOTS_DIR=""
+STOCK_ROOT=""
+FACADE_ROOT=""
+ACTIVE_ROOT=""
+cleanup_facade_roots() {
+  [ -z "$FACADE_ROOTS_DIR" ] || rm -rf "$FACADE_ROOTS_DIR"
+  [ -z "${STATE_ROOT:-}" ] || rm -rf "$STATE_ROOT"
+  [ -z "${CFG:-}" ] || rm -rf "$CFG"
+}
+facade_roots_signal() {
+  trap - HUP INT TERM
+  cleanup_facade_roots
+  exit 130
+}
+
+if [ "$MODE" = facade-roots ] || [ "$MODE" = installed ]; then
+  FACADE_ROOTS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-openssl098-roots.XXXXXX")
+  trap cleanup_facade_roots EXIT
+  trap facade_roots_signal HUP INT TERM
+  AQUATRANSPORT_CC="${AQUATRANSPORT_CC:-/usr/bin/clang}" \
+    "$ROOT_BUILDER" "$FACADE_ROOTS_DIR" || exit 1
+  STOCK_ROOT="$FACADE_ROOTS_DIR/stock"
+  FACADE_ROOT="$FACADE_ROOTS_DIR/facade"
+  [ "$MODE" = facade-roots ] && ACTIVE_ROOT="$FACADE_ROOT"
+fi
+if [ "$MODE" = facade-roots ]; then
   [ -f "$D" ] || { echo "no build -- run ./build-macos.sh"; exit 1; }
   for p in ssl098probe ssl098private ssl35probe; do
     [ -x "$DIR/build/$p" ] || { echo "no $p -- run ./build-macos.sh"; exit 1; }
   done
-else
-  INSERT=()
 fi
 [ -f "$FIXTURES/ca.pem" ] || { echo "no $FIXTURES/ca.pem -- set FIXTURES (see the header)"; exit 1; }
 
@@ -62,63 +94,89 @@ check() { # check <name> <expected-ERE> <actual>
   else printf "  FAIL  %-42s got: %s\n" "$1" "$3"; fail=$((fail+1)); fi
 }
 
-# probe <arch> <probe> [args...]: runs it with the library inserted and prints one line,
-#   exit=<status> engine=<engine images mapped into the probe> hooks=<its openssl098: lines>
+# probe <arch> <probe> [args...]: runs it through the active root and prints one line,
+#   exit=<status> canonical=<mapped> delegate=<mapped> engine=<mapped> bridged=<n> aside=<n>
 # The probe is backgrounded to learn its pid, which the log lines carry; arch(1) execs it in
-# place, so the pid is the probe's own. The engine count is taken from dyld's list after the
-# probe's own image, so arch's copy of the library is not counted: it shows the engine was there
-# for the hooks to be in, which is what makes a count of zero hooks mean anything.
+# place, so the pid is the probe's own. Images and versioned-engine decisions make dispatch explicit.
 probe() {
   local a=$1 p=$2; shift 2
-  local out="$CFG/out.$p.$a" pid st size
+  local executable base out pid st size state
+  case "$p" in /*) executable=$p ;; *) executable="$DIR/build/$p" ;; esac
+  base=$(basename "$executable")
+  out="$CFG/out.$base.$a"
   # Only lines written after this point count: the log is shared and never cleared, and a pid can
   # be reused, so an older process's lines must not be mistaken for this one's.
   size=0; [ -f "$LOG" ] && size=$(($(wc -c < "$LOG")))
-  AQUATRANSPORT_DIR="$CFG" DYLD_INSERT_LIBRARIES="$D" DYLD_PRINT_LIBRARIES=1 \
-    arch "-$a" "$DIR/build/$p" -C "$FIXTURES/ca.pem" "$@" "$URL" >"$out" 2>&1 &
+  state=$(mktemp -d "$STATE_ROOT/probe-$base-$a.XXXXXX")
+  [ ! -f "$CFG/flags.txt" ] || cp "$CFG/flags.txt" "$state/flags.txt"
+  [ ! -f "$CFG/disabled.txt" ] || cp "$CFG/disabled.txt" "$state/disabled.txt"
+  local root_env=()
+  [ -z "$ACTIVE_ROOT" ] || root_env=(DYLD_ROOT_PATH="$ACTIVE_ROOT")
+  env AQUATRANSPORT_DIR="$state" "${root_env[@]}" DYLD_PRINT_LIBRARIES=1 \
+    arch "-$a" "$executable" -C "$FIXTURES/ca.pem" "$@" "$URL" >"$out" 2>&1 &
   pid=$!; wait $pid; st=$?
-  local engine hooks
-  engine=$(sed -n "\#loaded: .*/build/$p\$#,\$p" "$out" | grep -c 'aquatransport_engine\.dylib$')
-  hooks=$(tail -c +$((size + 1)) "$LOG" 2>/dev/null | grep -F "[$pid " | grep -c 'openssl098: ')
-  echo "exit=$st engine=$engine hooks=$hooks"
+  local canonical delegate engine lines
+  canonical=$(grep -c '/usr/lib/libssl\.0\.9\.8\.dylib$' "$out")
+  delegate=$(grep -c '/usr/lib/libssl\.0\.9\.8\.apple$' "$out")
+  engine=$(grep -F -c "$FACADE_ROOT/usr/share/aquatransport/aquatransport_engine.dylib" "$out")
+  lines=$(tail -c +$((size + 1)) "$LOG" 2>/dev/null | grep -F "[$pid ")
+  echo "exit=$st canonical=$canonical delegate=$delegate engine=$engine" \
+       "bridged=$(echo "$lines" | grep -c 'openssl098: bridged')" \
+       "aside=$(echo "$lines" | grep -c 'openssl098: stepped aside')"
 }
 
-# A fresh rule directory per case: flags.txt and disabled.txt are what the cases vary.
+# A fresh rule directory and facade root per bridge case.
 setup() { # setup <flags...>
-  rm -rf "$CFG"; mkdir -p "$CFG"
+  mkdir -p "$CFG"
+  rm -f "$CFG/flags.txt" "$CFG/disabled.txt"
   printf '%s\n' debug "$@" > "$CFG/flags.txt"
+  [ "$MODE" != facade-roots ] || ACTIVE_ROOT="$FACADE_ROOT"
+}
+# The same command against the byte-identical Apple library, with no facade or engine.
+setup_stock() {
+  mkdir -p "$CFG"
+  rm -f "$CFG/flags.txt" "$CFG/disabled.txt"
+  printf '%s\n' debug > "$CFG/flags.txt"
+  [ -n "$STOCK_ROOT" ] || { echo "stock root unavailable" >&2; return 1; }
+  ACTIVE_ROOT="$STOCK_ROOT"
 }
 
-if [ -z "$MODE" ]; then
+if [ "$MODE" = facade-roots ]; then
 echo "== scope: only Apple's libssl.0.9.8 =="
 for a in x86_64 i386; do
   setup
   # Verified against probe()'s -C ca.pem: the caller's CA file is an anchor for the bridge too.
-  check "$a: scope_apple: ssl098probe reaches the hooks" "^exit=0 engine=1 hooks=[1-9]" "$(probe $a ssl098probe)"
-  check "$a: scope_private: private 0.9.8 copy untouched" "^exit=0 engine=1 hooks=0$" "$(probe $a ssl098private)"
-  check "$a: scope_35: static OpenSSL 3.5 untouched" "^exit=0 engine=1 hooks=0$" "$(probe $a ssl35probe)"
-done
-
-echo "== turning it off =="
-for a in x86_64 i386; do
-  setup disable-openssl098
-  check "$a: flag_off: disable-openssl098 leaves it stock" "^exit=0 engine=1 hooks=0$" "$(probe $a ssl098probe)"
+  check "$a: scope_apple: canonical client dispatches through facade" \
+    "^exit=0 canonical=1 delegate=1 engine=1 bridged=1 aside=0$" "$(probe $a ssl098probe)"
+  check "$a: scope_private: private 0.9.8 copy remains outside facade" \
+    "^exit=0 canonical=0 delegate=0 engine=0 bridged=0 aside=0$" \
+    "$(probe $a "$FACADE_ROOTS_DIR/bin/ssl098private")"
+  check "$a: scope_35: static OpenSSL 3.5 remains outside facade" \
+    "^exit=0 canonical=0 delegate=0 engine=0 bridged=0 aside=0$" "$(probe $a ssl35probe)"
+  setup_stock
+  check "$a: stock_root: byte-identical Apple libssl has no facade or engine" \
+    "^exit=0 canonical=1 delegate=0 engine=0 bridged=0 aside=0$" "$(probe $a ssl098probe)"
   setup
   echo ssl098probe > "$CFG/disabled.txt"
-  check "$a: disabled_txt: an excluded process is untouched" "^exit=0 engine=0 hooks=0$" "$(probe $a ssl098probe)"
+  check "$a: excluded_process: facade selects Apple for the process" \
+    "^exit=0 canonical=1 delegate=1 engine=1 bridged=0 aside=0$" "$(probe $a ssl098probe)"
 done
 fi
 
-# run <name> <command...>: runs a command with the library inserted, its output in $CFG/<name>
+# run <name> <command...>: runs a command through the active root, its output in $CFG/<name>
 # and its stderr in $CFG/<name>.err, and prints one line,
 #   exit=<status> secs=<seconds> bridged=<connections bridged> aside=<connections left to 0.9.8>
 # counted from the log lines this process wrote, as probe() counts them.
 run() {
   local name=$1; shift
-  local pid st size t0 lines
+  local pid st size t0 lines state root_env=()
   size=0; [ -f "$LOG" ] && size=$(($(wc -c < "$LOG")))
   t0=$(date +%s)
-  env AQUATRANSPORT_DIR="$CFG" "${INSERT[@]}" "$@" >"$CFG/$name" 2>"$CFG/$name.err" &
+  state=$(mktemp -d "$STATE_ROOT/run-$name.XXXXXX")
+  [ ! -f "$CFG/flags.txt" ] || cp "$CFG/flags.txt" "$state/flags.txt"
+  [ ! -f "$CFG/disabled.txt" ] || cp "$CFG/disabled.txt" "$state/disabled.txt"
+  [ -z "$ACTIVE_ROOT" ] || root_env=(DYLD_ROOT_PATH="$ACTIVE_ROOT")
+  env AQUATRANSPORT_DIR="$state" "${root_env[@]}" "$@" >"$CFG/$name" 2>"$CFG/$name.err" &
   pid=$!; wait $pid; st=$?
   lines=$(tail -c +$((size + 1)) "$LOG" 2>/dev/null | grep -F "[$pid ")
   echo "$lines" > "$CFG/$name.log"
@@ -131,13 +189,13 @@ run() {
 # or the result a failed handshake left. Not the protocol or cipher, which differ by design.
 # VERDICT, an ERE, picks other lines instead (the closing cases below).
 verdict() { grep -E "${VERDICT:-^(cb|peer|notbefore|chain|verify|failed):}" "$1" | tr '\n' ' ' | sed 's/ $//'; }
-# as_stock <name> <command...>: the command once on stock 0.9.8 (disable-openssl098) and once
-# bridged, and one line comparing them:
+# as_stock <name> <command...>: the command once under the stock root and once under the facade,
+# and one line comparing them:
 #   exit=<stock>/<bridged> bridged=<n> aside=<n> same|DIFF / <stock verdict> // <bridged verdict>
 # Fixtures that stock 0.9.8 reaches (TLS 1.0 - 1.3), so the two can be held to the same answer.
 as_stock() {
   local name=$1 r sx sv bx bv; shift
-  setup disable-openssl098; r=$(run "$name.stock" "$@"); sx=${r%% *}; sv=$(verdict "$CFG/$name.stock")
+  setup_stock; r=$(run "$name.stock" "$@"); sx=${r%% *}; sv=$(verdict "$CFG/$name.stock")
   setup; r=$(run "$name" "$@"); bx=${r%% *}; bv=$(verdict "$CFG/$name")
   r=${r#* secs=* }
   echo "${sx}/${bx#exit=} $r $([ "$sx $sv" = "$bx $bv" ] && echo same || echo DIFF) / $sv // $bv"
@@ -145,7 +203,7 @@ as_stock() {
 # out_stock <name> <command...>: as as_stock, on the command's whole output.
 out_stock() {
   local name=$1 r sx sv bx bv; shift
-  setup disable-openssl098; r=$(run "$name.stock" "$@"); sx=${r%% *}; sv=$(tr '\n' ' ' < "$CFG/$name.stock" | sed 's/ $//')
+  setup_stock; r=$(run "$name.stock" "$@"); sx=${r%% *}; sv=$(tr '\n' ' ' < "$CFG/$name.stock" | sed 's/ $//')
   setup; r=$(run "$name" "$@"); bx=${r%% *}; bv=$(tr '\n' ' ' < "$CFG/$name" | sed 's/ $//')
   r=${r#* secs=* }
   echo "${sx}/${bx#exit=} $r $([ "$sx $sv" = "$bx $bv" ] && echo same || echo DIFF) / $sv // $bv"
@@ -203,11 +261,11 @@ PY_URLEOF='import sys, urllib2; print len(urllib2.urlopen(sys.argv[1]).read())'
 RB_GET='h = Net::HTTP.new(ARGV[0], ARGV[1].to_i); h.use_ssl = true
 h.verify_mode = OpenSSL::SSL::VERIFY_PEER; h.ca_file = ARGV[2] if ARGV[2]; h.start { |x| x.get("/") }'
 RB_THREAD="Thread.new { $RB_GET }.join"
-# istock <name> <command...>: the command on stock 0.9.8 (disable-openssl098), then as installed:
+# istock <name> <command...>: the command under the stock root, then as installed:
 #   exit=<stock>/<installed> bridged=<n> aside=<n>
 istock() {
   local name=$1 r sx; shift
-  setup disable-openssl098; r=$(run "$name.stock" "$@"); sx=${r%% *}
+  setup_stock; r=$(run "$name.stock" "$@"); sx=${r%% *}
   setup; r=$(run "$name" "$@")
   echo "$sx/${r#exit=}" | sed 's/ secs=[0-9]*//'
 }
@@ -228,6 +286,7 @@ rb_why() { # rb_why <name>: on 10.9, that case's connection was left to 0.9.8 fo
       "$(grep -c 'stepped aside (info callback)' "$CFG/$1.log" 2>/dev/null)"
   fi
 }
+if [ "$MODE" = installed ] || [ "$MODE" = facade-roots ]; then
 if [ "$MODE" = installed ]; then
   echo "== installed: the load command in libssl.0.9.8 =="
   check "load_command: libssl.0.9.8 names the library; its original, kept beside it, does not" "^[1-9] 0$" \
@@ -239,16 +298,17 @@ if [ "$MODE" = installed ]; then
     check "cache: $(basename "$m") leaves libssl.0.9.8 out, for the library" "^[1-9]$" \
       "$(grep -c -F "can't put $LIBSSL in shared cache because it depends on $LOADER" "$m")"
   done
+fi
   setup
-  echo "== installed: Python and Ruby, which never load Security =="
-  check "python_https: urllib2, github.com" "^exit=0 .* bridged=1 aside=0$" "$(run py python -c "$PY_GET" https://github.com/)"
+  echo "== signed consumers: Python and Ruby, which never load Security =="
+  check "python_https: urllib2, github.com" "^exit=0 .* bridged=1 aside=0$" "$(run py /usr/bin/python -c "$PY_GET" https://github.com/)"
   check "ruby_https: Net::HTTP, VERIFY_PEER, github.com" "$(rb_want 0 1)" \
-    "$(run rb ruby -rnet/https -e "$RB_GET" github.com 443)"
+    "$(run rb /usr/bin/ruby -rnet/https -e "$RB_GET" github.com 443)"
   rb_why rb
   check "python_https: i386" "^exit=0 .* bridged=1 aside=0$" \
-    "$(run py32 env VERSIONER_PYTHON_PREFER_32_BIT=yes arch -i386 python -c "$PY_GET" https://github.com/)"
+    "$(run py32 env VERSIONER_PYTHON_PREFER_32_BIT=yes arch -i386 /usr/bin/python -c "$PY_GET" https://github.com/)"
   check "ruby_https: i386" "$(rb_want 0 1)" \
-    "$(run rb32 arch -i386 ruby -rnet/https -e "$RB_GET" github.com 443)"
+    "$(run rb32 arch -i386 /usr/bin/ruby -rnet/https -e "$RB_GET" github.com 443)"
   rb_why rb32
   # A release asset's signed URL, from the redirect, by whichever curl this system has.
   run loc "${CURL[@]}" -o /dev/null -w '%{redirect_url}' \
@@ -256,52 +316,54 @@ if [ "$MODE" = installed ]; then
   check "python_assets: the redirect names a signed release-assets URL" \
     "^https://release-assets\.githubusercontent\.com/" "$(cat "$CFG/loc" 2>/dev/null)"
   check "python_assets: release-assets.githubusercontent.com" "^exit=0 .* bridged=1 aside=0$" \
-    "$(run pya python -c "$PY_GET" "$(cat "$CFG/loc" 2>/dev/null)")"
+    "$(run pya /usr/bin/python -c "$PY_GET" "$(cat "$CFG/loc" 2>/dev/null)")"
   check "ruby_claude: downloads.claude.ai" "$(rb_want 0 1)" \
-    "$(run rbc ruby -rnet/https -e "$RB_GET" downloads.claude.ai 443)"
+    "$(run rbc /usr/bin/ruby -rnet/https -e "$RB_GET" downloads.claude.ai 443)"
   rb_why rbc
   # Threads. Before 10.9 a connection on a second thread bridges only with CoreFoundation already
   # loaded (b098_decide). Python links it at launch; Ruby 1.8's threads are its own, all run on the
   # main thread. The Python case imports urllib2 -- and so libssl, the library and the engine -- on
   # the thread, not the main one.
   check "python_thread: urllib2 imported and used on a second thread" "^exit=0 .* bridged=1 aside=0$" \
-    "$(run pyt python -c "$PY_THREAD" https://github.com/)"
+    "$(run pyt /usr/bin/python -c "$PY_THREAD" https://github.com/)"
   check "ruby_thread: Net::HTTP in a Ruby thread" "$(rb_want 0 1)" \
-    "$(run rbt ruby -rnet/https -e "$RB_THREAD" github.com 443)"
+    "$(run rbt /usr/bin/ruby -rnet/https -e "$RB_THREAD" github.com 443)"
   rb_why rbt
-  echo "== installed: their certificate checks, as stock =="
+  echo "== signed consumers: certificate checks, as stock =="
   # Ruby's VERIFY_PEER verifies, stock and bridged alike, against the caller's CA file; and refuses
   # what stock refuses. Fixtures stock 0.9.8 reaches (TLS 1.0 - 1.3).
   check "ruby_verify_valid: 8441 under ca.pem, as stock" "$(rb_stock_want 0)" \
-    "$(istock rv1 ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8441 "$FIXTURES/ca.pem")"
+    "$(istock rv1 /usr/bin/ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8441 "$FIXTURES/ca.pem")"
   rb_why rv1
   check "ruby_verify_expired: 8442 refused, as stock" "$(rb_stock_want 1)" \
-    "$(istock rv2 ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8442 "$FIXTURES/ca.pem")"
+    "$(istock rv2 /usr/bin/ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8442 "$FIXTURES/ca.pem")"
   rb_why rv2
   check "ruby_verify_selfsigned: 8444 refused, as stock" "$(rb_stock_want 1)" \
-    "$(istock rv3 ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8444 "$FIXTURES/ca.pem")"
+    "$(istock rv3 /usr/bin/ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8444 "$FIXTURES/ca.pem")"
   rb_why rv3
   grep -qs 'certificate verify failed' "$CFG/rv3.err"
   check "ruby_verify_selfsigned: refused with certificate verify failed" "^0$" "$?"
   check "ruby_verify_wrong_ca: 8441 under ca2.pem refused, as stock" "$(rb_stock_want 1)" \
-    "$(istock rv4 ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8441 "$FIXTURES/ca2.pem")"
+    "$(istock rv4 /usr/bin/ruby -rnet/https -e "$RB_GET" "$FIXTURE_HOST" 8441 "$FIXTURES/ca2.pem")"
   rb_why rv4
   # Python's ssl with CERT_REQUIRED verifies; urllib2 verifies nothing, stock or bridged.
   check "python_verify_valid: CERT_REQUIRED, 8441 under ca.pem, as stock" "^exit=0/0 bridged=1 aside=0$" \
-    "$(istock pv1 python -c "$PY_VERIFY" "$FIXTURE_HOST" 8441 "$FIXTURES/ca.pem")"
+    "$(istock pv1 /usr/bin/python -c "$PY_VERIFY" "$FIXTURE_HOST" 8441 "$FIXTURES/ca.pem")"
   check "python_verify_selfsigned: CERT_REQUIRED, 8444 refused, as stock" "^exit=1/1 bridged=1 aside=0$" \
-    "$(istock pv2 python -c "$PY_VERIFY" "$FIXTURE_HOST" 8444 "$FIXTURES/ca.pem")"
+    "$(istock pv2 /usr/bin/python -c "$PY_VERIFY" "$FIXTURE_HOST" 8444 "$FIXTURES/ca.pem")"
   check "python_urllib2_noverify: 8444 read, as stock (urllib2 checks nothing)" "^exit=0/0 bridged=1 aside=0$" \
-    "$(istock pv3 python -c "$PY_GET" "$FH:8444/")"
+    "$(istock pv3 /usr/bin/python -c "$PY_GET" "$FH:8444/")"
   check "python_eof: ssl.wrap_socket read to the server's close_notify, 8465, as stock" "^exit=0/0 bridged=1 aside=0$" \
-    "$(istock pe1 python -c "$PY_EOF" "$FIXTURE_HOST" 8465 /hello.txt)"
+    "$(istock pe1 /usr/bin/python -c "$PY_EOF" "$FIXTURE_HOST" 8465 /hello.txt)"
   check "python_urllib2_eof: urllib2 read() to the close_notify, no Content-Length, as stock" "^exit=0/0 bridged=1 aside=0$" \
-    "$(istock pe2 python -c "$PY_URLEOF" "$FH:8465/hello.txt")"
-  case "$OSV" in 10.[678]*)
+    "$(istock pe2 /usr/bin/python -c "$PY_URLEOF" "$FH:8465/hello.txt")"
+  if [ "$MODE" = installed ]; then case "$OSV" in 10.[678]*)
     echo "== installed: curl, through libssl's load command and Security's =="
     check "curl_github: installed" "^exit=0 .* bridged=1 aside=0$" "$(run gh "${CURL[@]}" -f -o /dev/null https://github.com/)" ;;
-  esac
+  esac; fi
+  if [ "$MODE" = installed ]; then
   rm -rf "$CFG"; echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]; exit
+  fi
 fi
 if [ "$MODE" = uninstalled ]; then
   echo "== uninstalled: libssl.0.9.8 as it was =="
@@ -313,7 +375,7 @@ if [ "$MODE" = uninstalled ]; then
     check "cache: $(basename "$m") holds libssl.0.9.8 again" "^[1-9]$" "$(grep -c -x -F "$LIBSSL" "$m")"
   done
   setup
-  check "python_https: refused again, as stock" "^exit=1 .* bridged=0 aside=0$" "$(run py python -c "$PY_GET" https://github.com/)"
+  check "python_https: refused again, as stock" "^exit=1 .* bridged=0 aside=0$" "$(run py /usr/bin/python -c "$PY_GET" https://github.com/)"
   rm -rf "$CFG"; echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]; exit
 fi
 
@@ -430,10 +492,10 @@ check "close_unwritable: a close_notify the socket will not take, as stock" \
 # one was received; otherwise it raises. urllib2 reads a response without a Content-Length that way.
 check "python_eof: ssl.wrap_socket read to the server's close_notify, 8465, as stock" \
   "^exit=0/0 bridged=1 aside=0 same / [1-9][0-9]* // [1-9][0-9]*$" \
-  "$(out_stock pye python -c "$PY_EOF" "$FIXTURE_HOST" 8465 /hello.txt)"
+  "$(out_stock pye /usr/bin/python -c "$PY_EOF" "$FIXTURE_HOST" 8465 /hello.txt)"
 check "python_urllib2_eof: urllib2 read() with no Content-Length, 8465, as stock" \
   "^exit=0/0 bridged=1 aside=0 same / [1-9][0-9]* // [1-9][0-9]*$" \
-  "$(out_stock pyu python -c "$PY_URLEOF" "$FH:8465/hello.txt")"
+  "$(out_stock pyu /usr/bin/python -c "$PY_URLEOF" "$FH:8465/hello.txt")"
 # And a handshake that failed, as stock: SSL_get_shutdown says what 0.9.8's would have said then
 # (every failed case compares it too: the probe prints it after its "failed: verify:" line). 8466
 # answers every ClientHello with a fatal alert, which an SSLv23 client of 0.9.8 reads without
@@ -452,7 +514,7 @@ check "failed_shutdown_refused: 8442 refused by the caller's check, as stock" \
 # A message callback (curl -v and --trace set one) watches 0.9.8's own records, and a bridged
 # connection has none: it is never called, and the connection still bridges, so turning on a
 # trace does not change what is traced.
-setup disable-openssl098; run mcb.stock "$P" -M -k "$FH:8441/" >/dev/null; ms=$(grep '^msgcb:' "$CFG/mcb.stock"); setup
+setup_stock; run mcb.stock "$P" -M -k "$FH:8441/" >/dev/null; ms=$(grep '^msgcb:' "$CFG/mcb.stock"); setup
 check "msg_callback: still bridged; never called (stock calls it)" "^exit=0 .* bridged=1 aside=0 / msgcb: 0 // stock msgcb: [1-9][0-9]*$" \
   "$(run mcb "$P" -M -k "$FH:8441/") / $(grep '^msgcb:' "$CFG/mcb") // stock $ms"
 # An error left on 0.9.8's queue by an earlier failure (a PEM read) must not turn a non-blocking
@@ -514,20 +576,28 @@ check "refuse_wrong_ca: 8441 with only ca2 as the CA file, as stock" \
   "^exit=1/1 bridged=1 aside=0 same / .*failed: verify: 20 " "$(as_stock pcx "$P" -C "$FIXTURES/ca2.pem" "$FH:8441/")"
 check "insecure_k: -k to 8444 completes, its result still reported, as stock" \
   "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 .*verify: 20 " "$(as_stock pck "$P" -k -v -C "$CA" "$FH:8444/")"
-# badssl.com, which stock 0.9.8 still reaches: a certificate that is self-signed by 0.9.8's own
-# rules (18), and a chain that carries an untrusted root of its own (19).
-check "badssl_self-signed: -k, X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT, as stock" \
+# Deterministic local equivalents of the former public badssl cases: a root-style self-signed
+# server (18), a chain carrying its untrusted root (19), and an expired leaf without its root (20).
+LOCAL_TLS_PROBE="$FACADE_ROOTS_DIR/bin/ssl098socketprobe"
+ROOT_SERVER=(env AQ_TEST_TLS_SERVER="$FACADE_ROOTS_DIR/bin/openssl35-socket-server"
+  AQ_TEST_TLS_CERT="$FACADE_ROOTS_DIR/work/selfsigned18.pem"
+  AQ_TEST_TLS_KEY="$FACADE_ROOTS_DIR/work/selfsigned18-key.pem")
+DIRECT_CHAIN="$STATE_ROOT/direct-untrusted-chain.pem"
+/bin/cat "$FIXTURES/direct2.pem" "$FIXTURES/ca2.pem" > "$DIRECT_CHAIN"
+DIRECT_SERVER=(env AQ_TEST_TLS_SERVER="$FACADE_ROOTS_DIR/bin/openssl35-socket-server"
+  AQ_TEST_TLS_CERT="$DIRECT_CHAIN" AQ_TEST_TLS_KEY="$FIXTURES/direct2-key.pem")
+check "local_self-signed: -k, X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT, as stock" \
   "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=18 chain=1 .*verify: 18 " \
-  "$(as_stock pbs "$P" -k -v https://self-signed.badssl.com/)"
-check "badssl_untrusted-root: -k, X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN, as stock" \
+  "$(as_stock pbs "${ROOT_SERVER[@]}" "$LOCAL_TLS_PROBE" -k -v https://127.0.0.1/)"
+check "local_untrusted-root: -k, X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN, as stock" \
   "^exit=0/0 bridged=1 aside=0 same / cb: depth=1 ok=0 err=19 chain=2 .*verify: 19 " \
-  "$(as_stock pbu "$P" -k -v https://untrusted-root.badssl.com/)"
-# Its root is not sent, so 0.9.8 stops at 20, and the agent refuses an expired chain.
-check "badssl_expired: refused, as stock" "^exit=1/1 bridged=1 aside=0 same / failed: verify: 20 " \
-  "$(as_stock pbe "$P" https://expired.badssl.com/)"
+  "$(as_stock pbu "${DIRECT_SERVER[@]}" "$LOCAL_TLS_PROBE" -k -v -C "$CA" https://127.0.0.1/)"
+# Its root is not supplied to the caller, so 0.9.8 stops at 20 before considering expiry.
+check "local_expired_untrusted: refused, as stock" "^exit=1/1 bridged=1 aside=0 same / failed: verify: 20 " \
+  "$(as_stock pbe "$P" "$FH:8442/")"
 setup
-check "badssl_wrong_host: no name check in 0.9.8, the probe checks none either" "^exit=0 .* bridged=1 aside=0 / verify: 0 ok$" \
-  "$(run pbw "$P" https://wrong.host.badssl.com/) / $(grep '^verify:' "$CFG/pbw")"
+check "local_wrong_host: no name check in 0.9.8, the probe checks none either" "^exit=0 .* bridged=1 aside=0 / verify: 0 ok$" \
+  "$(run pbw "$P" -C "$CA" "$FH:8443/") / $(grep '^verify:' "$CFG/pbw")"
 # A callback that says no at depth 0 fails the handshake, whatever the chain; 0.9.8 leaves the
 # result at X509_V_OK, since nothing was wrong with the certificate.
 check "callback_reject: -V, depth 0 refused by the callback, as stock" \
@@ -545,9 +615,9 @@ check "override_expired: -O, 8442: 10 let through, refused on its ok=1 call, as 
 check "override_selfsigned: -O, 8444: 20 let through, then 21, as stock" \
   "^exit=1/1 bridged=1 aside=0 same / cb: depth=0 ok=0 err=20 chain=1 .*cb: depth=0 ok=0 err=21 chain=1 .*failed: verify: 21 " \
   "$(as_stock pos "$P" -O -C "$CA" "$FH:8444/")"
-check "override_badssl_self-signed: -k -O, 18 let through, then its ok=1 call, as stock" \
+check "override_local_self-signed: -k -O, 18 let through, then its ok=1 call, as stock" \
   "^exit=0/0 bridged=1 aside=0 same / cb: depth=0 ok=0 err=18 .*cb: depth=0 ok=1 err=18 .*verify: 18 " \
-  "$(as_stock pob "$P" -k -O https://self-signed.badssl.com/)"
+  "$(as_stock pob "${ROOT_SERVER[@]}" "$LOCAL_TLS_PROBE" -k -O https://127.0.0.1/)"
 # A root the caller's store holds ends the check, trusted for SSL servers or not: the keychain is
 # never asked about it.
 check "store_root_rejected: ca.pem rejecting serverAuth (TRUSTED CERTIFICATE), 8441, as stock" \
@@ -621,6 +691,14 @@ check "store_root_expired: an expired ca.pem in the CA file, 8441, as stock" \
 # What the bridge cannot carry as stock would, it leaves to 0.9.8 before the first byte.
 check "aside_appverify: SSL_CTX_set_cert_verify_callback, left to 0.9.8" "^exit=0/0 bridged=0 aside=1 same" \
   "$(as_stock paa "$P" -A -C "$CA" "$FH:8441/")"
+HELLO_CAPTURE=(env AQ_TEST_TLS_SERVER="$FACADE_ROOTS_DIR/bin/clienthello-capture")
+setup
+check "aside_before_bytes: application verify sends only Apple's ClientHello" \
+  "^exit=1 .* bridged=0 aside=1 / apple=1 modern=0$" \
+  "$(run pah "${HELLO_CAPTURE[@]}" "$LOCAL_TLS_PROBE" -A -C "$CA" https://127.0.0.1/) / apple=$(grep -c 'clienthello: apple' "$CFG/pah.err") modern=$(grep -c 'clienthello: modern' "$CFG/pah.err")"
+check "modern_failure_no_fallback: no Apple ClientHello follows the modern failure" \
+  "^exit=1 .* bridged=1 aside=0 / modern=1 apple=0$" \
+  "$(run pmh "${HELLO_CAPTURE[@]}" "$LOCAL_TLS_PROBE" -k https://127.0.0.1/) / modern=$(grep -c 'clienthello: modern' "$CFG/pmh.err") apple=$(grep -c 'clienthello: apple' "$CFG/pmh.err")"
 check "aside_crlcheck: X509_V_FLAG_CRL_CHECK on the store, left to 0.9.8" "^exit=1/1 bridged=0 aside=1 same" \
   "$(as_stock pax "$P" -X -C "$CA" "$FH:8441/")"
 check "aside_crlcheck_all: X509_V_FLAG_CRL_CHECK with CRL_CHECK_ALL on the store, left to 0.9.8" "^exit=1/1 bridged=0 aside=1 same" \
@@ -732,6 +810,7 @@ esac
 # guest has it, only if it is not trusted already. The intermediate is put in the System keychain
 # for these cases alone (sudo -n), and ca2 too where it was not trusted, and both are taken out
 # again; the agent is stopped after each change, since it reads the keychain once, as it starts.
+if [ "$MODE" != facade-roots ]; then
 case "$OSV" in 10.6*|10.9*)
   KC=/Library/Keychains/System.keychain
   KCI=$(openssl x509 -in "$FIXTURES/ca2-int.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
@@ -916,6 +995,37 @@ case "$OSV" in 10.6*|10.9*)
   fi
   trap - HUP INT TERM ;;
 esac
+else
+  # This test-only shim can isolate the engine's in-process SecTrust object. Apple's stock 0.9.8
+  # asks its out-of-process Trust Evaluation Agent instead, so a per-process inserted library
+  # cannot change stock's anchors. Assert that boundary explicitly: stock remains refused, the
+  # facade accepts only through the injected anchor/intermediate, and both refuse without the
+  # intermediate. Installed mode above separately compares stock and facade through the real
+  # system keychain transaction.
+  ISO_ANCHOR="$STATE_ROOT/ca2.der"
+  ISO_INTERMEDIATE="$STATE_ROOT/ca2-int.der"
+  ISO_SHIM="$FACADE_ROOTS_DIR/bin/openssl098-trust-shim.dylib"
+  /usr/bin/openssl x509 -in "$FIXTURES/ca2.pem" -outform DER -out "$ISO_ANCHOR"
+  /usr/bin/openssl x509 -in "$FIXTURES/ca2-int.pem" -outform DER -out "$ISO_INTERMEDIATE"
+  ISO_TRUST=(env DYLD_INSERT_LIBRARIES="$ISO_SHIM"
+    AQ_SSL098_TEST_ANCHOR_DER="$ISO_ANCHOR" AQ_SSL098_TEST_INTERMEDIATE_DER="$ISO_INTERMEDIATE")
+  for d in 1 0; do
+    kl=$(as_stock kl$d "${ISO_TRUST[@]}" "$P" -v -D $d -C "$CA" "$FH:8448/")
+    check "tea_built_longer: isolated -D $d reaches only the facade's in-process trust" \
+      "^exit=1/0 bridged=1 aside=0 DIFF / .*verify: 20 .* // .*verify: 0 ok$" "$kl"
+    check "tea_built_longer: isolated -D $d builds a chain longer than depth + 1" "^built=3$" \
+      "$(grep -o 'openssl098: keychain trust .* built=[0-9]*' "$CFG/kl$d.log" | sed 's/.* //')"
+    check "tea_built_longer: isolated -D $d inputs reach only the facade engine" "^stock=0 facade=1$" \
+      "stock=$(grep -c 'trust-shim: isolated anchors-only=1 intermediate=1' "$CFG/kl$d.stock.err") facade=$(grep -c 'trust-shim: isolated anchors-only=1 intermediate=1' "$CFG/kl$d.err")"
+  done
+  ISO_ROOT_ONLY=(env DYLD_INSERT_LIBRARIES="$ISO_SHIM"
+    AQ_SSL098_TEST_ANCHOR_DER="$ISO_ANCHOR")
+  check "tea_built_longer: -D 1 refuses again without the isolated intermediate, as stock" \
+    "^exit=1/1 bridged=1 aside=0 same / cb: depth=1 ok=0 err=20 chain=2 .*failed: verify: 20 " \
+    "$(as_stock kd1b "${ISO_ROOT_ONLY[@]}" "$P" -v -D 1 -C "$CA" "$FH:8448/")"
+  check "tea_built_longer: root-only shim reaches only the facade engine" "^stock=0 facade=1$" \
+    "stock=$(grep -c 'trust-shim: isolated anchors-only=1 intermediate=0' "$CFG/kd1b.stock.err") facade=$(grep -c 'trust-shim: isolated anchors-only=1 intermediate=0' "$CFG/kd1b.err")"
+fi
 setup
 
 echo "== sessions, what is reported, threads =="
@@ -970,7 +1080,7 @@ check "threads_shared_ctx: 8 threads x 50, one SSL_CTX, github.com${cf:+ (CoreFo
   "^exit=0 .* bridged=400 aside=0 / ok: 400/400$" \
   "$(run th "$P" $cf -j 8 -r 50 https://github.com/) / $(grep '^ok:' "$CFG/th")"
 case "$OSV" in 10.[678]*)
-  setup disable-openssl098; r=$(run th0.stock "$P" -j 8 -r 50 https://github.com/); r="${r%% *} $(grep '^ok:' "$CFG/th0.stock")"
+  setup_stock; r=$(run th0.stock "$P" -j 8 -r 50 https://github.com/); r="${r%% *} $(grep '^ok:' "$CFG/th0.stock")"
   setup
   check "threads_no_cf: the same without CoreFoundation, left to 0.9.8, as stock" \
     "^exit=1 .* bridged=0 aside=400 / ok: 0/400 // stock exit=1 ok: 0/400$" \
@@ -1007,14 +1117,22 @@ cc insecure_k_8442 0 "${CURL[@]}" -o /dev/null -k "$FH:8442/"
 cc insecure_k_8443 0 "${CURL[@]}" -o /dev/null -k "$FH:8443/"
 cc insecure_k_8444 0 "${CURL[@]}" -o /dev/null -k "$FH:8444/"
 cc insecure_k_8445 0 "${CURL[@]}" -o /dev/null -k "$FH:8445/"
-cc badssl_expired 60 "${CURL[@]}" -o /dev/null https://expired.badssl.com/
-cc badssl_self-signed 60 "${CURL[@]}" -o /dev/null https://self-signed.badssl.com/
-cc badssl_untrusted-root 60 "${CURL[@]}" -o /dev/null https://untrusted-root.badssl.com/
-cc badssl_expired_k 0 "${CURL[@]}" -o /dev/null -k https://expired.badssl.com/
-# Stock with Modern Roots: 0 (curl 7.19.7's own name check lets *.badssl.com match two labels);
-# without them, 60 (no root). The bridge answers as stock with the same keychain does.
-check "curl badssl_wrong_host: as stock with the same keychain (0)" "^exit=0 .* bridged=1 aside=0$" \
-  "$(run c_bwh "${CURL[@]}" -o /dev/null https://wrong.host.badssl.com/)"
+cc local_expired 60 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8442/"
+cc local_self-signed 60 "${CURL[@]}" -o /dev/null "$FH:8444/"
+cc local_untrusted-root 60 "${CURL[@]}" -o /dev/null --cacert "$CA" "$FH:8450/"
+cc local_expired_k 0 "${CURL[@]}" -o /dev/null -k "$FH:8442/"
+WILDCARD_PROXY=(env DYLD_INSERT_LIBRARIES="$FACADE_ROOTS_DIR/bin/proxy-connect.dylib"
+  AQ_TEST_HTTPS_PROXY_SERVER="$FACADE_ROOTS_DIR/bin/openssl35-proxy-server"
+  AQ_TEST_TLS_CERT="$FACADE_ROOTS_DIR/work/wildcard.pem"
+  AQ_TEST_TLS_KEY="$FACADE_ROOTS_DIR/work/wildcard-key.pem")
+# curl 7.19.7 accepts *.fixture.invalid for wrong.host.fixture.invalid, preserving the historical
+# two-label wildcard case. The local CONNECT route
+# avoids DNS and keeps the exact name check in curl itself.
+check "curl local_wrong_host: historical two-label wildcard acceptance (0)" \
+  "^exit=0 .* bridged=1 aside=0$" \
+  "$(run c_bwh "${WILDCARD_PROXY[@]}" "${CURL[@]}" --proxy http://127.0.0.1:9 \
+    -o /dev/null --cacert "$FACADE_ROOTS_DIR/work/selfsigned18.pem" \
+    https://wrong.host.fixture.invalid/)"
 # Stock never reaches github.com (35, TLS 1.0); bridged, a CA file of its own adds to the keychain
 # unless TEA is off, as stock's cacert_example_com pair shows for a host it does reach.
 check "curl cacert_github: keychain anchor, unrelated CA file (0)" "^exit=0 .* bridged=1 aside=0$" \
@@ -1068,6 +1186,7 @@ check "step_aside_clientcert: 8449 requiring one, as stock (0)" "^exit=0 .* brid
 ;; esac
 
 rm -rf "$CFG"
+CFG=""
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
