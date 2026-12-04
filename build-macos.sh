@@ -288,6 +288,8 @@ lipo -create "${facade_slices[@]}" -output "$ST/libssl.0.9.8.facade-intel.dylib"
 lipo -create "${rewrite_id_slices[@]}" -output "$ST/aquatransport-macho-rewrite-id"
 chmod 755 "$ST/aquatransport-macho-rewrite-id"
 cp "$DIR/src/mac/openssl098-supported-builds.tsv" "$ST/"
+cp "$DIR/tools/openssl098-macho.py" "$ST/"
+chmod 755 "$ST/openssl098-macho.py"
 lipo -create "$OBJDIR/aquatransport-anisette-x86_64" "$OBJDIR/aquatransport-anisette-i386" -output "$ST/aquatransport-anisette"
 cp "$DIR/src/mac/org.aquatransport.anisette.plist" "$ST/"
 lipo -create "$OBJDIR/aquatransport_safari-x86_64.dylib" "$OBJDIR/aquatransport_safari-i386.dylib" -output "$ST/aquatransport_safari.dylib"
@@ -414,9 +416,8 @@ otool -arch x86_64 -ov "$ST/aquatransport_maps.dylib" | grep -q 'OBJC_IMAGE_SUPP
 echo "    Maps: GC-compatible, deployment target 10.9"
 
 helper="$ST/aquatransport-macho-rewrite-id"
-helper_archs=$(lipo -info "$helper" | sed 's/.* are: //' | tr ' ' '\n' | sort | xargs)
-[ "$helper_archs" = "i386 x86_64" ] || {
-  echo "FATAL: Mach-O helper architectures are '$helper_archs', expected 'i386 x86_64'"
+/usr/bin/python "$ST/openssl098-macho.py" validate-helper "$helper" || {
+  echo "FATAL: Mach-O helper is not the expected ordered Intel executable"
   exit 1
 }
 for a in "${ARCHS[@]}"; do

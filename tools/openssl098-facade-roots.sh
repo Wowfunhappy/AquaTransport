@@ -88,13 +88,13 @@ MANIFEST="$STAGE/openssl098-supported-builds.tsv"
 product_version=$(/usr/bin/sw_vers -productVersion)
 product_build=$(/usr/bin/sw_vers -buildVersion)
 manifest_count=$(/usr/bin/awk -F '\t' -v version="$product_version" -v build="$product_build" '
-  !/^#/ && NF && $1 == "openssl098-v1" && $2 == version && $3 == build { count++ }
+  !/^#/ && NF && $1 == "openssl098-v2" && $2 == version && $3 == build { count++ }
   END { print count + 0 }
 ' "$MANIFEST")
 [ "$manifest_count" = 1 ] ||
   fail "manifest has $manifest_count records for $product_version/$product_build"
 expected_sha=$(/usr/bin/awk -F '\t' -v version="$product_version" -v build="$product_build" '
-  !/^#/ && NF && $1 == "openssl098-v1" && $2 == version && $3 == build && NF == 13 { print $4 }
+  !/^#/ && NF && $1 == "openssl098-v2" && $2 == version && $3 == build && NF == 9 { print $4 }
 ' "$MANIFEST")
 [ -n "$expected_sha" ] || fail "supported manifest record is malformed"
 actual_sha=$(/usr/bin/shasum -a 256 "$PRISTINE" | /usr/bin/awk '{print $1}')

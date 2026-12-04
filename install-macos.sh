@@ -7,6 +7,7 @@
 # Installs AquaTransport on Mac OS X 10.6 - 10.9.
 #
 #   sudo ./install-macos.sh install
+#   sudo ./install-macos.sh restore-openssl098
 #   Remove using packaging/DMG Image/Uninstall.command
 #
 # Security.framework is given a weak load command naming the library, so every process that
@@ -14,8 +15,9 @@
 # exports SSLHandshake and the rest, so those are exactly the processes that could use Secure
 # Transport. The optional Mavericks AirDrop adapter uses a socket-activated radio helper.
 #
-# /usr/lib/libssl.0.9.8.dylib gets the same load command, for Apple's OpenSSL 0.9.8 clients
-# that never load Security (Python, Ruby), and the same hard-linked .original beside it.
+# Apple's OpenSSL 0.9.8 clients that never load Security (Python, Ruby) use a transactional
+# compatibility facade at /usr/lib/libssl.0.9.8.dylib. Its signed Apple original and explicitly
+# unsigned delegate are validated and managed by tools/install-openssl098-component.sh.
 #
 # The flip side is that a library which crashes in its constructor takes down everything that
 # loads Security, loginwindow included. If that happens, boot from another volume or into
@@ -35,21 +37,49 @@ DYLIB="$LIBDIR/aquatransport.dylib"
 ENGINE="$LIBDIR/aquatransport_engine.dylib"
 SEC="${AQ_SECURITY_PATH:-/System/Library/Frameworks/Security.framework/Versions/A/Security}"
 BACKUP="$SEC.original"
-LIBSSL="${AQ_LIBSSL_PATH:-/usr/lib/libssl.0.9.8.dylib}"
 INSERT="${AQ_INSERT_DYLIB:-$DIR/packaging/insert_dylib}"
+OPENSSL098_INSTALLER="$DIR/tools/install-openssl098-component.sh"
+OPENSSL098_MANIFEST="$LIBDIR/openssl098-supported-builds.tsv"
+OPENSSL098_CACHE=/usr/bin/update_dyld_shared_cache
+# packaging/postinstall.sh still owns the Security.framework development patch. Its historical
+# libssl branch receives this deliberately nonexistent build-state path so it cannot race the
+# component transaction or create the retired load-command patch.
+POSTINSTALL_LIBSSL_SENTINEL="$DIR/build/.postinstall-libssl-disabled"
 
-case "${1:-}" in install) ;; *) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;; esac
-[ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+case "${1:-}" in
+  install) MODE=install ;;
+  restore-openssl098) MODE=restore ;;
+  *) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
+[ "$EUID" = 0 ] || { echo "run with sudo"; exit 1; }
+
+if [ "$MODE" = restore ]; then
+  [ -x "$OPENSSL098_INSTALLER" ] || { echo "missing component installer: $OPENSSL098_INSTALLER"; exit 1; }
+  [ -x "$OPENSSL098_CACHE" ] || { echo "missing shared-cache command: $OPENSSL098_CACHE"; exit 1; }
+  RESTORE_PAYLOAD="$LIBDIR"
+  for component in libssl.0.9.8.facade-intel.dylib aquatransport-macho-rewrite-id \
+    openssl098-macho.py \
+    openssl098-supported-builds.tsv; do
+    if [ ! -f "$RESTORE_PAYLOAD/$component" ]; then RESTORE_PAYLOAD="$SRC"; break; fi
+  done
+  "$OPENSSL098_INSTALLER" restore --root / --payload "$RESTORE_PAYLOAD" \
+    --manifest "$RESTORE_PAYLOAD/openssl098-supported-builds.tsv" \
+    --cache-command "$OPENSSL098_CACHE"
+  exit 0
+fi
+
+[ ! -e "$POSTINSTALL_LIBSSL_SENTINEL" ] || {
+  echo "development postinstall sentinel unexpectedly exists: $POSTINSTALL_LIBSSL_SENTINEL"
+  exit 1
+}
+[ -x "$OPENSSL098_INSTALLER" ] || { echo "missing component installer: $OPENSSL098_INSTALLER"; exit 1; }
+[ -x "$OPENSSL098_CACHE" ] || { echo "missing shared-cache command: $OPENSSL098_CACHE"; exit 1; }
 
 if [ -e "$BACKUP" ]; then
   # Updating the payload needs no further framework patch. Refuse an inconsistent
   # backup/patch pair before changing anything, retaining the recovery original.
   LC_ALL=C grep -q -a -F "$DYLIB" "$SEC" ||
     { echo "Security backup exists but the AquaTransport load command is missing"; exit 1; }
-fi
-if [ -e "$LIBSSL.original" ]; then
-  LC_ALL=C grep -q -a -F "$DYLIB" "$LIBSSL" ||
-    { echo "libssl backup exists but the AquaTransport load command is missing"; exit 1; }
 fi
 # Require the complete payload before replacing any library. Package installations
 # can supply it in LIBDIR instead of the build stage.
@@ -59,6 +89,12 @@ for lib in aquatransport_maps.dylib aquatransport_gsa.dylib aquatransport_safari
 done
 [ -f "$SRC/aquatransport-anisette" ] || [ -f "$LIBDIR/aquatransport-anisette" ] ||
   { echo "missing local Anisette service -- run ./build-macos.sh first"; exit 1; }
+for component in libssl.0.9.8.facade-intel.dylib aquatransport-macho-rewrite-id \
+  openssl098-macho.py \
+  openssl098-supported-builds.tsv; do
+  [ -f "$SRC/$component" ] ||
+    { echo "missing staged $component -- run ./build-macos.sh first"; exit 1; }
+done
 
 # A package install has already put the library in place; a build in this tree supersedes it,
 # by rename rather than in-place write, so a load in progress never sees a partial file.
@@ -74,6 +110,17 @@ for lib in aquatransport_maps.dylib aquatransport_gsa.dylib aquatransport_safari
 done
 [ -f "$DYLIB" ] || { echo "no library at $DYLIB -- run ./build-macos.sh first"; exit 1; }
 [ -f "$ENGINE" ] || { echo "no engine at $ENGINE -- run ./build-macos.sh first"; exit 1; }
+for component in libssl.0.9.8.facade-intel.dylib openssl098-supported-builds.tsv; do
+  cp "$SRC/$component" "$LIBDIR/$component.new"
+  chown root:wheel "$LIBDIR/$component.new"; chmod 0644 "$LIBDIR/$component.new"
+  mv -f "$LIBDIR/$component.new" "$LIBDIR/$component"
+done
+for component in aquatransport-macho-rewrite-id openssl098-macho.py; do
+  cp "$SRC/$component" "$LIBDIR/$component.new"
+  chown root:wheel "$LIBDIR/$component.new"
+  chmod 0755 "$LIBDIR/$component.new"
+  mv -f "$LIBDIR/$component.new" "$LIBDIR/$component"
+done
 if [ -f "$SRC/aquatransport-anisette" ]; then
   install -o root -g wheel -m 755 "$SRC/aquatransport-anisette" "$LIBDIR/aquatransport-anisette.new"
   mv -f "$LIBDIR/aquatransport-anisette.new" "$LIBDIR/aquatransport-anisette"
@@ -136,7 +183,10 @@ if [ -f "$SRC/aquatransport-bootstrap" ]; then
   install -o root -g wheel -m 755 "$SRC/aquatransport-bootstrap" "$LIBDIR/"
   install -o root -g wheel -m 644 "$DIR/build/stage/Library/LaunchDaemons/org.aquatransport.bootstrap.plist" /Library/LaunchDaemons/
 fi
-AQ_SECURITY_PATH="$SEC" AQ_LIBSSL_PATH="$LIBSSL" AQ_INSERT_DYLIB="$INSERT" bash "$DIR/packaging/postinstall.sh"
+"$OPENSSL098_INSTALLER" install --root / --payload "$LIBDIR" \
+  --manifest "$OPENSSL098_MANIFEST" --cache-command "$OPENSSL098_CACHE"
+AQ_SECURITY_PATH="$SEC" AQ_LIBSSL_PATH="$POSTINSTALL_LIBSSL_SENTINEL" \
+  AQ_INSERT_DYLIB="$INSERT" bash "$DIR/packaging/postinstall.sh"
 
 # Safari's worker runs in the signed-in user's session. Setup creates its
 # private state under that user's Library directory.
