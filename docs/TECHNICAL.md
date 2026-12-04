@@ -1219,7 +1219,11 @@ security update or OS release.
 Installation prepares the unsigned delegate and composed façade on the target filesystem before
 publishing either. `/usr/lib/libssl.0.9.8.dylib.original` remains the byte-perfect signed recovery
 source; `/usr/share/aquatransport/openssl098-component.state` records the complete managed
-identities. Before canonical replacement, `.openssl098-cache-pending` records an fsynced v2
+identities. Before the development installer writes any target file, it runs the component's
+read-only preflight against the staged manifest and current canonical/recovery tuple. A build
+absent from the manifest skips only this optional component and continues base/Security install;
+a manifest-supported build with an unrecognized tuple aborts the whole development install before
+its first system write. Before canonical replacement, `.openssl098-cache-pending` records an fsynced v2
 journal containing the exact starting and proposed canonical/delegate/state tuples. Atomic
 renames and durability barriers make every interruption recoverable. A cache failure restores
 the signed pristine canonical and retries the cache; if that retry also fails, the validated

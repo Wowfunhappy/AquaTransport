@@ -9,14 +9,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 
 fail() { echo "openssl098 component: $*" >&2; exit 1; }
 usage() {
-  echo "usage: $0 install|restore --root ROOT --payload DIR --manifest FILE --cache-command PATH" >&2
+  echo "usage: $0 preflight|install|restore --root ROOT --payload DIR --manifest FILE --cache-command PATH" >&2
   exit 2
 }
 
 [ "$#" -ge 1 ] || usage
 ACTION="$1"
 shift
-case "$ACTION" in install|restore) ;; *) usage ;; esac
+case "$ACTION" in preflight|install|restore) ;; *) usage ;; esac
 ROOT= PAYLOAD= MANIFEST= CACHE_COMMAND=
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || usage
@@ -62,10 +62,7 @@ validate_absolute_file "$CACHE_COMMAND" cache-command
 FACADE_PAYLOAD="$PAYLOAD/libssl.0.9.8.facade-intel.dylib"
 HELPER_PAYLOAD="$PAYLOAD/aquatransport-macho-rewrite-id"
 MACHO_TOOL="$PAYLOAD/openssl098-macho.py"
-validate_absolute_file "$FACADE_PAYLOAD" facade-payload
-validate_absolute_file "$HELPER_PAYLOAD" rewrite-helper
 validate_absolute_file "$MACHO_TOOL" Mach-O-tool
-[ -x "$HELPER_PAYLOAD" ] || fail "rewrite helper is not executable"
 
 root_path() {
   if [ "$ROOT" = / ]; then printf '/%s\n' "$1"; else printf '%s/%s\n' "$ROOT" "$1"; fi
@@ -102,8 +99,15 @@ DELEGATE="$LIBDIR/libssl.0.9.8.apple"
 STATE="$AQDIR/openssl098-component.state"
 PENDING="$AQDIR/.openssl098-cache-pending"
 
-[ -d "$LIBDIR" ] && [ -d "$AQDIR" ] || fail "target lib/state directories are missing"
-[ "$(/usr/bin/stat -f '%d' "$LIBDIR")" = "$(/usr/bin/stat -f '%d' "$AQDIR")" ] ||
+[ -d "$LIBDIR" ] || fail "target lib directory is missing"
+if [ -d "$AQDIR" ]; then
+  AQ_DEVICE_PATH=$AQDIR
+elif [ "$ACTION" = preflight ] && [ ! -e "$AQDIR" ] && [ -d "$(dirname "$AQDIR")" ]; then
+  AQ_DEVICE_PATH=$(dirname "$AQDIR")
+else
+  fail "target state directory is missing"
+fi
+[ "$(/usr/bin/stat -f '%d' "$LIBDIR")" = "$(/usr/bin/stat -f '%d' "$AQ_DEVICE_PATH")" ] ||
   fail "libssl and AquaTransport state directories must share a filesystem"
 [ -f "$SYSTEM_VERSION" ] || fail "target SystemVersion.plist is missing"
 [ -f "$CANONICAL" ] && [ ! -L "$CANONICAL" ] || fail "canonical libssl is not a regular file"
@@ -116,6 +120,22 @@ PRODUCT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :ProductVersion' "$SYSTEM_V
   fail "cannot read target product version"
 PRODUCT_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$SYSTEM_VERSION" 2>/dev/null)" ||
   fail "cannot read target product build"
+SUPPORT_STATUS="$(/usr/bin/python "$MACHO_TOOL" support-status "$MANIFEST" \
+  "$PRODUCT_VERSION" "$PRODUCT_BUILD")" || fail "manifest is malformed"
+case "$SUPPORT_STATUS" in
+  supported) ;;
+  unsupported)
+    if [ "$ACTION" = preflight ]; then
+      echo unsupported
+      exit 0
+    fi
+    fail "manifest does not support $PRODUCT_VERSION/$PRODUCT_BUILD"
+    ;;
+  *) fail "manifest returned an invalid support status" ;;
+esac
+validate_absolute_file "$FACADE_PAYLOAD" facade-payload
+validate_absolute_file "$HELPER_PAYLOAD" rewrite-helper
+[ -x "$HELPER_PAYLOAD" ] || fail "rewrite helper is not executable"
 MANIFEST_RECORD="$(/usr/bin/python "$MACHO_TOOL" record "$MANIFEST" "$PRODUCT_VERSION" "$PRODUCT_BUILD")" ||
   fail "manifest is malformed or does not support $PRODUCT_VERSION/$PRODUCT_BUILD"
 tab="$(printf '\t')"
@@ -405,6 +425,12 @@ recover_pending() {
 }
 
 if [ -e "$PENDING" ]; then
+  if [ "$ACTION" = preflight ]; then
+    journal_load
+    journal_tuple_allowed || fail "cache-pending files do not match an enumerated transaction state"
+    echo supported
+    exit 0
+  fi
   recover_pending || exit 1
 fi
 
@@ -462,6 +488,11 @@ validate_production_metadata "$PENDING_MODE" "$MANAGED_UID" "$MANAGED_GID" pendi
 if [ "$ROOT" = / ]; then
   [ "$(mode_of "$CANONICAL")" = 755 ] && [ "$(uid_of "$CANONICAL")" = 0 ] &&
     [ "$(gid_of "$CANONICAL")" = 0 ] || fail "production canonical must be root:wheel mode 0755"
+fi
+
+if [ "$ACTION" = preflight ]; then
+  echo supported
+  exit 0
 fi
 
 publish_journal() {

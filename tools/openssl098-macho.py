@@ -296,6 +296,15 @@ def select_record(path, product, build):
     return selected[0]
 
 
+def support_status(path, product, build):
+    records = parse_manifest(path)
+    selected = [record for record in records
+                if record['product'] == product and record['build'] == build]
+    if len(selected) > 1:
+        raise Error('manifest has duplicate product build')
+    print('supported' if selected else 'unsupported')
+
+
 def validate_image(role, record, path):
     data, slices = parse_image(path)
     if role == 'pristine' and hashlib.sha256(data).hexdigest() != record['sha']:
@@ -412,6 +421,8 @@ def main(argv):
     if command == 'record' and len(argv) == 5:
         record = select_record(argv[2], argv[3], argv[4])
         print('\t'.join(record['fields']))
+    elif command == 'support-status' and len(argv) == 5:
+        support_status(argv[2], argv[3], argv[4])
     elif command == 'validate' and len(argv) == 7:
         record = select_record(argv[3], argv[4], argv[5])
         validate_image(argv[2], record, argv[6])
