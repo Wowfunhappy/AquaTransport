@@ -190,6 +190,23 @@ static void assign_symbol(void *destination, void *handle, const char *name,
 #define RESOLVE_ORIGINAL(name) \
     assign_symbol(&originals.name, delegate, #name, &complete)
 
+static int dispatch_complete(const AQOpenSSL098DispatchV1 *dispatch)
+{
+    return dispatch->SSL_connect && dispatch->SSL_do_handshake &&
+           dispatch->SSL_read && dispatch->SSL_peek && dispatch->SSL_write &&
+           dispatch->SSL_pending && dispatch->SSL_get_error &&
+           dispatch->SSL_want && dispatch->SSL_state &&
+           dispatch->SSL_shutdown && dispatch->SSL_get_shutdown &&
+           dispatch->SSL_set_shutdown && dispatch->SSL_free &&
+           dispatch->SSL_clear && dispatch->SSL_ctrl &&
+           dispatch->SSL_get_peer_certificate &&
+           dispatch->SSL_get_peer_cert_chain &&
+           dispatch->SSL_get_verify_result &&
+           dispatch->SSL_get_current_cipher && dispatch->SSL_get_version &&
+           dispatch->SSL_get1_session && dispatch->SSL_get_session &&
+           dispatch->SSL_set_session;
+}
+
 static void select_dispatch(void)
 {
     AQOpenSSL098DispatchV1 originals;
@@ -270,6 +287,11 @@ static void select_dispatch(void)
         report_selection("complete", "incompatible", "delegate", "table-incompatible");
         return;
     }
+    if (!dispatch_complete(&candidate)) {
+        delegate_selected = 1;
+        report_selection("complete", "incomplete", "delegate", "table-incomplete");
+        return;
+    }
 
     engine_dispatch = candidate;
     engine_compatible = 1;
@@ -279,8 +301,7 @@ static void select_dispatch(void)
 
 #define DISPATCH(name) \
     (pthread_once(&dispatch_once, select_dispatch), \
-     engine_compatible && engine_dispatch.name \
-         ? engine_dispatch.name : original_dispatch.name)
+     engine_compatible ? engine_dispatch.name : original_dispatch.name)
 
 AQ_EXPORT int SSL_connect(ssl098 *ssl)
 {

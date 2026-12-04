@@ -1178,11 +1178,13 @@ At the first call to any of the 23 façade symbols, `pthread_once` resolves a co
 dispatch table from the already mapped delegate and soft-loads
 `/usr/share/aquatransport/aquatransport_engine.dylib`. It requests ABI `0x09800001` from the
 single exported `AQOpenSSL098BridgeV1` entry, passing the exact dispatch-table size. The engine
-returns a table only when the ABI, table size, process eligibility and every Apple helper are
-compatible. Missing originals, a missing or incompatible engine, a rejected process or a short/
-wrong-version table selects whole-process Apple dispatch instead. The façade retains the engine
-handle and the selected tables for the life of the process: no unload, retry or hot switch can
-mix implementations after selection.
+returns a table only when the ABI, base-v1 table size, process eligibility and every Apple helper
+are compatible. The façade additionally requires every one of the 23 v1 replacement pointers to
+be non-null before selecting the engine. A larger append-only table remains compatible; a null
+member, missing original, missing or incompatible engine, rejected process, short table or
+wrong-version table selects whole-process Apple dispatch instead. Wrappers never fall back one
+member at a time. The façade retains the engine handle and selected table for the life of the
+process: no unload, retry or hot switch can mix implementations after selection.
 
 The delegate remains a two-level Mach-O image. Its internal calls to `SSL_read`, `SSL_write` and
 other Apple symbols remain inside the delegate rather than coming back through the façade. That

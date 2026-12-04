@@ -41,6 +41,21 @@ INCLUDES=(-I"$ROOT/src/mac")
     "$ROOT/tools/openssl098-facade-fixture-engine.c" \
     -Wl,-install_name,"$TEST/engine/incompatible.dylib" \
     -o "$TEST/engine/incompatible.dylib"
+"$CC" "${FLAGS[@]}" "${INCLUDES[@]}" -dynamiclib \
+    -DAQ_FIXTURE_NULL_MEMBER=1 \
+    "$ROOT/tools/openssl098-facade-fixture-engine.c" \
+    -Wl,-install_name,"$TEST/engine/null-member.dylib" \
+    -o "$TEST/engine/null-member.dylib"
+"$CC" "${FLAGS[@]}" "${INCLUDES[@]}" -dynamiclib \
+    -DAQ_FIXTURE_TRUNCATED=1 \
+    "$ROOT/tools/openssl098-facade-fixture-engine.c" \
+    -Wl,-install_name,"$TEST/engine/truncated.dylib" \
+    -o "$TEST/engine/truncated.dylib"
+"$CC" "${FLAGS[@]}" "${INCLUDES[@]}" -dynamiclib \
+    -DAQ_FIXTURE_OVERSIZED=1 \
+    "$ROOT/tools/openssl098-facade-fixture-engine.c" \
+    -Wl,-install_name,"$TEST/engine/oversized.dylib" \
+    -o "$TEST/engine/oversized.dylib"
 
 "$CC" "${FLAGS[@]}" "${INCLUDES[@]}" \
     "$ROOT/tools/openssl098-facade-fixture-client.c" "$FACADE" -o "$CLIENT"
@@ -65,6 +80,21 @@ for arch in i386 x86_64; do
     grep -q '^external=8 internal=8 passthrough=7 engine=1$' \
         "$TEST/output/$arch-incompatible.log"
 
+    cp "$TEST/engine/null-member.dylib" "$ENGINE"
+    /usr/bin/arch -"$arch" "$CLIENT" fallback 1 >"$TEST/output/$arch-null-member.log"
+    grep -q '^external=8 internal=8 passthrough=7 engine=1$' \
+        "$TEST/output/$arch-null-member.log"
+
+    cp "$TEST/engine/truncated.dylib" "$ENGINE"
+    /usr/bin/arch -"$arch" "$CLIENT" fallback 1 >"$TEST/output/$arch-truncated.log"
+    grep -q '^external=8 internal=8 passthrough=7 engine=1$' \
+        "$TEST/output/$arch-truncated.log"
+
+    cp "$TEST/engine/oversized.dylib" "$ENGINE"
+    /usr/bin/arch -"$arch" "$CLIENT" compatible 1 >"$TEST/output/$arch-oversized.log"
+    grep -q '^external=42 internal=8 passthrough=7 engine=1$' \
+        "$TEST/output/$arch-oversized.log"
+
     cp "$TEST/engine/wrong-$arch.dylib" "$ENGINE"
     /usr/bin/arch -"$arch" "$CLIENT" fallback 0 >"$TEST/output/$arch-wrong-arch.log"
     grep -q '^external=8 internal=8 passthrough=7 engine=0$' \
@@ -72,7 +102,9 @@ for arch in i386 x86_64; do
 done
 
 for artifact in "$DELEGATE" "$FACADE" "$CLIENT" \
-    "$TEST/engine/compatible.dylib" "$TEST/engine/incompatible.dylib"; do
+    "$TEST/engine/compatible.dylib" "$TEST/engine/incompatible.dylib" \
+    "$TEST/engine/null-member.dylib" "$TEST/engine/truncated.dylib" \
+    "$TEST/engine/oversized.dylib"; do
     /usr/bin/lipo "$artifact" -verify_arch i386 x86_64
 done
-echo "PASS OpenSSL 0.9.8 facade: i386/x86_64 compatible, absent, incompatible, wrong-architecture"
+echo "PASS OpenSSL 0.9.8 facade: complete, null, truncated, oversized, incompatible, absent and wrong-architecture"
