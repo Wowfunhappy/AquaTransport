@@ -226,6 +226,7 @@ typedef struct Bridge098 {
     const ssl098     *ssl;             // the key
     Shadow           *sh;              // the engine connection; NULL once stepped aside
     int               stepped_aside;   // 0.9.8 carries this connection, start to finish
+    int               diagnostic_only; // observed only through a pass-through read/write/handshake
     int               fd;              // the socket decided on; see same_transport
     int               nonblocking;     // the socket's mode at the handshake, for the log
     char              sni[256];        // the caller's SSL_set_tlsext_host_name, if any
@@ -244,6 +245,7 @@ typedef struct Bridge098 {
 #define NBUCKETS 64
 static Bridge098 *gBridges[NBUCKETS];
 static pthread_mutex_t gBridgeLock = PTHREAD_MUTEX_INITIALIZER;
+static int g_exidx = -1;
 
 static unsigned bucket(const void *p) { return (unsigned)(((uintptr_t)p >> 4) % NBUCKETS); }
 
@@ -277,6 +279,32 @@ static int b098_drop(const void *ssl) {
     return 1;
 }
 
+// Remember an implicit or role-less connection solely so its step-aside event is emitted once.
+// This entry never gains a Shadow, so every TLS call continues to the same 0.9.8 function it did
+// before diagnostics existed. SSL_clear, SSL_free and a later new connection discard it through
+// the same lifecycle as every other side-table entry.
+static Bridge098 *b098_note_passthrough(ssl098 *ssl, const char *reason) {
+    if (!tf_debug()) return NULL;
+    int fd = o_SSL_get_fd(ssl);
+    Bridge098 *b = b098_get(ssl);
+    if (b && b->fd != fd) { b098_drop(ssl); b = NULL; }
+    if (b) return b;
+    b = (Bridge098 *)calloc(1, sizeof *b);
+    if (!b) return NULL;
+    b->ssl = ssl;
+    b->verify_result = -1;
+    b->stepped_aside = 1;
+    b->diagnostic_only = 1;
+    b->fd = fd;
+    if (g_exidx >= 0 && o_SSL_set_ex_data(ssl, g_exidx, b) != 1) {
+        free(b);
+        return NULL;
+    }
+    b098_put(b);
+    if (tf_debug()) tf_log("openssl098: stepped aside (%s)", reason);
+    return b;
+}
+
 // The ex_data index that marks an SSL with an entry; -1 when 0.9.8 would not give one, and then
 // nothing is bridged (b098_decide): without the reclaim, a new SSL at a freed one's address, on
 // a descriptor with the same number, would find the old connected entry. Its free callback runs
@@ -284,8 +312,6 @@ static int b098_drop(const void *ssl) {
 // (not on a free that just drops a reference), for every SSL: a marked one has its entry dropped. The mark is only ever a
 // sign that there may be an entry -- dropping is by the SSL's address, so a mark copied by
 // SSL_dup, or left by an entry already gone, drops nothing that is not that SSL's own.
-static int g_exidx = -1;
-
 static void b098_ex_free(void *parent, void *ptr, void *ad, int idx, long argl, void *argp) {
     (void)ad; (void)idx; (void)argl; (void)argp;
     if (ptr && b098_drop(parent) && tf_debug())
@@ -1144,8 +1170,8 @@ out:
     // extension, say -- is gone, and cannot turn a later would-block into SSL_ERROR_SSL. A refused
     // chain under SSL_VERIFY_PEER fails the handshake instead, as there, and its error follows.
     if (pass || !b->verify_peer) o_ERR_clear_error();
-    if (tf_debug()) tf_log("openssl098: verified host=%s result=%ld %s", b->sni[0] ? b->sni : "(none)",
-                           result, pass ? "passed" : "refused");
+    if (tf_debug()) tf_log("openssl098: verification translated_result=%ld outcome=%s", result,
+                           pass ? "passed" : "refused");
     return pass;
 }
 
@@ -1288,7 +1314,7 @@ static Bridge098 *b098_decide(ssl098 *ssl, int from_connect) {
         b->stepped_aside = 1;
         if (tf_debug()) tf_log("openssl098: stepped aside (%s)", why);
     } else if (tf_debug()) {
-        tf_log("openssl098: bridged fd=%d host=%s %s verify=%s", b->fd, b->sni[0] ? b->sni : "(none)",
+        tf_log("openssl098: bridged fd=%d %s verify=%s", b->fd,
                b->nonblocking ? "non-blocking" : "blocking", b->verify_peer ? "peer" : "none");
     }
     b098_put(b);
@@ -1403,8 +1429,8 @@ static int b098_handshake(Bridge098 *b) {
         b->want = SSL098_NOTHING;
         const SSL_CIPHER *wire = SSL_get_current_cipher(s->ssl);
         b->cipher = reported_cipher(b->ssl, wire);
-        if (tf_debug()) tf_log("openssl098: handshake ok host=%s proto=%s cipher=%s bits=%d fs=%d reported=%s",
-                               b->sni[0] ? b->sni : "(none)", SSL_get_version(s->ssl), SSL_get_cipher(s->ssl),
+        if (tf_debug()) tf_log("openssl098: handshake ok proto=%s cipher=%s bits=%d fs=%d reported=%s",
+                               SSL_get_version(s->ssl), SSL_get_cipher(s->ssl),
                                wire ? SSL_CIPHER_get_bits(wire, NULL) : 0, wire && fs35(wire),
                                b->cipher ? o_SSL_CIPHER_get_name(b->cipher) : "(none)");
         return 1;
@@ -1423,8 +1449,7 @@ static int b098_handshake(Bridge098 *b) {
         if (tf_debug()) {
             char why[192] = "";
             if (oe) ERR_error_string_n(oe, why, sizeof why);
-            tf_log("openssl098: handshake FAILED host=%s ssl_err=%d %s", b->sni[0] ? b->sni : "(none)",
-                   b->last_error, why);
+            tf_log("openssl098: handshake FAILED ssl_err=%d %s", b->last_error, why);
         }
     }
     errno = saved;
@@ -1500,8 +1525,13 @@ static int my_SSL_connect(ssl098 *s) {
 static int my_SSL_do_handshake(ssl098 *s) {
     if (!ssl098_ready()) return o_SSL_do_handshake(s);
     Bridge098 *b = b098_current(s, 0);
-    if (!b && layout098_ok() && !field_at(s, SSL098_HANDSHAKE_FUNC_AT)) {
-        if (tf_debug()) tf_log("openssl098: stepped aside (no role yet: SSL_do_handshake's connection type not set)");
+    int no_role = layout098_ok() && !field_at(s, SSL098_HANDSHAKE_FUNC_AT);
+    // A diagnostic-only marker must not decide behavior. If the caller assigns a role after a
+    // role-less failure, discard the marker and make the eligibility decision this call would
+    // have made without diagnostics.
+    if (b && b->diagnostic_only && !no_role) { b098_drop(s); b = NULL; }
+    if (!b && no_role) {
+        b098_note_passthrough(s, "no role yet: SSL_do_handshake's connection type not set");
         return o_SSL_do_handshake(s);
     }
     if (!b) b = b098_decide(s, 0);
@@ -1511,13 +1541,19 @@ static int my_SSL_do_handshake(ssl098 *s) {
 
 static int my_SSL_read(ssl098 *s, void *buf, int num) {
     Bridge098 *b = bridged(s);
-    if (!b) return o_SSL_read(s, buf, num);
+    if (!b) {
+        b098_note_passthrough(s, "implicit handshake through SSL_read");
+        return o_SSL_read(s, buf, num);
+    }
     return b098_read(b, buf, num, 0);
 }
 
 static int my_SSL_peek(ssl098 *s, void *buf, int num) {
     Bridge098 *b = bridged(s);
-    if (!b) return o_SSL_peek(s, buf, num);
+    if (!b) {
+        b098_note_passthrough(s, "implicit handshake through SSL_peek");
+        return o_SSL_peek(s, buf, num);
+    }
     return b098_read(b, buf, num, 1);
 }
 
@@ -1528,7 +1564,10 @@ static int my_SSL_peek(ssl098 *s, void *buf, int num) {
 // retry from a buffer that has moved, as 0.9.8 callers are entitled to with that mode set.
 static int my_SSL_write(ssl098 *s, const void *buf, int num) {
     Bridge098 *b = bridged(s);
-    if (!b) return o_SSL_write(s, buf, num);
+    if (!b) {
+        b098_note_passthrough(s, "implicit handshake through SSL_write");
+        return o_SSL_write(s, buf, num);
+    }
     if (!b->connected) {
         int r = b098_handshake(b);
         if (r <= 0) return r;

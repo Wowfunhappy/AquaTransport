@@ -248,7 +248,7 @@ for a in "${ARCHS[@]}"; do
   facade="$OBJDIR/libssl.0.9.8.facade-$a.dylib"
   "$AQ_CC" -arch "$a" -mmacosx-version-min="$MIN" -O2 -fPIC -fvisibility=hidden \
     -Wall -Wextra -Werror -dynamiclib -I"$DIR/src/mac" \
-    "$DIR/src/mac/aquatransport_openssl098_facade.c" \
+    "$DIR/src/mac/aquatransport_openssl098_facade.c" "$OBJDIR/aquatransport_config-$a.o" \
     -Wl,-reexport_library,"$delegate_stub" \
     -install_name /usr/lib/libssl.0.9.8.dylib \
     -compatibility_version 0.9.8 -current_version 0.9.8 -o "$facade"

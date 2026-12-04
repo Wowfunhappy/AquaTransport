@@ -22,16 +22,19 @@
 # /usr/bin/curl is an OpenSSL 0.9.8 client on 10.6 - 10.8 only, so its cases run there; 10.9's
 # curl is Secure Transport's.
 #
-# --installed runs only the installed system's cases, against the package as installed: nothing
-# inserted, the load command in /usr/lib/libssl.0.9.8.dylib is what brings the engine, so they
-# reach Python's and Ruby's SSL modules, which never load Security. Still its own rule directory.
+# --installed runs only the installed system's cases, against the package as installed: canonical
+# /usr/lib/libssl.0.9.8.dylib is the facade and soft-loads the engine, so the cases reach Python's
+# and Ruby's SSL modules, which never load Security. Still its own rule directory.
 # --uninstalled <sha256> runs only the cases for after the uninstaller: libssl.0.9.8 is the file it
 # was before the install, byte for byte (<sha256>, taken then), and nothing names the library.
+# --facade-diagnostics uses only fresh staged/fake-root artifacts and verifies that normal
+# operation is silent, opt-in process/connection diagnostics have exactly the required shape,
+# engine incompatibility selects the delegate, and no sensitive fixture material is logged.
 #
-# Each case reads the engine's debug log, /tmp/aquatransport-<uid>.log, written when "debug" is
-# in flags.txt. The engine logs its decisions there as "openssl098: ..." lines -- each connection
-# it bridges, each it leaves to 0.9.8 and why, each handshake's outcome -- so a process's lines
-# say whether its calls reached the group, and what it did with them.
+# Each case reads AquaTransport's debug log, /tmp/aquatransport-<uid>.log, written when "debug" is
+# in flags.txt. The facade records the process-lifetime ABI/dispatch selection and the engine logs
+# "openssl098: ..." connection decisions and safe outcomes, so a process's lines say whether its
+# calls reached the bridge and what it did with them.
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 T="$DIR/build/stage/usr/share/aquatransport"
@@ -45,11 +48,12 @@ URL="https://$FIXTURE_HOST:8441/"
 pass=0; fail=0
 MODE=facade-roots; case "${1:-}" in
   --facade-roots) MODE=facade-roots ;;
+  --facade-diagnostics) MODE=facade-diagnostics ;;
   --installed) MODE=installed ;;
   --uninstalled) MODE=uninstalled; BEFORE=${2:-} ;;
 esac
 
-if [ "$MODE" = facade-roots ] || [ "$MODE" = installed ]; then
+if [ "$MODE" = facade-roots ] || [ "$MODE" = facade-diagnostics ] || [ "$MODE" = installed ]; then
   ROOT_BUILDER="$DIR/tools/openssl098-facade-roots.sh"
   [ -x "$ROOT_BUILDER" ] || {
     echo "no executable facade-root builder: $ROOT_BUILDER" >&2
@@ -71,7 +75,7 @@ facade_roots_signal() {
   exit 130
 }
 
-if [ "$MODE" = facade-roots ] || [ "$MODE" = installed ]; then
+if [ "$MODE" = facade-roots ] || [ "$MODE" = facade-diagnostics ] || [ "$MODE" = installed ]; then
   FACADE_ROOTS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-openssl098-roots.XXXXXX")
   trap cleanup_facade_roots EXIT
   trap facade_roots_signal HUP INT TERM
@@ -79,7 +83,9 @@ if [ "$MODE" = facade-roots ] || [ "$MODE" = installed ]; then
     "$ROOT_BUILDER" "$FACADE_ROOTS_DIR" || exit 1
   STOCK_ROOT="$FACADE_ROOTS_DIR/stock"
   FACADE_ROOT="$FACADE_ROOTS_DIR/facade"
-  [ "$MODE" = facade-roots ] && ACTIVE_ROOT="$FACADE_ROOT"
+  if [ "$MODE" = facade-roots ] || [ "$MODE" = facade-diagnostics ]; then
+    ACTIVE_ROOT="$FACADE_ROOT"
+  fi
 fi
 if [ "$MODE" = facade-roots ]; then
   [ -f "$D" ] || { echo "no build -- run ./build-macos.sh"; exit 1; }
@@ -87,7 +93,9 @@ if [ "$MODE" = facade-roots ]; then
     [ -x "$DIR/build/$p" ] || { echo "no $p -- run ./build-macos.sh"; exit 1; }
   done
 fi
-[ -f "$FIXTURES/ca.pem" ] || { echo "no $FIXTURES/ca.pem -- set FIXTURES (see the header)"; exit 1; }
+if [ "$MODE" != facade-diagnostics ]; then
+  [ -f "$FIXTURES/ca.pem" ] || { echo "no $FIXTURES/ca.pem -- set FIXTURES (see the header)"; exit 1; }
+fi
 
 check() { # check <name> <expected-ERE> <actual>
   if echo "$3" | grep -qE "$2"; then printf "  ok    %s\n" "$1"; pass=$((pass+1));
@@ -140,6 +148,259 @@ setup_stock() {
   [ -n "$STOCK_ROOT" ] || { echo "stock root unavailable" >&2; return 1; }
   ACTIVE_ROOT="$STOCK_ROOT"
 }
+
+if [ "$MODE" = facade-diagnostics ]; then
+  echo "== opt-in facade diagnostics =="
+  DIAG_PROBE="$FACADE_ROOTS_DIR/work/openssl098-facade-root-probe"
+  DIAG_SCENARIO_PROBE="$FACADE_ROOTS_DIR/work/openssl098-diagnostic-scenarios"
+  DIAG_CERT="$FACADE_ROOTS_DIR/work/cert.pem"
+  DIAG_KEY="$FACADE_ROOTS_DIR/work/key.pem"
+  DIAG_ACCOUNT_CANARY='aqdiag-account-7b3f91.example.invalid'
+  DIAG_CREDENTIAL_CANARY='aqdiag-credential-60d2c84f'
+  DIAG_AUTHORIZATION_CANARY='aqdiag-authorization-e1549a2c'
+  DIAG_COOKIE_CANARY='aqdiag-cookie-f2c7306d'
+  DIAG_PRIVATE_KEY_CANARY='aqdiag-private-key-185da940'
+  DIAG_BODY_CANARY='aqdiag-body-39e7c2a1'
+  DIAG_CANARY_KEY="$FACADE_ROOTS_DIR/work/$DIAG_PRIVATE_KEY_CANARY.pem"
+  [ -x "$DIAG_PROBE" ] || { echo "no fresh facade diagnostic probe: $DIAG_PROBE"; exit 1; }
+  cp "$DIAG_KEY" "$DIAG_CANARY_KEY"
+  DIAG_PRIVATE_KEY_CONTENT_CANARY=$(
+    /usr/bin/awk '!/^-----/ && NF { print; exit }' "$DIAG_CANARY_KEY" | /usr/bin/cut -c 17-64
+  )
+  [ "${#DIAG_PRIVATE_KEY_CONTENT_CANARY}" -ge 40 ] || {
+    echo "could not derive a sufficiently long private-key payload canary" >&2
+    exit 1
+  }
+
+  cat > "$FACADE_ROOTS_DIR/work/openssl098-diagnostic-scenarios.c" <<'EOF'
+#include <arpa/inet.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static const char *required(const char *name)
+{
+    const char *value = getenv(name);
+    if (!value || !*value) {
+        fprintf(stderr, "missing diagnostic canary input\n");
+        exit(2);
+    }
+    return value;
+}
+
+static int fixture_socket(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons(443);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || connect(fd, (const struct sockaddr *)&address, sizeof address) != 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int main(int argc, char **argv)
+{
+    const char *account = required("AQ_DIAG_ACCOUNT_CANARY");
+    const char *credential = required("AQ_DIAG_CREDENTIAL_CANARY");
+    const char *authorization = required("AQ_DIAG_AUTHORIZATION_CANARY");
+    const char *cookie = required("AQ_DIAG_COOKIE_CANARY");
+    const char *body = required("AQ_DIAG_BODY_CANARY");
+    char payload[1024];
+    SSL_CTX *context;
+    int failures = 0;
+
+    if (argc != 2) return 2;
+    signal(SIGPIPE, SIG_IGN);
+    SSL_library_init();
+    SSL_load_error_strings();
+    context = SSL_CTX_new(!strcmp(argv[1], "roleless") ? SSLv23_method()
+                                                         : SSLv23_client_method());
+    if (!context) return 2;
+    SSL_CTX_set_verify(context, SSL_VERIFY_NONE, NULL);
+    snprintf(payload, sizeof payload,
+             "POST /%s HTTP/1.0\r\nAuthorization: Bearer %s\r\n"
+             "Cookie: session=%s\r\nContent-Length: %lu\r\n\r\n%s credential=%s",
+             credential, authorization, cookie, (unsigned long)(strlen(body) + strlen(credential) + 12),
+             body, credential);
+
+    int connections = !strcmp(argv[1], "roleless") ? 1 : 3;
+    for (int i = 0; i < connections; i++) {
+        int fd = fixture_socket();
+        SSL *ssl = fd >= 0 ? SSL_new(context) : NULL;
+        if (!ssl || SSL_set_fd(ssl, fd) != 1 ||
+            SSL_set_tlsext_host_name(ssl, account) != 1) {
+            failures++;
+        } else if (!strcmp(argv[1], "explicit")) {
+            if (SSL_connect(ssl) != 1) failures++;
+            (void)SSL_write(ssl, payload, (int)strlen(payload));
+        } else if (!strcmp(argv[1], "implicit")) {
+            (void)SSL_write(ssl, payload, (int)strlen(payload));
+        } else if (!strcmp(argv[1], "roleless")) {
+            for (int call = 0; call < 3; call++)
+                if (SSL_do_handshake(ssl) > 0) failures++;
+        } else {
+            failures++;
+        }
+        if (ssl) SSL_free(ssl);
+        if (fd >= 0) close(fd);
+    }
+    SSL_CTX_free(context);
+    return failures ? 1 : 0;
+}
+EOF
+  "${AQUATRANSPORT_CC:-/usr/bin/clang}" -arch x86_64 -arch i386 \
+    -mmacosx-version-min=10.6 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+    "$FACADE_ROOTS_DIR/work/openssl098-diagnostic-scenarios.c" \
+    "$FACADE_ROOTS_DIR/work/socketpair-tls-server.c" \
+    "$T/libssl.0.9.8.facade-intel.dylib" \
+    -Wl,-dylib_file,/usr/lib/libssl.0.9.8.apple:"$FACADE_ROOT/usr/lib/libssl.0.9.8.apple" \
+    -lcrypto -o "$DIAG_SCENARIO_PROBE" || exit 1
+
+  diagnostic_probe() { # diagnostic_probe <label> <arch> <debug:yes|no> [probe options...]
+    local label=$1 arch=$2 debug=$3; shift 3
+    local state out pid st before after
+    state=$(mktemp -d "$STATE_ROOT/diagnostic-$label-$arch.XXXXXX")
+    if [ "$debug" = yes ]; then printf '%s\n' debug allow-legacy-tls > "$state/flags.txt"; fi
+    before=0; [ -f "$LOG" ] && before=$(wc -c < "$LOG" | tr -d ' ')
+    out="$CFG/diagnostic-$label-$arch.out"
+    env AQUATRANSPORT_DIR="$state" AQ_TEST_TLS_CERT="$DIAG_CERT" AQ_TEST_TLS_KEY="$DIAG_CANARY_KEY" \
+      DYLD_ROOT_PATH="$FACADE_ROOT" arch "-$arch" "$DIAG_PROBE" "$@" \
+      -k -U -w https://127.0.0.1:443/ > "$out" 2>&1 &
+    pid=$!; wait "$pid"; st=$?
+    after=0; [ -f "$LOG" ] && after=$(wc -c < "$LOG" | tr -d ' ')
+    tail -c +$((before + 1)) "$LOG" 2>/dev/null | grep -F "[$pid " \
+      > "$CFG/diagnostic-$label-$arch.log"
+    echo "exit=$st before=$before after=$after"
+  }
+
+  diagnostic_scenario_probe() { # diagnostic_scenario_probe <label> <arch> <scenario>
+    local label=$1 arch=$2 scenario=$3
+    local state out pid st before
+    state=$(mktemp -d "$STATE_ROOT/diagnostic-$label-$arch.XXXXXX")
+    printf '%s\n' debug allow-legacy-tls > "$state/flags.txt"
+    before=0; [ -f "$LOG" ] && before=$(wc -c < "$LOG" | tr -d ' ')
+    out="$CFG/diagnostic-$label-$arch.out"
+    env AQUATRANSPORT_DIR="$state" AQ_TEST_TLS_CERT="$DIAG_CERT" AQ_TEST_TLS_KEY="$DIAG_CANARY_KEY" \
+      AQ_DIAG_ACCOUNT_CANARY="$DIAG_ACCOUNT_CANARY" \
+      AQ_DIAG_CREDENTIAL_CANARY="$DIAG_CREDENTIAL_CANARY" \
+      AQ_DIAG_AUTHORIZATION_CANARY="$DIAG_AUTHORIZATION_CANARY" \
+      AQ_DIAG_COOKIE_CANARY="$DIAG_COOKIE_CANARY" AQ_DIAG_BODY_CANARY="$DIAG_BODY_CANARY" \
+      DYLD_ROOT_PATH="$FACADE_ROOT" arch "-$arch" "$DIAG_SCENARIO_PROBE" "$scenario" \
+      > "$out" 2>&1 &
+    pid=$!; wait "$pid"; st=$?
+    tail -c +$((before + 1)) "$LOG" 2>/dev/null | grep -F "[$pid " \
+      > "$CFG/diagnostic-$label-$arch.log"
+    echo "exit=$st"
+  }
+
+  selection_events() { grep -Ec 'openssl098: selection( |$)' "$1"; }
+  decision_events() { grep -Ec 'openssl098: (bridged|stepped aside)' "$1"; }
+  diagnostic_exposure_categories() { # diagnostic_exposure_categories <log>
+    local log=$1 exposed=""
+    if grep -Fq "$DIAG_CREDENTIAL_CANARY" "$log"; then exposed="$exposed credential"; fi
+    if grep -Fq "$DIAG_AUTHORIZATION_CANARY" "$log"; then exposed="$exposed authorization"; fi
+    if grep -Fq "$DIAG_COOKIE_CANARY" "$log"; then exposed="$exposed cookie"; fi
+    if grep -Fq "$DIAG_PRIVATE_KEY_CANARY" "$log"; then exposed="$exposed private-key-path"; fi
+    if grep -Fq "$DIAG_PRIVATE_KEY_CONTENT_CANARY" "$log"; then exposed="$exposed private-key-content"; fi
+    if grep -Fq "$DIAG_ACCOUNT_CANARY" "$log"; then exposed="$exposed account"; fi
+    if grep -Fq "$DIAG_BODY_CANARY" "$log"; then exposed="$exposed body"; fi
+    echo "${exposed# }"
+  }
+
+  for a in x86_64 i386; do
+    r=$(diagnostic_probe silent "$a" no -r 3)
+    before=$(echo "$r" | sed -E 's/.* before=([0-9]+).*/\1/')
+    after=$(echo "$r" | sed -E 's/.* after=([0-9]+).*/\1/')
+    check "$a: diagnostics off writes no log" "^$before$" "$after"
+
+    r=$(diagnostic_probe bridge "$a" yes -r 3)
+    log="$CFG/diagnostic-bridge-$a.log"
+    check "$a: diagnostic bridge probe completes" '^exit=0 ' "$r"
+    check "$a: exactly one process selection event" '^1$' "$(selection_events "$log")"
+    check "$a: engine ABI selection fields" '^1$' \
+      "$(grep -c 'openssl098: selection facade_abi=0x09800001 delegate_abi=0.9.8 delegate_status=complete engine_abi=0x09800001 dispatch=engine' "$log")"
+    check "$a: one decision for each of three bridge connections" '^3$' "$(decision_events "$log")"
+    check "$a: three bridge decisions selected" '^3$' "$(grep -c 'openssl098: bridged' "$log")"
+    check "$a: bridge decision fields exclude caller identity" '^3$' \
+      "$(grep -Ec 'openssl098: bridged fd=-?[0-9]+ (non-blocking|blocking) verify=(peer|none)$' "$log")"
+    check "$a: safe protocol and cipher outcome per bridge" '^3$' \
+      "$(grep -Ec 'openssl098: handshake ok proto=[^ ]+ cipher=[^ ]+' "$log")"
+    check "$a: translated verification outcome per bridge" '^3$' \
+      "$(grep -Ec 'openssl098: verification translated_result=-?[0-9]+ outcome=(passed|refused)' "$log")"
+
+    r=$(diagnostic_probe aside "$a" yes -r 3 -I 3)
+    log="$CFG/diagnostic-aside-$a.log"
+    check "$a: diagnostic step-aside probe completes" '^exit=0 ' "$r"
+    check "$a: exactly one step-aside process selection" '^1$' "$(selection_events "$log")"
+    check "$a: one decision for each of three step-aside connections" '^3$' "$(decision_events "$log")"
+    check "$a: step-aside reason is safe" '^3$' \
+      "$(grep -c 'openssl098: stepped aside (info callback)' "$log")"
+
+    r=$(diagnostic_scenario_probe canary-bridge "$a" explicit)
+    log="$CFG/diagnostic-canary-bridge-$a.log"
+    check "$a: caller-data canary bridge probe completes" '^exit=0$' "$r"
+    check "$a: exactly one canary bridge process selection" '^1$' "$(selection_events "$log")"
+    check "$a: one decision for each canary bridge connection" '^3$' "$(decision_events "$log")"
+
+    r=$(diagnostic_scenario_probe implicit "$a" implicit)
+    log="$CFG/diagnostic-implicit-$a.log"
+    check "$a: implicit-write probe completes" '^exit=0$' "$r"
+    check "$a: exactly one implicit-write process selection" '^1$' "$(selection_events "$log")"
+    check "$a: one step-aside decision for each implicit connection" '^3$' "$(decision_events "$log")"
+    check "$a: implicit-write reason is bounded" '^3$' \
+      "$(grep -c 'openssl098: stepped aside (implicit handshake through SSL_write)' "$log")"
+
+    r=$(diagnostic_scenario_probe roleless "$a" roleless)
+    log="$CFG/diagnostic-roleless-$a.log"
+    check "$a: repeated role-less handshake probe completes" '^exit=0$' "$r"
+    check "$a: exactly one role-less process selection" '^1$' "$(selection_events "$log")"
+    check "$a: repeated role-less calls have one connection decision" '^1$' "$(decision_events "$log")"
+    check "$a: role-less reason is bounded" '^1$' \
+      "$(grep -c "openssl098: stepped aside (no role yet: SSL_do_handshake's connection type not set)" "$log")"
+
+    engine="$FACADE_ROOT/usr/share/aquatransport/aquatransport_engine.dylib"
+    mv "$engine" "$engine.saved"
+    printf '%s\n' 'static void diagnostic_engine_without_entry(void) {}' | \
+      "${AQUATRANSPORT_CC:-/usr/bin/clang}" -arch x86_64 -arch i386 \
+      -mmacosx-version-min=10.6 -dynamiclib -x c - -o "$engine"
+    r=$(diagnostic_probe delegate "$a" yes -r 3)
+    rm "$engine"
+    mv "$engine.saved" "$engine"
+    log="$CFG/diagnostic-delegate-$a.log"
+    check "$a: incompatible engine passes through to delegate" '^exit=0 ' "$r"
+    check "$a: exactly one incompatible-engine selection event" '^1$' "$(selection_events "$log")"
+    check "$a: incompatible-engine selection fields" '^1$' \
+      "$(grep -c 'openssl098: selection facade_abi=0x09800001 delegate_abi=0.9.8 delegate_status=complete engine_abi=missing-entry dispatch=delegate reason=entry-missing' "$log")"
+    check "$a: one delegate decision for each of three connections" '^3$' "$(decision_events "$log")"
+    check "$a: delegate decision reason is bounded" '^3$' \
+      "$(grep -c 'openssl098: stepped aside (facade dispatch=delegate)' "$log")"
+  done
+
+  cat "$CFG"/diagnostic-*.log > "$CFG/diagnostics.log"
+  printf '%s\n' "$DIAG_PRIVATE_KEY_CONTENT_CANARY" > "$CFG/private-key-content-scan-control.log"
+  check "sensitive scan catches private-key payload control" '^private-key-content$' \
+    "$(diagnostic_exposure_categories "$CFG/private-key-content-scan-control.log")"
+  rm -f "$CFG/private-key-content-scan-control.log"
+  check "diagnostics exclude exact credential/auth/cookie/key-path/key-content/account/body canaries" '^$' \
+    "$(diagnostic_exposure_categories "$CFG/diagnostics.log")"
+
+  rm -rf "$CFG"
+  CFG=""
+  echo
+  echo "$pass passed, $fail failed"
+  [ "$fail" -eq 0 ]
+  exit
+fi
 
 if [ "$MODE" = facade-roots ]; then
 echo "== scope: only Apple's libssl.0.9.8 =="

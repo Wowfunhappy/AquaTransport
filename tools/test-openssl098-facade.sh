@@ -29,6 +29,7 @@ INCLUDES=(-I"$ROOT/src/mac")
     "-DAQ_SSL098_DELEGATE=\"$DELEGATE\"" \
     "-DAQ_ENGINE_PATH=\"$ENGINE\"" \
     "$ROOT/src/mac/aquatransport_openssl098_facade.c" \
+    "$ROOT/src/mac/aquatransport_config.c" \
     -Wl,-reexport_library,"$DELEGATE" -Wl,-install_name,"$FACADE" -o "$FACADE"
 
 "$CC" "${FLAGS[@]}" "${INCLUDES[@]}" -dynamiclib \
