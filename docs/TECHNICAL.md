@@ -160,6 +160,13 @@ makes that image a disk runtime rather than Apple's cached image until restorati
 rebuild. An uninstall restores the exact signed Apple libssl bytes and the original Security
 image, then rebuilds the cache.
 
+The libssl cache result is slightly subtler on the validated 10.9.5 build 13F1911. After an
+installed cache rebuild, each architecture's cache map names the canonical façade once and the
+Apple delegate once. Nevertheless, `DYLD_PRINT_SEGMENTS` from signed system Python reports both
+as `Mapping` at ordinary process addresses, while libcrypto is reported as `Using shared cached`;
+the façade and explicitly unsigned delegate are therefore still disk mappings. This is checked
+in both `x86_64` and `i386`, rather than inferred from the map file alone.
+
 For Security, the installer preserves the original as a **hard link** beside it rather than a
 copy. A hard link keeps the original inode and mtime, so re-linking it at the framework's path
 puts Security back on the shared cache exactly as it was. Libssl instead has a separately
@@ -1196,6 +1203,16 @@ The manifest is an allow-list of exact Apple libssl identities, not a version-ra
 The 13F1911 manifest row records the signed pristine SHA-256 plus every ordered slice's CPU type/
 subtype, UUID, install name, versions, dependencies and code-signature command/data layout. An
 unknown, modified or same-version different-build provider is refused before mutation.
+
+Local install/restore/reinstall validation on 13F1911 measured the pristine recovery SHA-256 as
+`a526546ae6d69e4aa1a79f101714fde7d911296ffb031eb0e50a7a6a242c042f`, with UUIDs
+`3F8ADCC3-AE3F-371C-A4D5-FF219D33E507` (`x86_64`) and
+`F92BD361-2640-359E-A2EB-AB84B78CA1AD` (`i386`). Restoration reproduced that hash exactly.
+The installed façade and derived delegate were `root:wheel` mode 0755, and the retained recovery
+was still the signed pristine image. Apple-signed system Python and Ruby mapped the explicitly
+unsigned delegate, initialized their OpenSSL bindings and exited normally in both Intel
+architectures. This evidence applies only to 10.9.5 build 13F1911; it does not graduate another
+security update or OS release.
 
 Installation prepares the unsigned delegate and composed façade on the target filesystem before
 publishing either. `/usr/lib/libssl.0.9.8.dylib.original` remains the byte-perfect signed recovery

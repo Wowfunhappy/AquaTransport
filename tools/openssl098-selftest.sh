@@ -138,7 +138,10 @@ setup() { # setup <flags...>
   mkdir -p "$CFG"
   rm -f "$CFG/flags.txt" "$CFG/disabled.txt"
   printf '%s\n' debug "$@" > "$CFG/flags.txt"
-  [ "$MODE" != facade-roots ] || ACTIVE_ROOT="$FACADE_ROOT"
+  case "$MODE" in
+    facade-roots|facade-diagnostics) ACTIVE_ROOT="$FACADE_ROOT" ;;
+    installed) ACTIVE_ROOT="" ;;
+  esac
 }
 # The same command against the byte-identical Apple library, with no facade or engine.
 setup_stock() {
@@ -420,7 +423,7 @@ for a in x86_64 i386; do
   setup
   echo ssl098probe > "$CFG/disabled.txt"
   check "$a: excluded_process: facade selects Apple for the process" \
-    "^exit=0 canonical=1 delegate=1 engine=1 bridged=0 aside=0$" "$(probe $a ssl098probe)"
+    "^exit=0 canonical=1 delegate=1 engine=1 bridged=0 aside=1$" "$(probe $a ssl098probe)"
 done
 fi
 
@@ -549,15 +552,20 @@ rb_why() { # rb_why <name>: on 10.9, that case's connection was left to 0.9.8 fo
 }
 if [ "$MODE" = installed ] || [ "$MODE" = facade-roots ]; then
 if [ "$MODE" = installed ]; then
-  echo "== installed: the load command in libssl.0.9.8 =="
-  check "load_command: libssl.0.9.8 names the library; its original, kept beside it, does not" "^[1-9] 0$" \
-    "$(LC_ALL=C grep -s -a -c -F "$LOADER" "$LIBSSL") $(LC_ALL=C grep -s -a -c -F "$LOADER" "$LIBSSL.original")"
-  # libssl.0.9.8 is in the shared cache as shipped (10.6.8, 10.9.5); a library outside the cache
-  # cannot be a dependency of one inside it, so the rebuilt cache leaves libssl out, and dyld loads
-  # it from disk.
+  echo "== installed: the facade, delegate and shared cache =="
+  check "load_command: facade reexports the delegate; its original, kept beside it, does not" "^[1-9] 0$" \
+    "$(LC_ALL=C grep -s -a -c -F /usr/lib/libssl.0.9.8.apple "$LIBSSL") $(LC_ALL=C grep -s -a -c -F /usr/lib/libssl.0.9.8.apple "$LIBSSL.original")"
+  # The rebuilt cache maps list both parts of the new canonical ABI. On 13F1911 dyld still maps
+  # the facade and unsigned delegate from disk; assert the runtime result separately instead of
+  # inferring it from those map files.
   for m in $MAPS; do
-    check "cache: $(basename "$m") leaves libssl.0.9.8 out, for the library" "^[1-9]$" \
-      "$(grep -c -F "can't put $LIBSSL in shared cache because it depends on $LOADER" "$m")"
+    check "cache map: $(basename "$m") lists the facade and delegate" "^1 1$" \
+      "$(grep -c -x -F "$LIBSSL" "$m") $(grep -c -x -F /usr/lib/libssl.0.9.8.apple "$m")"
+  done
+  for a in x86_64 i386; do
+    dyld_segments=$(DYLD_PRINT_SEGMENTS=1 arch -"$a" /usr/bin/python -c 'import ssl' 2>&1)
+    check "$a: dyld maps facade and unsigned delegate from disk" "^1 1$" \
+      "$(echo "$dyld_segments" | grep -c -x -F "dyld: Mapping $LIBSSL") $(echo "$dyld_segments" | grep -c -x -F 'dyld: Mapping /usr/lib/libssl.0.9.8.apple')"
   done
 fi
   setup
@@ -724,7 +732,7 @@ check "same_fd: SSL_set_fd again, same descriptor, after the handshake" "^exit=0
 # Once a caller changes the BIO topology, the bridge must not keep bypassing those BIOs merely
 # because the read side still resolves to the same numeric descriptor.
 check "bio_changed: split memory write BIO receives 0.9.8 output" \
-  "^exit=0 .* bridged=1 aside=0 / bio-mutation: split-memory write=.* pending=[1-9][0-9]*$" \
+  "^exit=0 .* bridged=1 aside=1 / bio-mutation: split-memory write=.* pending=[1-9][0-9]*$" \
   "$(run bm "$P" -k -B "$FH:8441/") / $(grep '^bio-mutation:' "$CFG/bm")"
 check "bio_changed: split memory BIO drops the bridged transport" "^1$" \
   "$(grep -c 'openssl098: transport changed; the old connection' "$CFG/bm.log")"

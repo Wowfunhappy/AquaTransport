@@ -3,13 +3,19 @@
 set -eu
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
+CC=${AQUATRANSPORT_CC:-/usr/bin/clang}
+case "$CC" in
+    /*) ;;
+    *) echo "FAIL: AQUATRANSPORT_CC must be an absolute compiler path" >&2; exit 1 ;;
+esac
+[ -x "$CC" ] || { echo "FAIL: compiler is not executable: $CC" >&2; exit 1; }
 LIB="$DIR/build/stage/usr/share/aquatransport/aquatransport.dylib"
 CONF=$(mktemp -d /tmp/aquatransport-maps-test.XXXXXX)
 trap 'rm -rf "$CONF"' EXIT
 mkdir -p build/maps
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.9 tools/mapsprobe.m \
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.9 tools/mapsprobe.m \
     -framework Foundation -framework CFNetwork -o build/maps/mapsprobe
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.9 tools/mapsprobe.m \
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.9 tools/mapsprobe.m \
     -framework Foundation -framework CFNetwork -F/System/Library/PrivateFrameworks \
     -framework GeoServices -o build/maps/mapsprobe-startup
 for a in x86_64 i386; do
@@ -32,9 +38,9 @@ AQUATRANSPORT_DIR="$CONF" DYLD_INSERT_LIBRARIES="$LIB" build/maps/mapsprobe-gc p
 printf 'disable-maps-fixes\n' > "$CONF/flags.txt"
 AQUATRANSPORT_DIR="$CONF" DYLD_INSERT_LIBRARIES="$LIB" build/maps/mapsprobe-gc disabled-urls build/maps/disabled-urls-gc.json
 AQUATRANSPORT_DIR="$CONF" DYLD_INSERT_LIBRARIES="$LIB" build/maps/mapsprobe-gc disabled-private-urls build/maps/disabled-private-urls-gc.json
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.6 tools/mapsloadprobe.c -o build/maps/mapsloadprobe
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.6 tools/mapsloadprobe.c -o build/maps/mapsloadprobe
 : > "$CONF/flags.txt"
 for a in x86_64 i386; do
     AQUATRANSPORT_DIR="$CONF" DYLD_INSERT_LIBRARIES="$LIB" arch -"$a" build/maps/mapsloadprobe
 done
-python tools/maps-check.py build/maps
+/usr/bin/python tools/maps-check.py build/maps

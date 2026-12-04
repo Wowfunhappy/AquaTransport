@@ -26,9 +26,17 @@ RELEASECONTRACT="$DIR/build/releasecontract"
 ERRORCONTRACT="$DIR/build/errorcontract"
 LATECHECK="$DIR/build/latecheck"
 POOLPROBE="$DIR/build/poolprobe"
+MTLSSRV="$DIR/build/mtlssrv"
+MTLSPROBE="$DIR/build/mtlsprobe"
+CC=${AQUATRANSPORT_CC:-/usr/bin/clang}
 pass=0; fail=0
 
 [ -f "$D" ] || { echo "no build -- run ./build-macos.sh"; exit 1; }
+case "$CC" in
+  /*) ;;
+  *) echo "AQUATRANSPORT_CC must be an absolute path: $CC" >&2; exit 1 ;;
+esac
+[ -x "$CC" ] || { echo "compiler is not executable: $CC" >&2; exit 1; }
 
 # The "stock fails" cases launch a probe with no library inserted and require it to fail. An
 # installed patch loads the library into every process that loads Security, these probes
@@ -36,48 +44,103 @@ pass=0; fail=0
 # measuring the installed patch rather than the build. Refuse to run rather than report a
 # confusing result.
 #
-# The load command stores the path as a literal string, so the file's bytes answer this without
-# otool, which a stock 10.6 does not have.
+# The source-anchored validator classifies a genuinely clean host or returns the only trusted
+# recovery eligible for a stock fake root. Any partial, stale, or different install refuses here,
+# before a stock helper can be rebuilt or executed.
 SECBIN=/System/Library/Frameworks/Security.framework/Versions/A/Security
-stage_patched=0; installed_patched=0
-LC_ALL=C grep -q -a -F "$T/aquatransport.dylib" "$SECBIN" 2>/dev/null && stage_patched=1
-LC_ALL=C grep -q -a -F /usr/share/aquatransport/aquatransport.dylib "$SECBIN" 2>/dev/null && installed_patched=1
-if [ "$stage_patched" = 1 ] ||
-   { [ "$installed_patched" = 1 ] && [ -e /usr/share/aquatransport/aquatransport_engine.dylib ]; }; then
-    echo "Security.framework is patched: the 'stock' probes would load the library and succeed."
-    echo "uninstall first, then re-run:"
-    echo '    bash "packaging/DMG Image/Uninstall.command"'
-    echo "    ./tools/selftest.sh"
-    echo "    sudo ./install-macos.sh install"
-    exit 1
+SECORIG="$SECBIN.original"
+INSTALLED_DIR=/usr/share/aquatransport
+SECURITY_VALIDATOR="$DIR/tools/validate-security-install.sh"
+[ -x "$SECURITY_VALIDATOR" ] || { echo "FAIL: missing Security install validator: $SECURITY_VALIDATOR" >&2; exit 1; }
+validated_security=$("$SECURITY_VALIDATOR" "$T" "$SECBIN" "$SECORIG" "$INSTALLED_DIR") || exit 1
+if [ "$validated_security" != clean ]; then
+    SELFTEST_STOCK_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-selftest-stock.XXXXXX") || exit 1
+    cleanup_selftest_stock_root() { rm -rf "$SELFTEST_STOCK_ROOT"; }
+    selftest_stock_signal() {
+        trap - HUP INT TERM
+        cleanup_selftest_stock_root
+        exit 130
+    }
+    trap cleanup_selftest_stock_root EXIT
+    trap selftest_stock_signal HUP INT TERM
+    SELFTEST_STOCK_SECURITY="$SELFTEST_STOCK_ROOT/System/Library/Frameworks/Security.framework/Versions/A"
+    mkdir -p "$SELFTEST_STOCK_SECURITY" || exit 1
+    cp -p "$validated_security" "$SELFTEST_STOCK_SECURITY/Security" || exit 1
+    cmp -s "$validated_security" "$SELFTEST_STOCK_SECURITY/Security" || exit 1
+    export DYLD_ROOT_PATH="$SELFTEST_STOCK_ROOT"
+    echo "Security.framework is installed from this build; stock probes use its exact trusted fake root."
 fi
-[ -x "$PROBE" ] || clang -arch x86_64 -arch i386 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-    -framework CoreFoundation -framework CFNetwork -o "$PROBE" "$DIR/tools/httpsprobe.c"
-[ -x "$URLPROBE" ] || clang -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
-    -framework Foundation -o "$URLPROBE" "$DIR/tools/urlprobe.m"
-[ -x "$ASYNCPROBE" ] || clang -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
-    -framework Foundation -o "$ASYNCPROBE" "$DIR/tools/asyncprobe.m"
-[ -x "$LATECHECK" ] || clang -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
-    -o "$LATECHECK" "$DIR/tools/latecheck.c"
-[ -x "$POOLPROBE" ] || clang -arch x86_64 -mmacosx-version-min=10.6 \
-    -framework Foundation -o "$POOLPROBE" "$DIR/tools/poolprobe.m"
-[ -x "$MULTIPROBE" ] || clang -arch x86_64 -arch i386 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-    -framework CoreFoundation -framework CFNetwork -o "$MULTIPROBE" "$DIR/tools/multiprobe.c"
-[ -x "$UPLOADPROBE" ] || clang -arch x86_64 -arch i386 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-    -framework CoreFoundation -framework CFNetwork -o "$UPLOADPROBE" "$DIR/tools/uploadprobe.c"
+
+# Never execute a helper left by another revision or compiler. Each compile publishes by rename,
+# so a failed compiler cannot replace the last complete output.
+compile_helper() {
+    local output=$1 temporary
+    shift
+    temporary="$output.selftest.$$"
+    rm -f "$temporary"
+    if ! "$CC" "$@" -o "$temporary"; then
+        rm -f "$temporary"
+        return 1
+    fi
+    if ! mv -f "$temporary" "$output"; then
+        rm -f "$temporary"
+        return 1
+    fi
+}
+
+compile_helper "$PROBE" -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/httpsprobe.c" \
+    -framework CoreFoundation -framework CFNetwork || exit 1
+compile_helper "$URLPROBE" -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
+    "$DIR/tools/urlprobe.m" -framework Foundation || exit 1
+compile_helper "$ASYNCPROBE" -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
+    "$DIR/tools/asyncprobe.m" -framework Foundation || exit 1
+compile_helper "$LATECHECK" -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
+    "$DIR/tools/latecheck.c" || exit 1
+compile_helper "$POOLPROBE" -arch x86_64 -mmacosx-version-min=10.6 \
+    "$DIR/tools/poolprobe.m" -framework Foundation || exit 1
+compile_helper "$MULTIPROBE" -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/multiprobe.c" \
+    -framework CoreFoundation -framework CFNetwork || exit 1
+compile_helper "$UPLOADPROBE" -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/uploadprobe.c" \
+    -framework CoreFoundation -framework CFNetwork || exit 1
 # x86_64 only: the >INT_MAX buffer it passes needs a 64-bit size_t to be a distinct case.
-[ -x "$BIGBUFPROBE" ] || clang -arch x86_64 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-    -framework CoreFoundation -framework Security -o "$BIGBUFPROBE" "$DIR/tools/bigbufprobe.c"
-[ -x "$WRITECONTRACT" ] || clang -arch x86_64 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-    -framework CoreFoundation -framework Security -o "$WRITECONTRACT" "$DIR/tools/writecontract.c"
-[ -x "$READCONTRACT" ] || clang -arch x86_64 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-    -framework CoreFoundation -framework Security -o "$READCONTRACT" "$DIR/tools/readcontract.c"
-[ -x "$STATECONTRACT" ] || clang -arch x86_64 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-    -framework CoreFoundation -framework Security -o "$STATECONTRACT" "$DIR/tools/statecontract.c"
-[ -x "$RELEASECONTRACT" ] || clang -arch x86_64 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-    -framework CoreFoundation -framework Security -o "$RELEASECONTRACT" "$DIR/tools/releasecontract.c"
-[ -x "$ERRORCONTRACT" ] || clang -arch x86_64 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-    -framework CoreFoundation -framework Security -o "$ERRORCONTRACT" "$DIR/tools/errorcontract.c"
+compile_helper "$BIGBUFPROBE" -arch x86_64 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/bigbufprobe.c" \
+    -framework CoreFoundation -framework Security || exit 1
+compile_helper "$WRITECONTRACT" -arch x86_64 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/writecontract.c" \
+    -framework CoreFoundation -framework Security || exit 1
+compile_helper "$READCONTRACT" -arch x86_64 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/readcontract.c" \
+    -framework CoreFoundation -framework Security || exit 1
+compile_helper "$STATECONTRACT" -arch x86_64 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/statecontract.c" \
+    -framework CoreFoundation -framework Security || exit 1
+compile_helper "$RELEASECONTRACT" -arch x86_64 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/releasecontract.c" \
+    -framework CoreFoundation -framework Security || exit 1
+compile_helper "$ERRORCONTRACT" -arch x86_64 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/errorcontract.c" \
+    -framework CoreFoundation -framework Security || exit 1
+case "$(sw_vers -productVersion)" in
+  10.9*|10.1[0-9]*|1[1-9].*)
+    compile_helper "$SESSIONPROBE" -arch x86_64 -mmacosx-version-min=10.9 \
+        "$DIR/tools/sessionprobe.m" -framework Foundation || exit 1
+    ;;
+esac
+compile_helper "$MTLSSRV" -mmacosx-version-min=10.6 "$DIR/tools/mtlssrv.c" \
+    -I"$DIR/build/openssl/include" "$DIR/build/openssl/lib/libssl.a" \
+    "$DIR/build/openssl/lib/libcrypto.a" || exit 1
+compile_helper "$MTLSPROBE" -arch x86_64 -mmacosx-version-min=10.6 \
+    -Wno-deprecated-declarations "$DIR/tools/mtlsprobe.c" \
+    -framework Security -framework CoreFoundation || exit 1
+
+if [ "${AQUATRANSPORT_SELFTEST_BUILD_ONLY:-0}" = 1 ]; then
+    echo "PASS: selftest helpers rebuilt from current sources"
+    exit 0
+fi
 
 # Rules used only by the rewrite tests. example.invalid deliberately does not resolve:
 # if the redirect works, DNS is never consulted for it.
@@ -150,8 +213,6 @@ done
 # older systems, where the API does not exist.
 case "$(sw_vers -productVersion)" in
   10.9*|10.1[0-9]*|1[1-9].*)
-    [ -x "$SESSIONPROBE" ] || clang -arch x86_64 -mmacosx-version-min=10.9 \
-        -framework Foundation -o "$SESSIONPROBE" "$DIR/tools/sessionprobe.m"
     check "NSURLSession: cross-host redirect" "rewritten=yes" \
       "$(run "$SESSIONPROBE" 'https://example.invalid/gone')"
     ;;
@@ -194,7 +255,8 @@ echo "== process-exit lifecycle =="
 # OPENSSL_cleanup must not run while host exit handlers or network threads can still enter the
 # engine. The subprocess verifies both that its ClientHello is produced during exit and that
 # dyld selected this staged build rather than any AquaTransport installed on the test machine.
-exit_result=$(bash "$DIR/tools/test-openssl-exit.sh" "$D" 2>&1)
+exit_result=$(DYLD_ROOT_PATH= AQUATRANSPORT_TEST_DYLD_ROOT_PATH="${SELFTEST_STOCK_ROOT:-}" \
+    bash "$DIR/tools/test-openssl-exit.sh" "$D" 2>&1)
 check "staged OpenSSL remains live through host exit" "PASS: i386 staged-only" \
   "$(echo "$exit_result" | tail -1)"
 
@@ -348,14 +410,8 @@ echo "== client certificates =="
 # the connection afterwards. That is what stopped apsd from connecting to Apple's push
 # courier, whose device identity is RSA-1024, and with it iMessage. The RSA-2048 row is the
 # control -- same CA, same server, same path -- and was never affected.
-MTLSSRV="$DIR/build/mtlssrv"
-MTLSPROBE="$DIR/build/mtlsprobe"
 if "$DIR/tools/mtlstest/make.sh" >/dev/null 2>&1; then
   W="$DIR/tools/mtlstest/work"
-  [ -x "$MTLSSRV" ] || cc -mmacosx-version-min=10.6 -o "$MTLSSRV" "$DIR/tools/mtlssrv.c" \
-      -I"$DIR/build/openssl/include" "$DIR/build/openssl/lib/libssl.a" "$DIR/build/openssl/lib/libcrypto.a"
-  [ -x "$MTLSPROBE" ] || clang -arch x86_64 -mmacosx-version-min=10.6 -Wno-deprecated-declarations \
-      -framework Security -framework CoreFoundation -o "$MTLSPROBE" "$DIR/tools/mtlsprobe.c"
   port=14443
   for bits in 2048 1024; do
     out="$DIR/build/mtlssrv-$bits.out"

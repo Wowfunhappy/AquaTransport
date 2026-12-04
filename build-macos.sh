@@ -317,16 +317,34 @@ PATH="$AIR_CC_DIR:/usr/bin:/bin:/usr/sbin:/sbin" CC="$AQ_CC" CXX="$AQ_CC" \
 # The private pair are this system's own 0.9.8 dylibs under @executable_path install names, so
 # they are byte-for-byte the same code as Apple's and differ only in where they are found.
 echo "==> building the OpenSSL 0.9.8 probes"
+APPLE_SSL098=/usr/lib/libssl.0.9.8.dylib
+if /usr/bin/otool -L "$APPLE_SSL098" | /usr/bin/grep -q -F /usr/lib/libssl.0.9.8.apple; then
+  APPLE_SSL098=/usr/lib/libssl.0.9.8.dylib.original
+  [ -f "$APPLE_SSL098" ] || {
+    echo "installed OpenSSL facade has no pristine recovery image: $APPLE_SSL098" >&2
+    exit 1
+  }
+  if /usr/bin/otool -L "$APPLE_SSL098" | /usr/bin/grep -q -F /usr/lib/libssl.0.9.8.apple; then
+    echo "OpenSSL recovery image unexpectedly depends on the installed delegate: $APPLE_SSL098" >&2
+    exit 1
+  fi
+  /usr/bin/python "$DIR/tools/openssl098-macho.py" validate pristine \
+    "$DIR/src/mac/openssl098-supported-builds.tsv" \
+    "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/sw_vers -buildVersion)" "$APPLE_SSL098"
+  echo "    stock probes: using manifest-validated pristine recovery from the installed component"
+fi
 P098="$BUILD/private098"; rm -rf "$P098"; mkdir -p "$P098"
+cp "$APPLE_SSL098" "$P098/libssl.0.9.8.dylib"
+cp /usr/lib/libcrypto.0.9.8.dylib "$P098/libcrypto.0.9.8.dylib"
 for lib in libssl libcrypto; do
-  cp "/usr/lib/$lib.0.9.8.dylib" "$P098/"
   chmod u+w "$P098/$lib.0.9.8.dylib"
   install_name_tool -id "@executable_path/private098/$lib.0.9.8.dylib" "$P098/$lib.0.9.8.dylib"
 done
 install_name_tool -change /usr/lib/libcrypto.0.9.8.dylib @executable_path/private098/libcrypto.0.9.8.dylib \
   "$P098/libssl.0.9.8.dylib"
 PROBE_FLAGS=(-arch x86_64 -arch i386 -mmacosx-version-min="$MIN" -O2 -Wall -Wno-deprecated-declarations)
-"$AQ_CC" "${PROBE_FLAGS[@]}" -o "$BUILD/ssl098probe" "$DIR/tools/ssl098probe.c" -lssl -lcrypto
+"$AQ_CC" "${PROBE_FLAGS[@]}" -o "$BUILD/ssl098probe" "$DIR/tools/ssl098probe.c" \
+  "$APPLE_SSL098" /usr/lib/libcrypto.0.9.8.dylib
 "$AQ_CC" "${PROBE_FLAGS[@]}" -o "$BUILD/ssl098private" "$DIR/tools/ssl098probe.c" \
   "$P098/libssl.0.9.8.dylib" "$P098/libcrypto.0.9.8.dylib"
 "$AQ_CC" "${PROBE_FLAGS[@]}" -I"$LS_OUT/include" -o "$BUILD/ssl35probe" "$DIR/tools/ssl098probe.c" \
