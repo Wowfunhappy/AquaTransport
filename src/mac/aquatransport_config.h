@@ -14,6 +14,8 @@
 //                                your own traffic through a locally trusted proxy root)
 //   disable-modern-airdrop       keep native AirDrop behavior instead of the adapter, checked
 //                                at boot and by the daemon adapter (docs/AIRDROP.md)
+//   disable-openssl098           leave Apple's OpenSSL 0.9.8 (/usr/lib/libssl.0.9.8.dylib) unhooked,
+//                                read once per process when the hooks are installed
 //
 // disabled.txt holds one executable name per line, matched exactly against
 // getprogname(). A listed process gets nothing installed in it -- no hooks, no gate -- so it

@@ -18,7 +18,7 @@
 #
 #   * HTTPS checks go through ./urlprobe (NSURLConnection), NOT curl. Curl on 10.6 is
 #     built against OpenSSL 0.9.8, so it never touches Secure Transport and cannot show
-#     anything about our hooks.
+#     anything about those hooks. Q3c asks curl separately, for the OpenSSL 0.9.8 bridge.
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 DYLIB="$DIR/aquatransport.dylib"
@@ -78,6 +78,16 @@ for a in $ARCHS_HERE; do
     s=$(arch -$a "$DIR/urlprobe" "$h" 2>&1 | tail -1 | cut -c1-16)
     t=$(DYLD_INSERT_LIBRARIES="$DYLIB" arch -$a "$DIR/urlprobe" "$h" 2>&1 | tail -1 | cut -c1-34)
     printf "    %-28s stock=%-17s aquatransport=%s\n" "$h" "$s" "$t"
+  done
+done
+
+hdr "Q3c  /usr/bin/curl: OpenSSL 0.9.8 here, so reached through the 0.9.8 bridge"
+for a in $ARCHS_HERE; do
+  echo "  --- $a ---"
+  for h in https://github.com/ https://release-assets.githubusercontent.com/ https://downloads.claude.ai/claude-code-releases/latest; do
+    s=$(arch -$a /usr/bin/curl --max-time 60 -sS -o /dev/null -w '%{http_code}' "$h" 2>&1 | tail -1 | cut -c1-24)
+    t=$(DYLD_INSERT_LIBRARIES="$DYLIB" arch -$a /usr/bin/curl --max-time 60 -sS -o /dev/null -w '%{http_code}' "$h" 2>&1 | tail -1 | cut -c1-24)
+    printf "    %-48s stock=%-5s aquatransport=%s\n" "${h#https://}" "$s" "$t"
   done
 done
 

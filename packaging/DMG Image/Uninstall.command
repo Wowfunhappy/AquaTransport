@@ -31,6 +31,9 @@ sudo rm -f /Library/LaunchDaemons/org.aquatransport.bootstrap.plist
 
 SECURITY_BIN="/System/Library/Frameworks/Security.framework/Versions/A/Security"
 sudo mv -f "$SECURITY_BIN.original" "$SECURITY_BIN"
+# Older versions left libssl alone, so it has an original only if this one patched it.
+LIBSSL_BIN="/usr/lib/libssl.0.9.8.dylib"
+[ ! -e "$LIBSSL_BIN.original" ] || sudo mv -f "$LIBSSL_BIN.original" "$LIBSSL_BIN"
 sudo rm -rf "/usr/share/aquatransport"
 
 sudo pkgutil --forget Wowfunhappy.AquaTransport

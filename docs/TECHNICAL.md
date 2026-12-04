@@ -10,11 +10,12 @@ Two independent subsystems in one package:
 
 | Subsystem | What it does | Where it runs |
 |---|---|---|
-| TLS engine | Routes Secure Transport through OpenSSL: TLS 1.0–1.3, modern ciphers, OS-delegated trust | every process that loads Security |
+| TLS engine | Routes Secure Transport, and Apple's OpenSSL 0.9.8 client connections, through OpenSSL: TLS 1.0–1.3, modern ciphers, OS-delegated trust (0.9.8's as stock 10.6 decides it) | every process that loads Security or Apple's libssl 0.9.8 |
 | URL rewriter | Applies `redirects.txt` and `headers.txt` at the request layer | apps only (see gating) |
 
-Verified on 10.9.5 (51/51 local tests) and 10.6.8 (`NSURLSession` is 10.9+ and is
-skipped there), both `x86_64` and `i386`.
+The Secure Transport engine has been exercised on 10.9.5 and 10.6.8 (`NSURLSession` is 10.9+
+and is skipped there), both `x86_64` and `i386`. The installed OpenSSL 0.9.8 façade has a
+separate, exact-build support manifest: only 10.9.5 build 13F1911 is currently validated.
 
 ## Build
 
@@ -31,13 +32,15 @@ dependency of the TLS engine. Once the toolchain is present, builds need no netw
 
 The build enforces three invariants, each guarding a failure that is silent at link time:
 
-1. **Both slices present.** The library needs an `i386` and an `x86_64` slice to load in
-   processes of either architecture; the build refuses without both. A weak load command naming
-   a library with no slice for the process is skipped in silence, so a build missing one would
-   leave that architecture unpatched and say nothing.
-2. **Zero exported symbols.** Loaded into another process by any mechanism, the library must
-   export nothing: a naive link exports 9252 symbols, the whole `SSL_*`/`EVP_*` namespace
-   among them, which would interpose those names in the host.
+1. **Both slices present.** The engine, loader and OpenSSL 0.9.8 façade need `i386` and
+   `x86_64` slices to load in processes of either architecture; the build refuses without both.
+   Security's weak dependency
+   silently skips a loader with no matching slice, while a canonical façade missing an Intel
+   slice cannot satisfy that architecture's libssl clients.
+2. **Deliberate exports only.** The engine exports only its two intentional entry points and the
+   loader exports none; a naive engine link would expose the whole `SSL_*`/`EVP_*` namespace.
+   The façade is intentionally different: it defines exactly the 23 bridged 0.9.8 symbols and
+   re-exports every other Apple symbol through the delegate.
 3. **No post-10.6 libc imports.** `getentropy` is 10.12+; `strndup`, `strnlen`, `getline`,
    `getdelim` are 10.7+. They bind *lazily*, so the dylib loads fine and then kills the
    process on first use. OpenSSL is configured `--with-rand-seed=devrandom` to keep seeding
@@ -46,13 +49,17 @@ The build enforces three invariants, each guarding a failure that is silent at l
 ## Install
 
 ```
-sudo ./install-macos.sh install    # place the files, then patch Security.framework
+sudo ./install-macos.sh install    # place the files, patch Security, install libssl façade
+sudo ./install-macos.sh restore-openssl098  # restore pristine libssl; leave base AquaTransport
 bash "packaging/DMG Image/Uninstall.command"  # restore Security.framework, remove files, restart
 ```
 
 | path | contents |
 | --- | --- |
 | `/usr/share/aquatransport/` | AquaTransport libraries, optional `airdrop/` runtime payload, and editable rules under `config/`; no installer or uninstaller scripts |
+| `/usr/lib/libssl.0.9.8.dylib` | canonical OpenSSL 0.9.8 façade on supported builds |
+| `/usr/lib/libssl.0.9.8.apple` | explicitly unsigned Apple runtime delegate derived from the validated pristine image |
+| `/usr/lib/libssl.0.9.8.dylib.original` | byte-perfect signed Apple recovery image |
 
 The directory is `/usr/share` because of who reads what. A patched process makes both of its reads itself — dyld
 maps the dylib at launch, and the library reads the rule files at runtime — so both happen under
@@ -101,7 +108,15 @@ processes that will never open a socket. Measured on 10.9.5, 46 of 60 sampled ru
 load Security, so this is not much narrower than "everything" in practice; what it buys is
 exactness and timing, not a smaller number.
 
-Three details make the difference between a load command that works and one that appears to:
+Apple's OpenSSL 0.9.8 no longer uses this load-command path. On a supported exact OS build,
+`/usr/lib/libssl.0.9.8.dylib` itself is a façade. Its Intel slices define the 23 bridge entry
+points and re-export the rest of the ABI from `/usr/lib/libssl.0.9.8.apple`; the façade then
+soft-loads the engine and asks for a versioned dispatch table. Python and Ruby modules that never
+load Security are therefore covered when they load the canonical libssl. See *OpenSSL 0.9.8
+bridge* for the process-lifetime selection and recovery details.
+
+For Security.framework's load command, three details make the difference between working and
+appearing to work:
 
 - **The compatibility version must be 0.** dyld refuses a dependency whose compatibility
   version is lower than the one the load command demands, and a *weak* dependency it refuses is
@@ -135,9 +150,28 @@ floor rather than the figure for a real application — an image outside the cac
 prebound cross-image pointers dyld ships in it, and that loss grows with the number of loaded
 images importing Security, which was two here.
 
-It is also why the installer preserves the original as a **hard link** beside it rather than a
+Rebuilding the cache does not put the patched file back in it, and does not stop at the file:
+`update_dyld_shared_cache` leaves out any library that depends on one outside the cache, as
+`/usr/share/aquatransport/aquatransport.dylib` is, and then everything that depends on that, and
+says so in the cache's map (`/var/db/dyld/dyld_shared_cache_<arch>.map`, `# can't put … because
+it depends on …`). Measured on 10.6.8 (x86_64): with Security patched the cache holds 55 images,
+since most of the system sits above Security. Replacing canonical libssl with the façade likewise
+makes that image a disk runtime rather than Apple's cached image until restoration and cache
+rebuild. An uninstall restores the exact signed Apple libssl bytes and the original Security
+image, then rebuilds the cache.
+
+The libssl cache result is slightly subtler on the validated 10.9.5 build 13F1911. After an
+installed cache rebuild, each architecture's cache map names the canonical façade once and the
+Apple delegate once. Nevertheless, `DYLD_PRINT_SEGMENTS` from signed system Python reports both
+as `Mapping` at ordinary process addresses, while libcrypto is reported as `Using shared cached`;
+the façade and explicitly unsigned delegate are therefore still disk mappings. This is checked
+in both `x86_64` and `i386`, rather than inferred from the map file alone.
+
+For Security, the installer preserves the original as a **hard link** beside it rather than a
 copy. A hard link keeps the original inode and mtime, so re-linking it at the framework's path
-puts Security back on the shared cache exactly as it was.
+puts Security back on the shared cache exactly as it was. Libssl instead has a separately
+validated byte-perfect signed recovery image and an explicit shared-cache transaction; its
+installer never treats a merely similar file as recovery evidence.
 
 Both halves of that matter, and the inode is the one worth demonstrating, since a restore that
 gets the content right is easy to assume is complete. A byte-identical copy carrying the
@@ -146,18 +180,20 @@ the original inode puts it back at `0x7fff94de9000`. So restoring a *copy* leave
 loading Security from disk forever after an uninstall. Verified: after `uninstall`, inode, mtime
 and bytes all match the original.
 
-### Every slice, including ppc
+### Every slice, including PowerPC
 
-10.6's Security carries a `ppc` slice for Rosetta alongside `x86_64` and `i386`, and all three
-are patched. The `ppc` one gains a load command naming a library with no `ppc` slice, which dyld
-weakly skips: a few dozen bytes, no runtime effect, and less machinery than separating it out.
+10.6's Security carries a `ppc` slice for Rosetta alongside `x86_64` and `i386`, and so does its
+libssl.0.9.8 (`ppc7400`). Security's load command is still added per slice. Libssl is composed
+differently: the installer replaces only `i386` and `x86_64` with the façade slices and copies
+every additional Apple slice byte-for-byte into the canonical fat image. A PowerPC process
+therefore executes Apple's original slice directly; it never enters the façade or engine. The
+composition and byte comparison are tested synthetically, but actual Snow Leopard PowerPC/
+Rosetta behavior remains unvalidated.
 
-`insert_dylib` takes the whole fat file in one pass, byte-swapping every field it writes against
-each slice's own magic, keeping each slice's alignment, and shifting later slices when one
-grows. A slice it cannot patch is counted and stepped over; only a file where *every* slice
-failed is an error. Growth is why it is handed the container rather than one slice at a time:
-10.6's Security has no header padding to spare, so the command cannot be placed without moving
-what follows it.
+`insert_dylib` still takes Security's whole fat file in one pass. The libssl component instead
+uses the staged Mach-O parser/composer, which validates the manifest's exact ordered slice set,
+UUIDs, IDs, dependency list and signature layout before composing Intel façade plus unchanged
+extra slices. It requires no Xcode tools on the target.
 
 The finished file is renamed over the original, so no launch ever sees a half-written framework.
 
@@ -174,8 +210,15 @@ If a patched Security ever stops the machine from booting, the original is a har
 it. From another volume or single-user mode:
 
 ```
-ln -f /System/Library/Frameworks/Security.framework/Versions/A/Security.aquatransport-original \
+ln -f /System/Library/Frameworks/Security.framework/Versions/A/Security.original \
       /System/Library/Frameworks/Security.framework/Versions/A/Security
+```
+
+The libssl transaction keeps its byte-perfect signed recovery image at a fixed path, so the
+single-user/manual recovery operation is:
+
+```
+ln -f /usr/lib/libssl.0.9.8.dylib.original /usr/lib/libssl.0.9.8.dylib
 ```
 
 ### The signature has to be removed, not left invalid
@@ -191,12 +234,20 @@ Reproduced on 10.9.5 against a patched copy through `DYLD_FRAMEWORK_PATH`, with 
 framework untouched: TextEdit is `Killed: 9` with the signature left in place and launches
 normally with it stripped. A test that exercises only unsigned binaries misses this entirely.
 
+The same rule is enforced more narrowly for libssl. The manifest describes the exact signed
+pristine Apple slices. The recovery image remains byte-for-byte signed. The runtime delegate is
+derived only from that image, its sole `LC_CODE_SIGNATURE` command is removed from each signed
+slice, and only then is the equal-length install name rewritten from
+`/usr/lib/libssl.0.9.8.dylib` to `/usr/lib/libssl.0.9.8.apple`. Signed system Python and Ruby are
+used to prove the explicitly unsigned delegate loads without a code-signature kill on both Intel
+slices. A modified image with a stale signature is never installed.
+
 
 ### What a patch does not reach
 
-Processes already running keep the Security they mapped at launch, and a library already mapped
-survives both the file and the load command that named it. Newly launched processes are covered
-immediately; a reboot covers everything.
+Processes already running keep the Security or libssl images they mapped. Replacing or restoring
+either file changes only later mappings; a reboot covers everything, but the installer never
+initiates one.
 
 ### Staying out of a process
 
@@ -225,10 +276,15 @@ The `kTrustServices[]` list in `aquatransport_hooks_mac.c` selects TLS-only inst
 for trust daemons. It does not exclude them from modern TLS; `disabled.txt` is the
 explicit exclusion mechanism.
 
+For an Apple OpenSSL client, the façade itself is necessarily the canonical libssl mapping.
+`disabled.txt` instead makes the versioned engine entry reject the process, so the façade fixes
+its process-lifetime dispatch to the Apple delegate without mapping bridge behavior into any
+connection. Selection is never retried or hot-switched.
+
 ### Flags
 
-`flags.txt` in `/usr/share/aquatransport/` holds one flag name per line, read at runtime by
-every loaded copy of the library. Two flags are recognised:
+`flags.txt` in `/usr/share/aquatransport/config/` holds one flag name per line, read at runtime by
+every loaded copy of the library. These flags are recognised:
 
 ```
 disable-mtls   # hand client-certificate connections back to the system stack
@@ -272,17 +328,34 @@ Find one with `sudo find /private/var/folders -name 'aquatransport-*.log'`.
 it — the library stays loaded in processes that already have it, so removing the file is not a
 way to turn it off.
 
+Normal operation emits nothing. With `debug` explicitly enabled, the libssl façade emits exactly
+one process-level façade/delegate/engine ABI and dispatch selection. Each SSL connection observed
+through the façade's handshake-capable `SSL_connect`, `SSL_do_handshake`, `SSL_read`, `SSL_peek` or
+`SSL_write` entries then emits exactly one bridge or step-aside decision. This includes implicit
+handshakes started by read/write, repeated role-less handshake calls, and whole-process delegate
+pass-through when the engine is absent, rejected or incompatible. A bridged connection additionally
+reports the safe negotiated protocol/cipher and translated verification result where applicable.
+All of these events use the shared `tf_log()` mechanism and its existing destination; the façade
+links that implementation so early engine failures do not need another logger or switch. Events do
+not include SNI/account identity, payloads, HTTP headers or bodies, credentials, tokens,
+authentication headers, fixture secrets or key material.
+
 `install-macos.sh` updates the dylib with `rename(2)`, never an in-place write, so a load in
 progress never sees a partially written file.
 
 ## How the hooks are installed
 
-Both subsystems rebind symbol pointers with the vendored fishhook (`deps/fishhook/`).
-The engine collects its TLS, URL-rewrite, trust and eligible Maps/AirDrop hooks into
+Secure Transport, URL rewriting, trust and eligible Maps/AirDrop integration rebind symbol
+pointers with the vendored fishhook (`deps/fishhook/`). The engine collects those hooks into
 one registration, so existing images are scanned once. Trust services collect only
 the TLS group, and excluded processes register nothing. The separately loaded
 AirDrop adapter also registers its hooks in one batch. Fishhook retains each batch
 for images loaded later; provider matching and original-function lookup are unchanged.
+
+Apple OpenSSL 0.9.8 is not a fishhook group. Calls bound to the canonical install name enter the
+façade's 23 definitions directly; all other exports are dyld re-exports from the Apple delegate.
+Calls made internally by that two-level delegate remain bound to the delegate, which is why
+libssl-internal and implicit-handshake paths keep their measured stock/pass-through behavior.
 
 Every registration requires a symbol name **and an explicit list of import providers**.
 For example, `SSLRead` is hooked only when its import names Security.framework; an
@@ -1082,6 +1155,249 @@ that check is throttled to once a second. Unthrottled it costs a `stat()` for ea
 every HTTP request and a full open/read of `flags.txt` on every connection presenting a client
 certificate; a second is far below the granularity at which anyone edits these files.
 
+## OpenSSL 0.9.8 bridge
+
+Apple's OpenSSL 0.9.8, `/usr/lib/libssl.0.9.8.dylib`, is a TLS stack of its own beside Secure
+Transport, and nothing above reaches it. 10.6 – 10.8's `/usr/bin/curl` speaks through it, and
+so do Python's and Ruby's SSL modules through 10.9. It negotiates TLS 1.0 at most, which most
+hosts now refuse: stock 10.6.8 curl gets `tlsv1 alert protocol version` from github.com.
+On a supported build AquaTransport owns that canonical ABI through a small façade. The façade
+defines the 23 client entry points the bridge may replace and re-exports every other symbol from
+the retained Apple delegate. `src/mac/aquatransport_openssl098.c` supplies the modern
+implementations and runs each eligible connection over the caller's own socket while the caller
+keeps genuine 0.9.8 objects.
+
+### Façade, delegate and versioned engine
+
+The canonical Intel façade has install name `/usr/lib/libssl.0.9.8.dylib` and an
+`LC_REEXPORT_DYLIB` for `/usr/lib/libssl.0.9.8.apple`. The delegate is derived from the exact
+manifest-validated signed Apple image as described above; it is explicitly unsigned and retains
+Apple's implementation and every non-overridden export.
+
+At the first call to any of the 23 façade symbols, `pthread_once` resolves a complete original
+dispatch table from the already mapped delegate and soft-loads
+`/usr/share/aquatransport/aquatransport_engine.dylib`. It requests ABI `0x09800001` from the
+single exported `AQOpenSSL098BridgeV1` entry, passing the exact dispatch-table size. The engine
+returns a table only when the ABI, base-v1 table size, process eligibility and every Apple helper
+are compatible. The façade additionally requires every one of the 23 v1 replacement pointers to
+be non-null before selecting the engine. A larger append-only table remains compatible; a null
+member, missing original, missing or incompatible engine, rejected process, short table or
+wrong-version table selects whole-process Apple dispatch instead. Wrappers never fall back one
+member at a time. The façade retains the engine handle and selected table for the life of the
+process: no unload, retry or hot switch can mix implementations after selection.
+
+The delegate remains a two-level Mach-O image. Its internal calls to `SSL_read`, `SSL_write` and
+other Apple symbols remain inside the delegate rather than coming back through the façade. That
+is deliberate and is covered by the internal-call fixture; `BIO_f_ssl` and implicit handshakes
+therefore preserve their stock/pass-through boundaries.
+
+### Validated builds and transactional installation
+
+The manifest is an allow-list of exact Apple libssl identities, not a version-range guess:
+
+| macOS | build | façade status |
+| --- | --- | --- |
+| 10.9.5 | 13F1911 | validated and present in the manifest |
+| 10.8.5 | — | unvalidated; not installable |
+| 10.7.5 | — | unvalidated; not installable |
+| 10.6.8 | — | unvalidated; not installable, including real PowerPC/Rosetta behavior |
+
+The 13F1911 manifest row records the signed pristine SHA-256 plus every ordered slice's CPU type/
+subtype, UUID, install name, versions, dependencies and code-signature command/data layout. An
+unknown, modified or same-version different-build provider is refused before mutation.
+
+Local install/restore/reinstall validation on 13F1911 measured the pristine recovery SHA-256 as
+`a526546ae6d69e4aa1a79f101714fde7d911296ffb031eb0e50a7a6a242c042f`, with UUIDs
+`3F8ADCC3-AE3F-371C-A4D5-FF219D33E507` (`x86_64`) and
+`F92BD361-2640-359E-A2EB-AB84B78CA1AD` (`i386`). Restoration reproduced that hash exactly.
+The installed façade and derived delegate were `root:wheel` mode 0755, and the retained recovery
+was still the signed pristine image. Apple-signed system Python and Ruby mapped the explicitly
+unsigned delegate, initialized their OpenSSL bindings and exited normally in both Intel
+architectures. This evidence applies only to 10.9.5 build 13F1911; it does not graduate another
+security update or OS release.
+
+Installation prepares the unsigned delegate and composed façade on the target filesystem before
+publishing either. `/usr/lib/libssl.0.9.8.dylib.original` remains the byte-perfect signed recovery
+source; `/usr/share/aquatransport/openssl098-component.state` records the complete managed
+identities. Before the development installer writes any target file, it runs the component's
+read-only preflight against the staged manifest and current canonical/recovery tuple. A build
+absent from the manifest skips only this optional component and continues base/Security install;
+a manifest-supported build with an unrecognized tuple aborts the whole development install before
+its first system write. Before canonical replacement, `.openssl098-cache-pending` records an fsynced v2
+journal containing the exact starting and proposed canonical/delegate/state tuples. Atomic
+renames and durability barriers make every interruption recoverable. Install and restore serialize
+lock management with an advisory lock on the stable AquaTransport state directory, then publish a
+complete `.openssl098-component.lock` owner record by same-filesystem hard link before inspecting
+the journal. The owner record remains through final journal/temporary cleanup. Its PID is bound to
+the numeric kernel boot-time tuple; every PID that is currently live is conservatively treated as
+active, so timezone, locale, hidden process metadata and PID reuse can cause refusal but never live
+owner reclamation. The directory advisory lock makes stale removal, successor publication and
+owner-checked release one serialized operation; two reclaimers cannot remove each other's
+successor. A SIGKILL-stale owner is reclaimed when its recorded PID is definitely dead. A cache
+failure restores
+the signed pristine canonical and retries the cache; if that retry also fails, the validated
+journal remains for the next invocation. A zero cache-command status is not sufficient: for every
+Intel slice present, install requires the rebuilt cache map to contain canonical and delegate
+exactly once, while restore/recovery requires canonical exactly once and delegate zero times.
+Verification precedes journal removal and every destructive delegate/state cleanup. These map
+checks prove the transaction's cache-index path set, not whether dyld chooses cached or on-disk
+mapping at runtime; installed probes verify that separately with dyld mapping output. Restore
+validates the complete managed pair and recovery image, publishes pristine canonical first,
+rebuilds and verifies the cache, then removes only managed delegate/state metadata. No path
+performs an automatic reboot.
+
+The same component script accepts either exact `/` as root, requiring EUID 0, or a fully resolved
+absolute test root. Test roots must not contain escaping symlinks and use their fixture owner/group;
+the cache command receives that exact root. `tools/openssl098-facade-roots.sh` constructs isolated
+stock and façade roots only from the freshly staged façade, engine, helper, parser and manifest.
+`tools/openssl098-selftest.sh --facade-roots` and `--facade-diagnostics` select them with
+`DYLD_ROOT_PATH`, never the unrelated installed AquaTransport.
+
+### Scope
+
+Scope comes from the install name itself. Only clients bound to Apple's canonical
+`/usr/lib/libssl.0.9.8.dylib` load the façade. MacPorts, Homebrew, a private copy of 0.9.8 under
+another install name, statically linked OpenSSL and the engine's hidden static OpenSSL 3.5 never
+enter it. The self-test runs private-0.9.8 and static-3.5 controls in a process that can load the
+engine and observes no façade/delegate/engine dispatch for either. Original client entry points
+and configuration helpers are resolved only from the retained Apple delegate and Apple's exact
+libcrypto; if any is missing, the process never receives a partial modern table.
+
+`disabled.txt` excludes a process from the engine entry along with every other AquaTransport
+feature; the façade then fixes that process on Apple dispatch.
+
+### A connection on the engine
+
+At the first `SSL_connect`, or `SSL_do_handshake` in connect state, the bridge reads what the
+handshake needs from the 0.9.8 SSL through 0.9.8's own accessors — the socket (`SSL_get_fd`),
+the SNI name (`SSL_get_servername`), the verify mode — and opens an engine connection, a
+Shadow, whose read and write callbacks are that socket, behaving as 0.9.8's socket BIO does.
+From then on the façade wrappers answer for that SSL from the Shadow: the handshake, `SSL_read`,
+`SSL_peek`, `SSL_write`, `SSL_pending`, `SSL_get_error`, `SSL_shutdown`, `SSL_get_shutdown`
+and `SSL_set_shutdown`, the peer's certificates and the verify result. The close is
+`ssl3_shutdown`'s, which 3.5 keeps: a close_notify unless one is marked sent, 1 once both ways
+are closed, and with the caller's quiet shutdown nothing sent and both ways marked closed.
+`SSL_get_shutdown` says what the engine has sent and received, so Python, which reads a
+stream's end as clean only when it says a close_notify came, reads one. After a failed
+handshake it says what stock's would: a fatal alert received is marked, one sent is not, but
+for a server's alert in answer to the ClientHello on an SSLv23 method, which 0.9.8 reads
+before its record layer (`ssl23_get_server_hello`) and does not mark. The 0.9.8 SSL never
+handshakes and never touches the socket. Its callers read 0.9.8's structures directly (curl does), so the `SSL_CTX`, `SSL` and
+`X509`s stay 0.9.8's own; the peer's certificates are 0.9.8 `X509`s made from the engine's DER.
+
+A side table keyed on the SSL's address owns each Shadow. It never enters the engine's own
+table, which is keyed on Secure Transport contexts and evicts under pressure. An entry goes
+with `SSL_clear`, with an `SSL_connect` that starts a new connection on a finished SSL, when
+the SSL's descriptor is no longer the one decided on, and with `SSL_free` however it is called:
+0.9.8 frees an SSL itself in places, past the façade wrapper, so each SSL the bridge decides about
+carries an ex_data mark whose free callback drops its entry.
+
+Errors go onto 0.9.8's own queue as 0.9.8 would have put them there. A refused chain is 0.9.8's
+`14090086`, "certificate verify failed", which curl reports as its exit 60; an SSL reason that
+means the same in both keeps its number, so a received alert reads as stock's would; anything
+else carries the engine's text, under a library of its own, "Aqua Transport".
+
+Protocol policy is the engine's, unchanged: TLS 1.2 and 1.3, and 1.0/1.1 only with
+`allow-legacy-tls`, as for every Secure Transport connection it carries. A TLS 1.0/1.1-only
+server that stock 0.9.8 reaches is refused through the bridge until that flag is set. A
+renegotiation the server starts is followed, as stock follows it.
+
+The decision is made once per connection, before a byte is sent. A connection the bridge cannot
+carry as 0.9.8 would is left to 0.9.8 whole — stepped aside — and every later call for it goes
+to the original (`b098_decide` lists the cases): not the start of a client handshake, being a
+server's SSL or one 0.9.8 has begun; a transport other than one socket through `SSL_set_fd`; a
+client certificate, set or obtainable through a callback; an info callback or session callbacks,
+which expect to watch 0.9.8's own handshake; a chain check 0.9.8 would make differently
+("Trust", below); an SSL that will not take the ex_data mark that reclaims its entry; or, before
+10.9, a process without CoreFoundation handshaking off the main thread. 10.6's CoreFoundation
+initialises only on the main thread, and the engine's first trust evaluation would be what loads
+it (measured on 10.6.8: SIGTRAP in `__CFInitialize`). 10.7 and 10.8 are held to 10.6's rule,
+untested. Once the engine has started a handshake there is no going back: a failure is a
+failure, never retried on 0.9.8, since a downgrade an attacker can provoke is a downgrade.
+
+A message callback (`SSL_CTX_set_msg_callback`, which `curl -v` sets) is no reason to step
+aside: it is never called for a bridged connection, which has no 0.9.8 records to show it.
+Two ways in never reach the decision, and stay 0.9.8's whole. A handshake started implicitly,
+by `SSL_read`, `SSL_peek` or `SSL_write` on an SSL nothing has called `SSL_connect` or
+`SSL_do_handshake` on, runs on 0.9.8, as stock. `BIO_f_ssl`'s reads and writes call `SSL_read`
+and `SSL_write` inside the two-level delegate, where no façade wrapper sees them. On an SSL the
+bridge carries, they reach a 0.9.8 SSL that never handshook, which tries a handshake mid-stream
+and fails: closed, never in the clear.
+
+`SSL_do_handshake` on an SSL with no role yet is left to 0.9.8, which refuses it ("connection
+type not set"), as stock. `SSL_connect` on an SSL with no role yet first makes it a client's, as
+0.9.8's own `SSL_connect` does, before the bridge asks it anything. Ruby 1.8 calls it on a fresh
+`SSLv23_method` SSL, which 0.9.8 starts out as a server's, and 10.6.8's 0.9.8 answers some
+questions differently for a server: its `SSL_get_certificate` crashed there.
+
+### Trust
+
+Trust is stock 10.6's: 0.9.8's own check against the caller's store — what
+`SSL_CTX_load_verify_locations` loaded, or what the caller added — and then, only if that check
+failed for want of an issuer (errors 2, 19 and 20) and `OPENSSL_X509_TEA_DISABLE` is not set,
+Apple's Trust Evaluation Agent, which asks the keychain. The bridge makes 0.9.8y's
+`X509_verify_cert` step by step (`check098`), on 0.9.8's own objects and with 0.9.8's own
+functions wherever 0.9.8 has one: the chain built as 0.9.8 builds it, then
+`check_chain_extensions`, `check_trust`, and `internal_verify`'s signatures and dates. The
+caller's verify callback is called as stock calls it, on a genuine 0.9.8 `X509_STORE_CTX`, and
+`SSL_get_verify_result` says what stock's would. Under `SSL_VERIFY_PEER` a refused chain fails
+the handshake; under `SSL_VERIFY_NONE` (`curl -k`) the result is still reported, never
+`X509_V_OK` unchecked. The keychain step is SecTrust with the system's anchors, given what
+Apple's `X509_verify_cert` gives its agent: the leaf and the chain the server sent, pruned to
+the verify depth. What the agent builds from that is not bounded by the depth: with an
+intermediate in the keychain, a leaf pruned to itself at depth 1 or 0 passes through a chain of
+three, on stock and here alike. No host name goes into it: 0.9.8 checks none, and its
+callers check their own (curl does).
+
+The one step 0.9.8 cannot make is the signature check for the ECDSA and SHA-2 signatures most
+of the web now sends. The engine's OpenSSL 3.5 makes it, link by link, on each certificate's
+DER (`sig_error`), and nothing else — not the dates, not the keychain — has a say in it.
+
+What the bridge does not take on is stepped aside before the first byte: an application verify
+callback (`SSL_CTX_set_cert_verify_callback`), a purpose or trust other than SSL server's,
+verify flags such as CRL checks, a fixed time, policy checks or proxy certificates, a store
+with verification functions of its own, and an `SSL`, `X509_STORE_CTX` or `X509` not laid out
+as 0.9.8y's, which is checked once at run time against 0.9.8's own accessors.
+`X509_V_FLAG_CRL_CHECK_ALL` alone is carried: 0.9.8 reads it only after `CRL_CHECK`, so alone
+it checks nothing, and Ruby 2.0's default store sets it alone.
+
+The bridge behavior was measured against stock with the same keychain on 10.6.8 and 10.9.5 in
+both architectures, over
+fixtures for expired, wrong-name, self-signed, untrusted, rejected and client-only roots, bad
+signatures, critical extensions, path lengths and proxy certificates, the bridge's exits,
+callback traces and verify results are stock's. A leaf sent alone is among them: its missing
+issuer is 0.9.8's 20, so the keychain is asked, and a leaf whose root only the keychain trusts
+passes on both. Two differences are deliberate:
+
+- **Wider signature algorithms.** RSA-PSS, ECDSA with SHA-2 and Ed25519 verify where stock
+  fails the link with 7. That is the point of the bridge.
+- **Every link is verified every time.** 0.9.8 skips a link it verified before in the same
+  `X509` (its `valid` flag); the bridge reads no such flag. Stricter, never weaker.
+
+The older 10.6 result characterizes bridge/trust behavior; it does not satisfy the façade's
+install, signature, shared-cache, reboot, PowerPC/Rosetta and recovery graduation gates. As the
+support table states, 10.6–10.8 remain unvalidated for the façade.
+
+### Sessions, what is reported, threads
+
+Resumption is off for a bridged connection: `SSL_get1_session` and `SSL_get_session` give no
+session and `SSL_session_reused` says 0, so every bridged connection is a full handshake with a
+full check. A resumed one would skip the check, and its result and peer chain would have to
+travel with the session. The engine offers it none of its own either, since the Shadow has no
+peer id. `SSL_set_session` stays 0.9.8's, so a connection that steps aside may still resume.
+
+`SSL_get_version` and `SSL_get_current_cipher` report what a caller of 0.9.8 expects, as the
+Secure Transport hooks do ("Protocol and cipher compatibility reporting"): `TLSv1`, and the
+first of the caller's own enabled TLS 1.0 ciphers that claims no more than the wire — no more
+bits, and forward secrecy only if the wire has it — or else the weakest it has enabled. It is a
+label: when every TLS 1.0 cipher the caller enabled is stronger than the wire, the one reported
+overstates it. The debug log has the real protocol and suite.
+
+Threads follow 0.9.8's rule: one thread at a time per SSL, and the application's locking
+callbacks for what SSLs share. The side table's lock guards only the table, and the chain check
+reads the caller's store through the same 0.9.8 functions, under the same locks, as stock's
+does.
+
 ## Platform notes
 
 **Trust is the OS's job.** OpenSSL does the crypto; `SecTrustEvaluate` or CFNetwork makes
@@ -1197,27 +1513,40 @@ tools/uploadprobe.c     # a POST big enough to fill that buffer, in-memory body 
 tools/bigbufprobe.c     # the sizes a direct Secure Transport caller may pass and CFNetwork never
                         # does: a megabyte through one SSLWrite, and an SSLRead buffer whose
                         # length does not fit in an int
+tools/tls-fixtures.sh   # local TLS servers under two test CAs -- valid, expired, wrong name,
+                        # self-signed, untrusted, TLS 1.0 only, renegotiating, and the chains
+                        # 0.9.8's own checks are about -- for the OpenSSL 0.9.8 bridge's cases
+tools/ssl098probe.c     # an OpenSSL 0.9.8 client with the knobs callers turn: verify modes and
+                        # callbacks, threads, reuse, sessions; built on Apple's 0.9.8, a private
+                        # copy and the static 3.5, so scope can be shown
+tools/openssl098-selftest.sh
+                        # the bridge's cases, compared with stock where stock reaches the server
 ```
 
-To exercise the patch end-to-end without installing it, point one process at a patched copy of
-the framework. `AQ_SECURITY_PATH` patches a copy, `DYLD_FRAMEWORK_PATH` makes one process use
-it, and the system framework is never touched:
+To exercise the OpenSSL façade end to end without installing it, use the fresh staged artifacts
+and isolated roots. The root builder validates the exact local pristine libssl and manifest,
+derives an unsigned delegate, composes the façade root, and also constructs a byte-identical
+stock root. `DYLD_ROOT_PATH` is confined to each probe by the scripts; neither root is `/` and
+the unrelated installed AquaTransport is rejected as an input:
 
 ```
-cp -R /System/Library/Frameworks/Security.framework /tmp/fw/
-sudo AQ_SECURITY_PATH=/tmp/fw/Security.framework/Versions/A/Security ./install-macos.sh install
-DYLD_FRAMEWORK_PATH=/tmp/fw ./build/httpsprobe https://api.twitter.com/   # HTTP 404
-./build/httpsprobe https://api.twitter.com/                               # FAIL err=-9824
+./build-macos.sh
+bash tools/check-openssl098-facade.sh
+bash tools/openssl098-selftest.sh --facade-diagnostics
+FIXTURES=build/fixtures bash tools/openssl098-selftest.sh --facade-roots
 ```
 
 ## Coverage
 
-Only apps that use Secure Transport are affected. Apps bundling their own TLS (Chromium
-and Electron, Go, current bundled OpenSSL) are unreachable — but they also ship modern TLS
-already, so they are not broken. The real gap is software linking the system's OpenSSL
-0.9.8, notably Python 2.7's `ssl` module: broken *and* unreachable by this design.
+Apps that use Secure Transport are affected, and so are clients of Apple's OpenSSL 0.9.8,
+`/usr/lib/libssl.0.9.8.dylib`: curl through 10.8, and Python's and Ruby's SSL modules. A 0.9.8
+connection the engine cannot carry as 0.9.8 would is left to 0.9.8 (`b098_decide` lists when);
+Ruby 2.0's, on 10.9, are, since its SSL module sets an info callback on every connection.
+Apps bundling their own TLS (Chromium and Electron, Go, current bundled OpenSSL, a private
+copy of 0.9.8) are unreachable — but most of them also ship modern TLS already, so they are not
+broken.
 
-Coverage is decided at launch and holds from the process's first instruction: there is no
-interval in which a process is running but not yet covered. What a patch does not reach is
-processes that were already running when it was applied — they keep the Security they mapped,
-and a reboot is what clears them.
+Secure Transport coverage is decided when Security's loader is mapped. OpenSSL 0.9.8 coverage is
+decided when a process maps canonical libssl; its façade selects engine or delegate exactly once
+at the first dispatched call. Processes that already mapped the prior Security or libssl image
+keep it until exit. A reboot clears them, but installation and restoration only recommend one.
