@@ -28,21 +28,6 @@ done
 [ -f "$SECURITY" ] && [ ! -L "$SECURITY" ] ||
   fail "Security image is missing or not a regular file: $SECURITY"
 
-# A clean host has neither an AquaTransport load command nor a saved recovery. A recovery beside
-# an apparently clean canonical is an incomplete/stale transaction, not evidence of cleanliness.
-if ! LC_ALL=C /usr/bin/grep -q -a -F aquatransport.dylib "$SECURITY"; then
-  [ ! -e "$RECOVERY" ] ||
-    fail "Security recovery exists without a current AquaTransport patch: $RECOVERY"
-  echo clean
-  exit 0
-fi
-
-LC_ALL=C /usr/bin/grep -q -a -F "$EXPECTED_LOADER" "$SECURITY" ||
-  fail "Security has an unrecognized AquaTransport load command: $SECURITY"
-[ -f "$RECOVERY" ] && [ ! -L "$RECOVERY" ] ||
-  fail "patched Security has no regular recovery image: $RECOVERY"
-[ -x "$INSERT_DYLIB" ] || fail "missing deterministic Security patch helper: $INSERT_DYLIB"
-
 product_version=$(/usr/bin/sw_vers -productVersion)
 product_build=$(/usr/bin/sw_vers -buildVersion)
 case "$product_version/$product_build" in
@@ -55,6 +40,26 @@ case "$product_version/$product_build" in
     fail "no trusted Security recovery identity for $product_version/$product_build"
     ;;
 esac
+
+# A clean host is trusted by exact source identity, never by the absence of a string. A recovery
+# beside an apparently clean canonical is an incomplete/stale transaction, not evidence of
+# cleanliness. Return the selected pristine path for both clean and managed hosts.
+if ! LC_ALL=C /usr/bin/grep -q -a -F aquatransport.dylib "$SECURITY"; then
+  [ ! -e "$RECOVERY" ] ||
+    fail "Security recovery exists without a current AquaTransport patch: $RECOVERY"
+  actual_security_sha=$(/usr/bin/shasum -a 256 "$SECURITY" | /usr/bin/awk '{print $1}')
+  [ "$actual_security_sha" = "$expected_recovery_sha" ] ||
+    fail "clean Security hash is untrusted for $product_version/$product_build: $actual_security_sha"
+  echo "$SECURITY"
+  exit 0
+fi
+
+LC_ALL=C /usr/bin/grep -q -a -F "$EXPECTED_LOADER" "$SECURITY" ||
+  fail "Security has an unrecognized AquaTransport load command: $SECURITY"
+[ -f "$RECOVERY" ] && [ ! -L "$RECOVERY" ] ||
+  fail "patched Security has no regular recovery image: $RECOVERY"
+[ -x "$INSERT_DYLIB" ] || fail "missing deterministic Security patch helper: $INSERT_DYLIB"
+
 actual_recovery_sha=$(/usr/bin/shasum -a 256 "$RECOVERY" | /usr/bin/awk '{print $1}')
 [ "$actual_recovery_sha" = "$expected_recovery_sha" ] ||
   fail "Security recovery hash is untrusted for $product_version/$product_build: $actual_recovery_sha"

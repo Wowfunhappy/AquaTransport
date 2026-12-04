@@ -290,6 +290,8 @@ chmod 755 "$ST/aquatransport-macho-rewrite-id"
 cp "$DIR/src/mac/openssl098-supported-builds.tsv" "$ST/"
 cp "$DIR/tools/openssl098-macho.py" "$ST/"
 chmod 755 "$ST/openssl098-macho.py"
+cp "$DIR/tools/select-openssl098-pristine.sh" "$ST/"
+chmod 755 "$ST/select-openssl098-pristine.sh"
 lipo -create "$OBJDIR/aquatransport-anisette-x86_64" "$OBJDIR/aquatransport-anisette-i386" -output "$ST/aquatransport-anisette"
 cp "$DIR/src/mac/org.aquatransport.anisette.plist" "$ST/"
 lipo -create "$OBJDIR/aquatransport_safari-x86_64.dylib" "$OBJDIR/aquatransport_safari-i386.dylib" -output "$ST/aquatransport_safari.dylib"
@@ -317,22 +319,14 @@ PATH="$AIR_CC_DIR:/usr/bin:/bin:/usr/sbin:/sbin" CC="$AQ_CC" CXX="$AQ_CC" \
 # The private pair are this system's own 0.9.8 dylibs under @executable_path install names, so
 # they are byte-for-byte the same code as Apple's and differ only in where they are found.
 echo "==> building the OpenSSL 0.9.8 probes"
-APPLE_SSL098=/usr/lib/libssl.0.9.8.dylib
-if /usr/bin/otool -L "$APPLE_SSL098" | /usr/bin/grep -q -F /usr/lib/libssl.0.9.8.apple; then
-  APPLE_SSL098=/usr/lib/libssl.0.9.8.dylib.original
-  [ -f "$APPLE_SSL098" ] || {
-    echo "installed OpenSSL facade has no pristine recovery image: $APPLE_SSL098" >&2
-    exit 1
-  }
-  if /usr/bin/otool -L "$APPLE_SSL098" | /usr/bin/grep -q -F /usr/lib/libssl.0.9.8.apple; then
-    echo "OpenSSL recovery image unexpectedly depends on the installed delegate: $APPLE_SSL098" >&2
-    exit 1
-  fi
-  /usr/bin/python "$DIR/tools/openssl098-macho.py" validate pristine \
-    "$DIR/src/mac/openssl098-supported-builds.tsv" \
-    "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/sw_vers -buildVersion)" "$APPLE_SSL098"
-  echo "    stock probes: using manifest-validated pristine recovery from the installed component"
-fi
+APPLE_SSL098=$("$DIR/tools/select-openssl098-pristine.sh" \
+  "$ST/openssl098-supported-builds.tsv" "$ST/openssl098-macho.py" \
+  "$ST/libssl.0.9.8.facade-intel.dylib" "$ST/aquatransport-macho-rewrite-id" \
+  /usr/lib/libssl.0.9.8.dylib /usr/lib/libssl.0.9.8.dylib.original \
+  /usr/lib/libssl.0.9.8.apple /usr/share/aquatransport/openssl098-component.state \
+  /usr/share/aquatransport/.openssl098-cache-pending \
+  "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/sw_vers -buildVersion)")
+echo "    stock probes: using exact selected Apple source $APPLE_SSL098"
 P098="$BUILD/private098"; rm -rf "$P098"; mkdir -p "$P098"
 cp "$APPLE_SSL098" "$P098/libssl.0.9.8.dylib"
 cp /usr/lib/libcrypto.0.9.8.dylib "$P098/libcrypto.0.9.8.dylib"

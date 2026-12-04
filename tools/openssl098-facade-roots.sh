@@ -6,12 +6,17 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CC=${AQUATRANSPORT_CC:-/usr/bin/clang}
 DEFAULT_STAGE="$ROOT/build/stage/usr/share/aquatransport"
 STAGE_REQUESTED=${AQUATRANSPORT_STAGE_DIR:-$DEFAULT_STAGE}
-PRISTINE=${AQUATRANSPORT_PRISTINE_LIBSSL:-/usr/lib/libssl.0.9.8.dylib.original}
+PRISTINE_OVERRIDE=${AQUATRANSPORT_PRISTINE_LIBSSL:-}
 CANONICAL=/usr/lib/libssl.0.9.8.dylib
+RECOVERY=/usr/lib/libssl.0.9.8.dylib.original
+DELEGATE=/usr/lib/libssl.0.9.8.apple
+COMPONENT_STATE=/usr/share/aquatransport/openssl098-component.state
+COMPONENT_PENDING=/usr/share/aquatransport/.openssl098-cache-pending
 SECURITY=/System/Library/Frameworks/Security.framework/Versions/A/Security
 SECURITY_RECOVERY="$SECURITY.original"
 INSTALLED_DIR=/usr/share/aquatransport
 SECURITY_VALIDATOR="$ROOT/tools/validate-security-install.sh"
+PRISTINE_SELECTOR="$ROOT/tools/select-openssl098-pristine.sh"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -76,7 +81,6 @@ FACADE="$STAGE/libssl.0.9.8.facade-intel.dylib"
 ENGINE="$STAGE/aquatransport_engine.dylib"
 HELPER="$STAGE/aquatransport-macho-rewrite-id"
 MANIFEST="$STAGE/openssl098-supported-builds.tsv"
-[ -f "$PRISTINE" ] || fail "missing exact pristine Apple libssl: $PRISTINE"
 [ -f "$CANONICAL" ] || fail "missing system libssl: $CANONICAL"
 [ -f "$FACADE" ] || fail "missing freshly staged facade: $FACADE"
 [ -f "$ENGINE" ] || fail "missing freshly staged engine: $ENGINE"
@@ -97,9 +101,20 @@ expected_sha=$(/usr/bin/awk -F '\t' -v version="$product_version" -v build="$pro
   !/^#/ && NF && $1 == "openssl098-v2" && $2 == version && $3 == build && NF == 9 { print $4 }
 ' "$MANIFEST")
 [ -n "$expected_sha" ] || fail "supported manifest record is malformed"
+[ -x "$PRISTINE_SELECTOR" ] || fail "missing libssl pristine selector: $PRISTINE_SELECTOR"
+if [ -n "$PRISTINE_OVERRIDE" ]; then
+  PRISTINE=$PRISTINE_OVERRIDE
+  PRISTINE=$($PRISTINE_SELECTOR "$MANIFEST" "$STAGE/openssl098-macho.py" "$FACADE" \
+    "$HELPER" "$PRISTINE" "$PRISTINE.aq-no-recovery" "$PRISTINE.aq-no-delegate" \
+    "$PRISTINE.aq-no-state" "$PRISTINE.aq-no-pending" "$product_version" \
+    "$product_build") || exit 1
+else
+  PRISTINE=$($PRISTINE_SELECTOR "$MANIFEST" "$STAGE/openssl098-macho.py" "$FACADE" \
+    "$HELPER" "$CANONICAL" "$RECOVERY" "$DELEGATE" "$COMPONENT_STATE" \
+    "$COMPONENT_PENDING" "$product_version" "$product_build") || exit 1
+fi
 actual_sha=$(/usr/bin/shasum -a 256 "$PRISTINE" | /usr/bin/awk '{print $1}')
-[ "$actual_sha" = "$expected_sha" ] ||
-  fail "pristine libssl hash $actual_sha does not match manifest $expected_sha"
+[ "$actual_sha" = "$expected_sha" ] || fail "selected pristine libssl has the wrong checksum"
 
 # Validate the host before constructing anything a stock probe can use. A patched image is
 # eligible only when its recovery is source-anchored for this OS identity, its canonical is the
@@ -107,7 +122,6 @@ actual_sha=$(/usr/bin/shasum -a 256 "$PRISTINE" | /usr/bin/awk '{print $1}')
 [ -x "$SECURITY_VALIDATOR" ] || fail "missing Security install validator: $SECURITY_VALIDATOR"
 PRISTINE_SECURITY=$("$SECURITY_VALIDATOR" "$STAGE" "$SECURITY" "$SECURITY_RECOVERY" \
   "$INSTALLED_DIR") || exit 1
-[ "$PRISTINE_SECURITY" != clean ] || PRISTINE_SECURITY=""
 
 WORK="$ROOTS/work"
 STOCK_LIB="$ROOTS/stock/usr/lib"
@@ -119,20 +133,18 @@ mkdir -p "$WORK" "$STOCK_LIB" "$FACADE_LIB" "$FACADE_AQ" "$ROOT_BIN"
 # A development host may already have AquaTransport's Security load command installed. Any
 # inserted trust fixture links Security, so a libssl-only DYLD_ROOT_PATH would otherwise fall back
 # to that patched system image and silently bring an installed engine into an offline comparison.
-# Give both roots the byte-identical pristine Security image whenever the host is patched.
-if [ -n "$PRISTINE_SECURITY" ]; then
-  for root in "$ROOTS/stock" "$ROOTS/facade"; do
-    root_security="$root/System/Library/Frameworks/Security.framework/Versions/A"
-    mkdir -p "$root_security"
-    cp "$PRISTINE_SECURITY" "$root_security/Security"
-    cmp "$PRISTINE_SECURITY" "$root_security/Security"
-  done
-fi
+# Give both roots the exact source-anchored pristine Security image on every supported host, so
+# no stock/private probe can fall through to an ambient installed AquaTransport image.
+for root in "$ROOTS/stock" "$ROOTS/facade"; do
+  root_security="$root/System/Library/Frameworks/Security.framework/Versions/A"
+  mkdir -p "$root_security"
+  cp "$PRISTINE_SECURITY" "$root_security/Security"
+  cmp "$PRISTINE_SECURITY" "$root_security/Security"
+done
 
 snapshot() {
   /usr/bin/shasum -a 256 "$CANONICAL" "$PRISTINE" "$FACADE" "$ENGINE" "$HELPER" "$MANIFEST"
-  [ -z "$PRISTINE_SECURITY" ] ||
-    /usr/bin/shasum -a 256 "$SECURITY" "$PRISTINE_SECURITY"
+  /usr/bin/shasum -a 256 "$SECURITY" "$PRISTINE_SECURITY"
 }
 snapshot > "$WORK/sources.before"
 

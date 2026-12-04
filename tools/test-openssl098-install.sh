@@ -5,7 +5,8 @@ set -eu
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
 INSTALLER="$REPO/tools/install-openssl098-component.sh"
 STAGE="$REPO/build/stage/usr/share/aquatransport"
-PRISTINE="${AQUATRANSPORT_PRISTINE_LIBSSL:-/usr/lib/libssl.0.9.8.dylib.original}"
+PRISTINE_OVERRIDE="${AQUATRANSPORT_PRISTINE_LIBSSL:-}"
+SELECTOR="$REPO/tools/select-openssl098-pristine.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-openssl098-install.XXXXXX")"
 WORK="$(cd "$WORK" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
@@ -14,7 +15,6 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 sha() { /usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print $1}'; }
 
 [ -x "$INSTALLER" ] || fail "component installer does not exist: $INSTALLER"
-[ -f "$PRISTINE" ] || fail "missing pristine Apple libssl fixture: $PRISTINE"
 for file in libssl.0.9.8.facade-intel.dylib aquatransport-macho-rewrite-id \
   openssl098-macho.py \
   openssl098-supported-builds.tsv; do
@@ -31,6 +31,22 @@ chmod 755 "$PAYLOAD/aquatransport-macho-rewrite-id"
 MANIFEST="$PAYLOAD/openssl098-supported-builds.tsv"
 first_schema=$(/usr/bin/awk -F '\t' '!/^#/ && NF { print $1; exit }' "$MANIFEST")
 [ "$first_schema" = openssl098-v2 ] || fail "fresh staged manifest is not schema v2"
+product_version=$(/usr/bin/sw_vers -productVersion)
+product_build=$(/usr/bin/sw_vers -buildVersion)
+if [ -n "$PRISTINE_OVERRIDE" ]; then
+  PRISTINE=$("$SELECTOR" "$MANIFEST" "$PAYLOAD/openssl098-macho.py" \
+    "$PAYLOAD/libssl.0.9.8.facade-intel.dylib" "$PAYLOAD/aquatransport-macho-rewrite-id" \
+    "$PRISTINE_OVERRIDE" "$PRISTINE_OVERRIDE.aq-no-recovery" \
+    "$PRISTINE_OVERRIDE.aq-no-delegate" "$PRISTINE_OVERRIDE.aq-no-state" \
+    "$PRISTINE_OVERRIDE.aq-no-pending" "$product_version" "$product_build")
+else
+  PRISTINE=$("$SELECTOR" "$MANIFEST" "$PAYLOAD/openssl098-macho.py" \
+    "$PAYLOAD/libssl.0.9.8.facade-intel.dylib" "$PAYLOAD/aquatransport-macho-rewrite-id" \
+    /usr/lib/libssl.0.9.8.dylib /usr/lib/libssl.0.9.8.dylib.original \
+    /usr/lib/libssl.0.9.8.apple /usr/share/aquatransport/openssl098-component.state \
+    /usr/share/aquatransport/.openssl098-cache-pending "$product_version" "$product_build")
+fi
+[ -f "$PRISTINE" ] || fail "missing selected pristine Apple libssl fixture: $PRISTINE"
 PRISTINE_SHA="$(sha "$PRISTINE")"
 
 CACHE="$WORK/cache command"

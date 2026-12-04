@@ -18,9 +18,24 @@ fi
 
 [ -x "$HELPER" ] || { echo "FAIL: helper is not executable: $HELPER"; exit 1; }
 
-PRISTINE="${AQUATRANSPORT_PRISTINE_LIBSSL:-}"
-if [ -z "$PRISTINE" ] && [ -f /usr/lib/libssl.0.9.8.dylib.original ]; then
-  PRISTINE=/usr/lib/libssl.0.9.8.dylib.original
+STAGE="${AQUATRANSPORT_STAGE_DIR:-$DIR/build/stage/usr/share/aquatransport}"
+PRISTINE_OVERRIDE="${AQUATRANSPORT_PRISTINE_LIBSSL:-}"
+product_version=$(/usr/bin/sw_vers -productVersion)
+product_build=$(/usr/bin/sw_vers -buildVersion)
+if [ -n "$PRISTINE_OVERRIDE" ]; then
+  PRISTINE=$("$DIR/tools/select-openssl098-pristine.sh" \
+    "$STAGE/openssl098-supported-builds.tsv" "$STAGE/openssl098-macho.py" \
+    "$STAGE/libssl.0.9.8.facade-intel.dylib" "$STAGE/aquatransport-macho-rewrite-id" \
+    "$PRISTINE_OVERRIDE" "$PRISTINE_OVERRIDE.aq-no-recovery" \
+    "$PRISTINE_OVERRIDE.aq-no-delegate" "$PRISTINE_OVERRIDE.aq-no-state" \
+    "$PRISTINE_OVERRIDE.aq-no-pending" "$product_version" "$product_build")
+else
+  PRISTINE=$("$DIR/tools/select-openssl098-pristine.sh" \
+    "$STAGE/openssl098-supported-builds.tsv" "$STAGE/openssl098-macho.py" \
+    "$STAGE/libssl.0.9.8.facade-intel.dylib" "$STAGE/aquatransport-macho-rewrite-id" \
+    /usr/lib/libssl.0.9.8.dylib /usr/lib/libssl.0.9.8.dylib.original \
+    /usr/lib/libssl.0.9.8.apple /usr/share/aquatransport/openssl098-component.state \
+    /usr/share/aquatransport/.openssl098-cache-pending "$product_version" "$product_build")
 fi
 
 "$CC" -std=c99 -Wall -Wextra -Werror -O2 \
@@ -54,7 +69,6 @@ if [ -n "$PRISTINE" ]; then
   }
 
   if [ "$(/usr/bin/sw_vers -buildVersion)" = 13F1911 ]; then
-    STAGE="${AQUATRANSPORT_STAGE_DIR:-$DIR/build/stage/usr/share/aquatransport}"
     FACADE="$STAGE/libssl.0.9.8.facade-intel.dylib"
     ENGINE="$STAGE/aquatransport_engine.dylib"
     [ -f "$FACADE" ] || { echo "FAIL: missing fresh staged facade: $FACADE" >&2; exit 1; }

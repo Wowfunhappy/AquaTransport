@@ -4,7 +4,9 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 STAGE="$ROOT/build/stage/usr/share/aquatransport"
-SYSTEM_SECURITY=/System/Library/Frameworks/Security.framework/Versions/A/Security.original
+SYSTEM_SECURITY_CANONICAL=/System/Library/Frameworks/Security.framework/Versions/A/Security
+SYSTEM_SECURITY_RECOVERY="$SYSTEM_SECURITY_CANONICAL.original"
+SYSTEM_INSTALLED=/usr/share/aquatransport
 VALIDATOR="$ROOT/tools/validate-security-install.sh"
 ROOT_BUILDER="$ROOT/tools/openssl098-facade-roots.sh"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-security-validation.XXXXXX")
@@ -12,9 +14,12 @@ cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT HUP INT TERM
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
-[ -f "$SYSTEM_SECURITY" ] || fail "missing installed Security recovery fixture"
 [ -f "$STAGE/aquatransport.dylib" ] || fail "missing staged loader"
 [ -f "$STAGE/aquatransport_engine.dylib" ] || fail "missing staged engine"
+SYSTEM_SECURITY=$("$VALIDATOR" "$STAGE" "$SYSTEM_SECURITY_CANONICAL" \
+  "$SYSTEM_SECURITY_RECOVERY" "$SYSTEM_INSTALLED") ||
+  fail "cannot select an exact host Security source"
+[ -f "$SYSTEM_SECURITY" ] || fail "selected Security source is missing: $SYSTEM_SECURITY"
 
 BASE="$TMP/base"
 mkdir -p "$BASE/installed"
