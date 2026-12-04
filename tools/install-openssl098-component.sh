@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 
 fail() { echo "openssl098 component: $*" >&2; exit 1; }
 usage() {
-  echo "usage: $0 preflight|install|restore --root ROOT --payload DIR --manifest FILE --cache-command PATH" >&2
+  echo "usage: $0 preflight|install|restore --root ROOT --payload DIR --manifest FILE --cache-command PATH --cache-verifier PATH" >&2
   exit 2
 }
 
@@ -17,7 +17,7 @@ usage() {
 ACTION="$1"
 shift
 case "$ACTION" in preflight|install|restore) ;; *) usage ;; esac
-ROOT= PAYLOAD= MANIFEST= CACHE_COMMAND=
+ROOT= PAYLOAD= MANIFEST= CACHE_COMMAND= CACHE_VERIFIER=
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || usage
   case "$1" in
@@ -25,12 +25,13 @@ while [ "$#" -gt 0 ]; do
     --payload) [ -z "$PAYLOAD" ] || usage; PAYLOAD="$2" ;;
     --manifest) [ -z "$MANIFEST" ] || usage; MANIFEST="$2" ;;
     --cache-command) [ -z "$CACHE_COMMAND" ] || usage; CACHE_COMMAND="$2" ;;
+    --cache-verifier) [ -z "$CACHE_VERIFIER" ] || usage; CACHE_VERIFIER="$2" ;;
     *) usage ;;
   esac
   shift 2
 done
 [ -n "$ROOT" ] && [ -n "$PAYLOAD" ] && [ -n "$MANIFEST" ] &&
-  [ -n "$CACHE_COMMAND" ] || usage
+  [ -n "$CACHE_COMMAND" ] && [ -n "$CACHE_VERIFIER" ] || usage
 
 validate_absolute_dir() {
   value="$1" label="$2"
@@ -56,6 +57,8 @@ validate_absolute_dir "$PAYLOAD" payload
 validate_absolute_file "$MANIFEST" manifest
 validate_absolute_file "$CACHE_COMMAND" cache-command
 [ -x "$CACHE_COMMAND" ] || fail "cache-command is not executable"
+validate_absolute_file "$CACHE_VERIFIER" cache-verifier
+[ -x "$CACHE_VERIFIER" ] || fail "cache-verifier is not executable"
 [ "$MANIFEST" = "$PAYLOAD/openssl098-supported-builds.tsv" ] ||
   fail "manifest must be the resolved staged manifest inside the payload"
 
@@ -86,7 +89,8 @@ for target in usr usr/lib usr/share usr/share/aquatransport \
   System/Library/CoreServices/SystemVersion.plist \
   usr/lib/libssl.0.9.8.dylib usr/lib/libssl.0.9.8.dylib.original \
   usr/lib/libssl.0.9.8.apple usr/share/aquatransport/openssl098-component.state \
-  usr/share/aquatransport/.openssl098-cache-pending; do
+  usr/share/aquatransport/.openssl098-cache-pending \
+  usr/share/aquatransport/.openssl098-component.lock; do
   check_target_chain "$target"
 done
 
@@ -98,6 +102,7 @@ ORIGINAL="$LIBDIR/libssl.0.9.8.dylib.original"
 DELEGATE="$LIBDIR/libssl.0.9.8.apple"
 STATE="$AQDIR/openssl098-component.state"
 PENDING="$AQDIR/.openssl098-cache-pending"
+LOCK_PATH="$AQDIR/.openssl098-component.lock"
 
 [ -d "$LIBDIR" ] || fail "target lib directory is missing"
 if [ -d "$AQDIR" ]; then
@@ -167,13 +172,56 @@ crash_if() {
   if [ "${AQ_INSTALL_CRASH_PHASE:-}" = "$1" ]; then /bin/kill -9 "$$"; fi
 }
 run_cache() { AQ_INSTALL_ROOT="$ROOT" "$CACHE_COMMAND"; }
+verify_cache() {
+  expected_action="$1"
+  cache_architectures=$(/usr/bin/python "$MACHO_TOOL" architectures "$CANONICAL") || {
+    echo "openssl098 component: cannot determine cache architectures" >&2
+    return 1
+  }
+  relevant=0
+  verify_status=0
+  for cache_arch in $cache_architectures; do
+    case "$cache_arch" in
+      i386|x86_64)
+        relevant=$((relevant + 1))
+        if ! AQ_INSTALL_ROOT="$ROOT" AQ_INSTALL_CANONICAL="$CANONICAL" \
+            AQ_INSTALL_DELEGATE="$DELEGATE" \
+            "$CACHE_VERIFIER" "$expected_action" "$cache_arch"; then
+          verify_status=1
+        fi
+        ;;
+    esac
+  done
+  [ "$relevant" -gt 0 ] || {
+    echo "openssl098 component: no relevant Intel cache architectures" >&2
+    return 1
+  }
+  return "$verify_status"
+}
+boot_signature() {
+  boot_description=$(/usr/sbin/sysctl -n kern.boottime 2>/dev/null |
+    /usr/bin/awk '
+      {
+        for (i = 1; i <= NF; i++) {
+          if ($i == "sec") { sec=$(i + 2); gsub(/,/, "", sec) }
+          if ($i == "usec") { usec=$(i + 2); gsub(/[^0-9]/, "", usec) }
+        }
+      }
+      END { if (sec !~ /^[0-9]+$/ || usec !~ /^[0-9]+$/) exit 1; print sec ":" usec }
+    ') || return 1
+  [ -n "$boot_description" ] || return 1
+  printf '%s\n' "$boot_description" | /usr/bin/shasum -a 256 |
+    /usr/bin/awk '{print $1}'
+}
 
 if [ "$ROOT" = / ]; then
   FIXTURE_UID=0
   FIXTURE_GID=0
+  LOCK_TEST_MODE=0
 else
   FIXTURE_UID="$(uid_of "$ROOT")"
   FIXTURE_GID="$(gid_of "$ROOT")"
+  LOCK_TEST_MODE=1
 fi
 
 identity() {
@@ -224,6 +272,194 @@ record_value() {
     $1 == wanted { if (++count > 1) exit 2; print substr($0, length(wanted) + 2) }
     END { if (count != 1) exit 3 }
   ' "$file"
+}
+
+LOCK_HELD=0
+LOCK_BOOT=""
+LOCK_SCRATCH=""
+
+lock_record_operation() {
+  operation="$1"
+  /usr/bin/python - "$operation" "$AQDIR" "$LOCK_PATH" \
+    "$FIXTURE_UID" "$FIXTURE_GID" "$$" "$LOCK_BOOT" "$LOCK_TEST_MODE" <<'PY_EOF'
+import errno
+import fcntl
+import os
+import stat
+import sys
+import time
+
+operation, state_dir, lock_path = sys.argv[1:4]
+expected_uid, expected_gid, owner_pid = [int(value) for value in sys.argv[4:7]]
+owner_boot = sys.argv[7]
+test_mode = sys.argv[8] == '1'
+expected = ('schema=openssl098-lock-v2\n'
+            'pid=%d\n'
+            'boot_sha256=%s\n') % (owner_pid, owner_boot)
+
+def abort(message, status=4):
+    sys.stderr.write(message + '\n')
+    raise SystemExit(status)
+
+def read_record(path):
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        abort('component lock path is unsafe')
+    if stat.S_IMODE(info.st_mode) != 0644 or info.st_uid != expected_uid or info.st_gid != expected_gid:
+        abort('component lock metadata is unsafe')
+    handle = open(path, 'rb')
+    try:
+        data = handle.read(4097)
+    finally:
+        handle.close()
+    if len(data) > 4096:
+        abort('component lock owner is malformed')
+    values = {}
+    for line in data.splitlines():
+        fields = line.split('=', 1)
+        if len(fields) != 2 or fields[0] in values or fields[0] not in ('schema', 'pid', 'boot_sha256'):
+            abort('component lock owner is malformed')
+        values[fields[0]] = fields[1]
+    if set(values) != set(('schema', 'pid', 'boot_sha256')):
+        abort('component lock owner is malformed')
+    if values['schema'] != 'openssl098-lock-v2':
+        abort('component lock owner schema is unknown')
+    try:
+        pid = int(values['pid'])
+    except ValueError:
+        abort('component lock owner PID is malformed')
+    boot = values['boot_sha256']
+    if pid <= 0 or len(boot) != 64 or any(ch not in '0123456789abcdef' for ch in boot):
+        abort('component lock owner identity is malformed')
+    return data, pid, boot
+
+def pid_is_live(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError as error:
+        return error.errno == errno.EPERM
+
+def pause_if(phase):
+    if not test_mode or os.environ.get('AQ_INSTALL_TEST_LOCK_PAUSE_PHASE') != phase:
+        return
+    ready = os.environ.get('AQ_INSTALL_TEST_LOCK_PAUSE_READY', '')
+    release = os.environ.get('AQ_INSTALL_TEST_LOCK_PAUSE_RELEASE', '')
+    if not ready.startswith('/') or not release.startswith('/'):
+        abort('test lock pause paths must be absolute')
+    marker = os.open(ready, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0600)
+    os.close(marker)
+    while not os.path.exists(release):
+        time.sleep(0.05)
+
+def lock_directory(directory_fd):
+    contended = os.environ.get('AQ_INSTALL_TEST_LOCK_CONTENDED_READY', '') if test_mode else ''
+    if not contended:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        return
+    if not contended.startswith('/'):
+        abort('test lock contention path must be absolute')
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except IOError as error:
+        if error.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        marker = os.open(contended, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0600)
+        os.close(marker)
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        return
+    abort('test expected the component lock guard to be contended')
+
+directory_fd = os.open(state_dir, os.O_RDONLY)
+temporary = lock_path + '.new.%d' % owner_pid
+try:
+    lock_directory(directory_fd)
+    if operation == 'acquire':
+        if os.path.lexists(lock_path):
+            data, pid, boot = read_record(lock_path)
+            if boot == owner_boot and pid_is_live(pid):
+                sys.stdout.write(str(pid))
+                raise SystemExit(3)
+            pause_if('stale-observed')
+            os.unlink(lock_path)
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0600)
+            try:
+                os.fchmod(fd, 0644)
+                os.fchown(fd, expected_uid, expected_gid)
+                remaining = expected
+                while remaining:
+                    written = os.write(fd, remaining)
+                    if written <= 0:
+                        abort('cannot write component lock owner')
+                    remaining = remaining[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            pause_if('before-publication')
+            os.link(temporary, lock_path)
+        finally:
+            if os.path.lexists(temporary):
+                os.unlink(temporary)
+    elif operation == 'release':
+        if not os.path.lexists(lock_path):
+            abort('component lock disappeared before release')
+        data, pid, boot = read_record(lock_path)
+        if data != expected or pid != owner_pid or boot != owner_boot:
+            abort('refusing to remove a component lock whose owner changed')
+        os.unlink(lock_path)
+    else:
+        abort('unknown component lock operation')
+finally:
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(directory_fd)
+PY_EOF
+}
+
+release_lock() {
+  release_status=0
+  if [ -n "$LOCK_SCRATCH" ] && [ -d "$LOCK_SCRATCH" ]; then
+    rm -rf "$LOCK_SCRATCH"
+  fi
+  LOCK_SCRATCH=""
+  if [ "$LOCK_HELD" = 1 ]; then
+    lock_error=""
+    if ! lock_error="$(lock_record_operation release 2>&1)"; then
+      echo "openssl098 component: $lock_error" >&2
+      release_status=1
+    fi
+  fi
+  LOCK_HELD=0
+  return "$release_status"
+}
+
+acquire_lock() {
+  LOCK_BOOT="$(boot_signature)" || fail "cannot determine component lock boot identity"
+  [ -n "$LOCK_BOOT" ] || fail "cannot determine component lock boot identity"
+  lock_output=""
+  if lock_output="$(lock_record_operation acquire 2>&1)"; then
+    LOCK_HELD=1
+    /bin/sync
+    return 0
+  else
+    lock_status=$?
+  fi
+  if [ "$lock_status" = 3 ]; then
+    fail "component transaction is active (pid $lock_output)"
+  fi
+  fail "$lock_output"
+}
+
+pause_if() {
+  [ "$ROOT" != / ] || return 0
+  [ "${AQ_INSTALL_TEST_PAUSE_PHASE:-}" = "$1" ] || return 0
+  ready="${AQ_INSTALL_TEST_PAUSE_READY:-}"
+  release="${AQ_INSTALL_TEST_PAUSE_RELEASE:-}"
+  case "$ready:$release" in /*:/*) ;; *) fail "test pause paths must be absolute" ;; esac
+  : > "$ready"
+  while [ ! -e "$release" ]; do /bin/sleep 1; done
 }
 
 validate_state_syntax() {
@@ -410,6 +646,10 @@ recover_pending() {
     echo "openssl098 component: shared-cache recovery remains pending" >&2
     return 1
   fi
+  if ! verify_cache restore; then
+    echo "openssl098 component: shared-cache recovery verification remains pending" >&2
+    return 1
+  fi
   barrier recovery-cache
   crash_if recovery-cache
   rm -f "$DELEGATE"
@@ -423,6 +663,13 @@ recover_pending() {
   crash_if recovery-pending-removal
   return 0
 }
+
+if [ "$ACTION" != preflight ]; then
+  trap 'rc=$?; trap - EXIT HUP INT TERM; release_lock || rc=1; exit "$rc"' EXIT
+  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+  acquire_lock
+  pause_if lock-acquired
+fi
 
 if [ -e "$PENDING" ]; then
   if [ "$ACTION" = preflight ]; then
@@ -461,13 +708,12 @@ else
     validate_absolute_file "$INSERT_DYLIB" development-patch-helper
     [ -x "$INSERT_DYLIB" ] || fail "development patch helper is not executable"
     compare_dir="$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-openssl098-compare.XXXXXX")"
-    trap 'rm -rf "$compare_dir"' EXIT
-    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    LOCK_SCRATCH=$compare_dir
     "$INSERT_DYLIB" --weak --all-yes --strip-codesig "$DEVELOPMENT_LOAD" \
       "$ORIGINAL" "$compare_dir/expected" >/dev/null 2>&1 || fail "cannot derive development patch"
     cmp -s "$compare_dir/expected" "$CANONICAL" || fail "canonical is not the exact development patch"
     rm -rf "$compare_dir"
-    trap - EXIT HUP INT TERM
+    LOCK_SCRATCH=""
     SOURCE_PRISTINE="$ORIGINAL"
     START_KIND=development
   fi
@@ -529,6 +775,7 @@ finish() {
     recover_pending || echo "openssl098 component: rollback recovery remains pending" >&2
   fi
   rm -rf "$TXN"
+  release_lock || rc=1
   exit "$rc"
 }
 trap finish EXIT
@@ -563,6 +810,7 @@ if [ "$ACTION" = restore ]; then
   if [ "$START_KIND" = pristine ]; then
     trap - EXIT HUP INT TERM
     rm -rf "$TXN"
+    release_lock || exit 1
     echo "OpenSSL 0.9.8 facade is already restored. Reboot is recommended."
     exit 0
   fi
@@ -571,6 +819,7 @@ if [ "$ACTION" = restore ]; then
   publish_journal "$TXN/pending"
   PENDING_ACTIVE=1
   crash_if restore-pending
+  pause_if restore-pending
 
   cp -p "$ORIGINAL" "$TXN/restore-canonical"
   set_metadata "$TXN/restore-canonical" "$CANONICAL_MODE" "$MANAGED_UID" "$MANAGED_GID"
@@ -579,6 +828,7 @@ if [ "$ACTION" = restore ]; then
   barrier restore-canonical
   crash_if restore-canonical
   run_cache
+  verify_cache restore || fail "restored shared-cache mapping is incorrect"
   barrier restore-cache
   crash_if restore-cache
   rm -f "$DELEGATE"
@@ -593,6 +843,7 @@ if [ "$ACTION" = restore ]; then
   crash_if restore-pending-removal
   trap - EXIT HUP INT TERM
   rm -rf "$TXN"
+  release_lock || exit 1
   echo "Restored Apple's pristine OpenSSL 0.9.8 library. Reboot is recommended."
   exit 0
 fi
@@ -658,6 +909,7 @@ write_journal install "$START_C" "$START_D" "$START_S" "$NEW_C" "$NEW_D" "$NEW_S
 publish_journal "$TXN/pending"
 PENDING_ACTIVE=1
 crash_if pending-publication
+pause_if pending-publication
 
 mv -f "$TXN/delegate" "$DELEGATE"
 barrier delegate-rename
@@ -667,6 +919,7 @@ barrier canonical-rename
 if [ "${AQ_INSTALL_FAIL_PHASE:-}" = canonical-rename ]; then fail "injected failure after canonical-rename"; fi
 crash_if canonical-rename
 run_cache
+verify_cache install || fail "installed shared-cache mapping is incorrect"
 barrier cache-success
 if [ "${AQ_INSTALL_FAIL_PHASE:-}" = cache-command ]; then fail "injected failure after cache-command"; fi
 crash_if cache-success
@@ -680,4 +933,5 @@ PENDING_ACTIVE=0
 crash_if pending-removal
 trap - EXIT HUP INT TERM
 rm -rf "$TXN"
+release_lock || exit 1
 echo "Installed the AquaTransport OpenSSL 0.9.8 facade. Reboot is recommended."

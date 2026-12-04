@@ -51,6 +51,7 @@ INSERT="${AQ_INSERT_DYLIB:-$DIR/packaging/insert_dylib}"
 OPENSSL098_INSTALLER="$DIR/tools/install-openssl098-component.sh"
 OPENSSL098_MANIFEST="$LIBDIR/openssl098-supported-builds.tsv"
 OPENSSL098_CACHE="${AQ_OPENSSL098_CACHE_COMMAND:-/usr/bin/update_dyld_shared_cache}"
+OPENSSL098_VERIFIER_OVERRIDE="${AQ_OPENSSL098_CACHE_VERIFIER:-}"
 LAUNCHDAEMON_DIR="$(root_path Library/LaunchDaemons)"
 # packaging/postinstall.sh still owns the Security.framework development patch. Its historical
 # libssl branch receives this deliberately nonexistent build-state path so it cannot race the
@@ -78,13 +79,14 @@ if [ "$MODE" = restore ]; then
   [ -x "$OPENSSL098_CACHE" ] || { echo "missing shared-cache command: $OPENSSL098_CACHE"; exit 1; }
   RESTORE_PAYLOAD="$LIBDIR"
   for component in libssl.0.9.8.facade-intel.dylib aquatransport-macho-rewrite-id \
-    openssl098-macho.py \
+    openssl098-macho.py verify-openssl098-cache.sh \
     openssl098-supported-builds.tsv; do
     if [ ! -f "$RESTORE_PAYLOAD/$component" ]; then RESTORE_PAYLOAD="$SRC"; break; fi
   done
+  RESTORE_VERIFIER="${OPENSSL098_VERIFIER_OVERRIDE:-$RESTORE_PAYLOAD/verify-openssl098-cache.sh}"
   "$OPENSSL098_INSTALLER" restore --root "$INSTALL_ROOT" --payload "$RESTORE_PAYLOAD" \
     --manifest "$RESTORE_PAYLOAD/openssl098-supported-builds.tsv" \
-    --cache-command "$OPENSSL098_CACHE"
+    --cache-command "$OPENSSL098_CACHE" --cache-verifier "$RESTORE_VERIFIER"
   exit 0
 fi
 
@@ -94,6 +96,8 @@ fi
 }
 [ -x "$OPENSSL098_INSTALLER" ] || { echo "missing component installer: $OPENSSL098_INSTALLER"; exit 1; }
 [ -x "$OPENSSL098_CACHE" ] || { echo "missing shared-cache command: $OPENSSL098_CACHE"; exit 1; }
+PREFLIGHT_VERIFIER="${OPENSSL098_VERIFIER_OVERRIDE:-$SRC/verify-openssl098-cache.sh}"
+[ -x "$PREFLIGHT_VERIFIER" ] || { echo "missing cache verifier: $PREFLIGHT_VERIFIER"; exit 1; }
 
 if [ -e "$BACKUP" ]; then
   # Updating the payload needs no further framework patch. Refuse an inconsistent
@@ -118,7 +122,8 @@ done
 # this component. A supported build whose current/recovery state is not recognized fails here,
 # while the target root is still byte-for-byte unchanged.
 OPENSSL098_STATUS=$("$OPENSSL098_INSTALLER" preflight --root "$INSTALL_ROOT" --payload "$SRC" \
-  --manifest "$SRC/openssl098-supported-builds.tsv" --cache-command "$OPENSSL098_CACHE") || exit 1
+  --manifest "$SRC/openssl098-supported-builds.tsv" --cache-command "$OPENSSL098_CACHE" \
+  --cache-verifier "$PREFLIGHT_VERIFIER") || exit 1
 case "$OPENSSL098_STATUS" in
   supported)
     OPENSSL098_ENABLED=1
@@ -154,7 +159,8 @@ if [ "$OPENSSL098_ENABLED" = 1 ]; then
     chown "$INSTALL_OWNER:$INSTALL_WHEEL_GROUP" "$LIBDIR/$component.new"; chmod 0644 "$LIBDIR/$component.new"
     mv -f "$LIBDIR/$component.new" "$LIBDIR/$component"
   done
-  for component in aquatransport-macho-rewrite-id openssl098-macho.py; do
+  for component in aquatransport-macho-rewrite-id openssl098-macho.py \
+    verify-openssl098-cache.sh; do
     cp "$SRC/$component" "$LIBDIR/$component.new"
     chown "$INSTALL_OWNER:$INSTALL_WHEEL_GROUP" "$LIBDIR/$component.new"
     chmod 0755 "$LIBDIR/$component.new"
@@ -224,8 +230,10 @@ if [ -f "$SRC/aquatransport-bootstrap" ]; then
   install -o "$INSTALL_OWNER" -g "$INSTALL_WHEEL_GROUP" -m 644 "$DIR/build/stage/Library/LaunchDaemons/org.aquatransport.bootstrap.plist" "$LAUNCHDAEMON_DIR/"
 fi
 if [ "$OPENSSL098_ENABLED" = 1 ]; then
+  ACTION_VERIFIER="${OPENSSL098_VERIFIER_OVERRIDE:-$LIBDIR/verify-openssl098-cache.sh}"
   "$OPENSSL098_INSTALLER" install --root "$INSTALL_ROOT" --payload "$LIBDIR" \
-    --manifest "$OPENSSL098_MANIFEST" --cache-command "$OPENSSL098_CACHE"
+    --manifest "$OPENSSL098_MANIFEST" --cache-command "$OPENSSL098_CACHE" \
+    --cache-verifier "$ACTION_VERIFIER"
 fi
 AQ_SECURITY_PATH="$SEC" AQ_LIBSSL_PATH="$POSTINSTALL_LIBSSL_SENTINEL" \
   AQ_CACHE_PENDING="$LIBDIR/.dyld-cache-pending" \

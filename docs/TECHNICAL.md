@@ -1225,11 +1225,26 @@ absent from the manifest skips only this optional component and continues base/S
 a manifest-supported build with an unrecognized tuple aborts the whole development install before
 its first system write. Before canonical replacement, `.openssl098-cache-pending` records an fsynced v2
 journal containing the exact starting and proposed canonical/delegate/state tuples. Atomic
-renames and durability barriers make every interruption recoverable. A cache failure restores
+renames and durability barriers make every interruption recoverable. Install and restore serialize
+lock management with an advisory lock on the stable AquaTransport state directory, then publish a
+complete `.openssl098-component.lock` owner record by same-filesystem hard link before inspecting
+the journal. The owner record remains through final journal/temporary cleanup. Its PID is bound to
+the numeric kernel boot-time tuple; every PID that is currently live is conservatively treated as
+active, so timezone, locale, hidden process metadata and PID reuse can cause refusal but never live
+owner reclamation. The directory advisory lock makes stale removal, successor publication and
+owner-checked release one serialized operation; two reclaimers cannot remove each other's
+successor. A SIGKILL-stale owner is reclaimed when its recorded PID is definitely dead. A cache
+failure restores
 the signed pristine canonical and retries the cache; if that retry also fails, the validated
-journal remains for the next invocation. Restore validates the complete managed pair and recovery
-image, publishes pristine canonical first, rebuilds the cache, then removes only managed
-delegate/state metadata. No path performs an automatic reboot.
+journal remains for the next invocation. A zero cache-command status is not sufficient: for every
+Intel slice present, install requires the rebuilt cache map to contain canonical and delegate
+exactly once, while restore/recovery requires canonical exactly once and delegate zero times.
+Verification precedes journal removal and every destructive delegate/state cleanup. These map
+checks prove the transaction's cache-index path set, not whether dyld chooses cached or on-disk
+mapping at runtime; installed probes verify that separately with dyld mapping output. Restore
+validates the complete managed pair and recovery image, publishes pristine canonical first,
+rebuilds and verifies the cache, then removes only managed delegate/state metadata. No path
+performs an automatic reboot.
 
 The same component script accepts either exact `/` as root, requiring EUID 0, or a fully resolved
 absolute test root. Test roots must not contain escaping symlinks and use their fixture owner/group;

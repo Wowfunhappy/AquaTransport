@@ -57,6 +57,12 @@ exit 0
 EOF
 chmod 755 "$FAKE_BIN/chown" "$FAKE_BIN/update_dyld_shared_cache"
 CACHE="$FAKE_BIN/update_dyld_shared_cache"
+cat > "$FAKE_BIN/verify-openssl098-cache" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$FAKE_BIN/verify-openssl098-cache"
+CACHE_VERIFIER="$FAKE_BIN/verify-openssl098-cache"
 
 make_root() {
   root=$1 build=$2
@@ -79,6 +85,7 @@ run_local_install() {
   AQ_TEST_CACHE_LOG="$root/cache-writes" \
     AQUATRANSPORT_INSTALL_ROOT="$root" \
     AQ_OPENSSL098_CACHE_COMMAND="$CACHE" \
+    AQ_OPENSSL098_CACHE_VERIFIER="$CACHE_VERIFIER" \
     PATH="$FAKE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" \
     bash "$REPO/install-macos.sh" install >"$log" 2>&1
 }
@@ -88,7 +95,8 @@ root="$TMP/preflight-clean"
 make_root "$root" "$product_build"
 before=$(snapshot_root "$root")
 status=$("$COMPONENT" preflight --root "$root" --payload "$STAGE" \
-  --manifest "$STAGE/openssl098-supported-builds.tsv" --cache-command "$CACHE") ||
+  --manifest "$STAGE/openssl098-supported-builds.tsv" --cache-command "$CACHE" \
+  --cache-verifier "$CACHE_VERIFIER") ||
   fail "supported pristine component preflight failed"
 [ "$status" = supported ] || fail "component preflight returned unexpected status: $status"
 [ "$before" = "$(snapshot_root "$root")" ] || fail "component preflight wrote to its fake root"

@@ -9,7 +9,15 @@ PRISTINE_OVERRIDE="${AQUATRANSPORT_PRISTINE_LIBSSL:-}"
 SELECTOR="$REPO/tools/select-openssl098-pristine.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/aquatransport-openssl098-install.XXXXXX")"
 WORK="$(cd "$WORK" && pwd -P)"
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+ACTIVE_PIDS=""
+cleanup() {
+  for pid in $ACTIVE_PIDS; do
+    /bin/kill "$pid" >/dev/null 2>&1 || true
+    wait "$pid" >/dev/null 2>&1 || true
+  done
+  rm -rf "$WORK"
+}
+trap cleanup EXIT HUP INT TERM
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 sha() { /usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print $1}'; }
@@ -64,9 +72,53 @@ fi
 if [ "${AQ_TEST_CACHE_FAIL:-}" = once ] && [ "$count" = 1 ]; then
   exit 95
 fi
+managed=0
+if LC_ALL=C /usr/bin/grep -q -a -F /usr/lib/libssl.0.9.8.apple \
+    "$AQ_INSTALL_ROOT/usr/lib/libssl.0.9.8.dylib"; then
+  managed=1
+fi
+wrong=0
+case "${AQ_TEST_CACHE_WRONG:-}" in
+  always) wrong=1 ;;
+  install-once) [ "$managed" = 1 ] && [ "$count" = 1 ] && wrong=1 ;;
+  restore-once) [ "$managed" = 0 ] && [ "$count" = 1 ] && wrong=1 ;;
+esac
+if [ "$wrong" = 1 ]; then
+  if [ "$managed" = 1 ]; then managed=0; else managed=1; fi
+fi
+for arch in x86_64 i386; do
+  map="$AQ_INSTALL_ROOT/cache-map-$arch"
+  printf '%s\n' /usr/lib/libssl.0.9.8.dylib > "$map"
+  if [ "$managed" = 1 ]; then
+    printf '%s\n' /usr/lib/libssl.0.9.8.apple >> "$map"
+  fi
+done
 exit 0
 CACHE_EOF
 chmod 755 "$CACHE"
+
+CACHE_VERIFIER="$WORK/cache verifier"
+cat > "$CACHE_VERIFIER" <<'VERIFY_EOF'
+#!/bin/bash
+[ "$#" = 2 ] || exit 81
+case "$1" in install|restore) ;; *) exit 82 ;; esac
+case "$2" in x86_64|i386) ;; *) exit 83 ;; esac
+[ -n "${AQ_INSTALL_ROOT:-}" ] || exit 84
+[ "${AQ_INSTALL_CANONICAL:-}" = "$AQ_INSTALL_ROOT/usr/lib/libssl.0.9.8.dylib" ] || exit 85
+[ "${AQ_INSTALL_DELEGATE:-}" = "$AQ_INSTALL_ROOT/usr/lib/libssl.0.9.8.apple" ] || exit 86
+map="$AQ_INSTALL_ROOT/cache-map-$2"
+[ -f "$map" ] || exit 87
+printf '%s %s\n' "$1" "$2" >> "$AQ_INSTALL_ROOT/cache-verifications"
+canonical_count=$(/usr/bin/awk '$0 == "/usr/lib/libssl.0.9.8.dylib" { count++ } END { print count + 0 }' "$map")
+delegate_count=$(/usr/bin/awk '$0 == "/usr/lib/libssl.0.9.8.apple" { count++ } END { print count + 0 }' "$map")
+[ "$canonical_count" = 1 ] || exit 88
+if [ "$1" = install ]; then
+  [ "$delegate_count" = 1 ] || exit 89
+else
+  [ "$delegate_count" = 0 ] || exit 90
+fi
+VERIFY_EOF
+chmod 755 "$CACHE_VERIFIER"
 
 make_root() {
   root="$1"
@@ -82,7 +134,19 @@ run_component() {
   root="$2"
   shift 2
   env "$@" "$INSTALLER" "$action" --root "$root" --payload "$PAYLOAD" \
-    --manifest "$MANIFEST" --cache-command "$CACHE"
+    --manifest "$MANIFEST" --cache-command "$CACHE" --cache-verifier "$CACHE_VERIFIER"
+}
+
+# Start the installer directly from this shell so $! is the process that writes the lock owner,
+# not a background subshell running the run_component function.
+start_component_install() {
+  root="$1"
+  log="$2"
+  shift 2
+  env "$@" "$INSTALLER" install --root "$root" --payload "$PAYLOAD" \
+    --manifest "$MANIFEST" --cache-command "$CACHE" --cache-verifier "$CACHE_VERIFIER" \
+    >"$log" 2>&1 &
+  STARTED_PID=$!
 }
 
 assert_pristine() {
@@ -132,26 +196,48 @@ assert_managed() {
   fi
 }
 
-snapshot_root() {
+assert_cache_verified() {
+  root="$1" action="$2"
+  for arch in x86_64 i386; do
+    /usr/bin/grep -Fxq "$action $arch" "$root/cache-verifications" ||
+      fail "$action cache postcondition was not checked for $arch in $root"
+  done
+}
+
+snapshot_root_details() {
   root="$1"
   (
     cd "$root"
-    find . -type f -print | LC_ALL=C sort | while IFS= read -r file; do
+    find . -type f \
+      ! -path './usr/share/aquatransport/.openssl098-component.lock' \
+      ! -path './usr/share/aquatransport/.openssl098-component.lock/*' \
+      -print | LC_ALL=C sort | while IFS= read -r file; do
       /usr/bin/stat -f '%N %p %u %g %z' "$file"
       /usr/bin/shasum -a 256 "$file"
     done
-  ) | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}'
+  )
+}
+
+snapshot_root() {
+  snapshot_root_details "$1" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}'
 }
 
 expect_rejected_unchanged() {
   label="$1"
   root="$2"
-  before="$(snapshot_root "$root")"
+  before_details="$WORK/$label.before"
+  after_details="$WORK/$label.after"
+  snapshot_root_details "$root" > "$before_details"
+  before=$(/usr/bin/shasum -a 256 "$before_details" | /usr/bin/awk '{print $1}')
   if run_component install "$root" > "$WORK/$label.log" 2>&1; then
     fail "$label was accepted"
   fi
-  after="$(snapshot_root "$root")"
-  [ "$before" = "$after" ] || fail "$label mutated its rejected root"
+  snapshot_root_details "$root" > "$after_details"
+  after=$(/usr/bin/shasum -a 256 "$after_details" | /usr/bin/awk '{print $1}')
+  if [ "$before" != "$after" ]; then
+    /usr/bin/diff -u "$before_details" "$after_details" >&2 || true
+    fail "$label mutated its rejected root"
+  fi
 }
 
 rewrite_pending_identity() {
@@ -172,6 +258,377 @@ rewrite_pending_identity() {
   mv "$output" "$pending"
   chmod 0644 "$pending"
 }
+
+wait_for_pause() {
+  marker="$1" pid="$2" label="$3" attempts=0
+  while [ ! -e "$marker" ]; do
+    /bin/kill -0 "$pid" >/dev/null 2>&1 || {
+      /bin/cat "$WORK/$label-owner.log" >&2 || true
+      fail "$label owner exited before pausing"
+    }
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 15 ] || fail "$label owner never published its pause marker"
+    /bin/sleep 1
+  done
+}
+
+run_paused_install() {
+  root="$1" label="$2"
+  ready="$WORK/$label.ready"
+  release="$WORK/$label.release"
+  start_component_install "$root" "$WORK/$label-owner.log" \
+    AQ_INSTALL_TEST_PAUSE_PHASE=pending-publication \
+    AQ_INSTALL_TEST_PAUSE_READY="$ready" AQ_INSTALL_TEST_PAUSE_RELEASE="$release"
+  PAUSED_PID=$STARTED_PID
+  ACTIVE_PIDS="$ACTIVE_PIDS $PAUSED_PID"
+  wait_for_pause "$ready" "$PAUSED_PID" "$label"
+  lock="$root/usr/share/aquatransport/.openssl098-component.lock"
+  recorded_pid=$(/usr/bin/awk -F= '$1 == "pid" { print $2 }' "$lock")
+  [ "$recorded_pid" = "$PAUSED_PID" ] ||
+    fail "$label tracks wrapper pid $PAUSED_PID instead of lock owner $recorded_pid"
+}
+
+test_lock_live_owner_across_timezones() {
+  root="$WORK/lock-live-owner-timezone"
+  make_root "$root"
+  ready="$WORK/lock-live-owner-timezone.ready"
+  release="$WORK/lock-live-owner-timezone.release"
+  start_component_install "$root" "$WORK/lock-live-owner-timezone-owner.log" \
+    TZ=UTC LC_ALL=C \
+    AQ_INSTALL_TEST_PAUSE_PHASE=pending-publication \
+    AQ_INSTALL_TEST_PAUSE_READY="$ready" AQ_INSTALL_TEST_PAUSE_RELEASE="$release"
+  owner_pid=$STARTED_PID
+  ACTIVE_PIDS="$ACTIVE_PIDS $owner_pid"
+  wait_for_pause "$ready" "$owner_pid" lock-live-owner-timezone
+  before=$(snapshot_root "$root")
+  if TZ=America/New_York LC_ALL=en_US.UTF-8 run_component install "$root" \
+      >"$WORK/lock-live-owner-timezone-contender.log" 2>&1; then
+    /bin/cat "$WORK/lock-live-owner-timezone-owner.log" >&2 || true
+    /bin/cat "$WORK/lock-live-owner-timezone-contender.log" >&2 || true
+    fail "different-timezone contender reclaimed a live owner"
+  fi
+  /usr/bin/grep -Fq 'component transaction is active' \
+    "$WORK/lock-live-owner-timezone-contender.log" ||
+    fail "different-timezone contender lacked an active-owner diagnostic"
+  [ "$before" = "$(snapshot_root "$root")" ] ||
+    fail "different-timezone contender mutated the live transaction"
+  touch "$release"
+  wait "$owner_pid" || fail "timezone lock owner did not finish"
+  ACTIVE_PIDS=""
+  assert_managed "$root"
+  [ ! -e "$root/usr/share/aquatransport/.openssl098-component.lock" ] ||
+    fail "timezone lock owner left its component lock"
+}
+
+test_lock_publication_is_complete() {
+  root="$WORK/lock-publication-complete"
+  make_root "$root"
+  lock_ready="$WORK/lock-publication-complete.lock-ready"
+  lock_release="$WORK/lock-publication-complete.lock-release"
+  transaction_ready="$WORK/lock-publication-complete.ready"
+  transaction_release="$WORK/lock-publication-complete.release"
+  start_component_install "$root" "$WORK/lock-publication-complete-owner.log" \
+    AQ_INSTALL_TEST_LOCK_PAUSE_PHASE=before-publication \
+    AQ_INSTALL_TEST_LOCK_PAUSE_READY="$lock_ready" \
+    AQ_INSTALL_TEST_LOCK_PAUSE_RELEASE="$lock_release" \
+    AQ_INSTALL_TEST_PAUSE_PHASE=pending-publication \
+    AQ_INSTALL_TEST_PAUSE_READY="$transaction_ready" \
+    AQ_INSTALL_TEST_PAUSE_RELEASE="$transaction_release"
+  PAUSED_PID=$STARTED_PID
+  ACTIVE_PIDS="$ACTIVE_PIDS $PAUSED_PID"
+  wait_for_pause "$lock_ready" "$PAUSED_PID" lock-publication-complete
+  lock="$root/usr/share/aquatransport/.openssl098-component.lock"
+  [ ! -e "$lock" ] ||
+    fail "canonical lock appeared before its complete owner record was published"
+  touch "$lock_release"
+  wait_for_pause "$transaction_ready" "$PAUSED_PID" lock-publication-complete
+  [ -f "$lock" ] && [ ! -L "$lock" ] ||
+    fail "canonical lock was observable before its complete owner record"
+  /usr/bin/awk -F= '
+    NF != 2 || $1 !~ /^(schema|pid|boot_sha256)$/ || seen[$1]++ { bad=1 }
+    END { count=0; for (key in seen) count++; exit bad || count != 3 }
+  ' "$lock" || fail "canonical lock owner record was incomplete"
+  [ "$(/usr/bin/awk -F= '$1 == "pid" { print $2 }' "$lock")" = "$PAUSED_PID" ] ||
+    fail "canonical lock did not identify its live owner"
+  touch "$transaction_release"
+  wait "$PAUSED_PID" || fail "atomic-publication owner did not finish"
+  ACTIVE_PIDS=""
+  assert_managed "$root"
+  [ ! -e "$lock" ] || fail "atomic-publication owner left its component lock"
+}
+
+test_lock_two_stale_reclaimers() {
+  root="$WORK/lock-two-stale-reclaimers"
+  make_root "$root"
+  run_paused_install "$root" lock-two-stale-reclaimers-dead
+  dead_pid="$PAUSED_PID"
+  /bin/kill -9 "$dead_pid"
+  wait "$dead_pid" >/dev/null 2>&1 || true
+  ACTIVE_PIDS=""
+  lock="$root/usr/share/aquatransport/.openssl098-component.lock"
+  [ -e "$lock" ] || fail "SIGKILL did not leave a stale lock generation"
+
+  stale_ready1="$WORK/lock-two-stale-reclaimers-1.stale-ready"
+  stale_release1="$WORK/lock-two-stale-reclaimers-1.stale-release"
+  ready1="$WORK/lock-two-stale-reclaimers-1.ready"
+  release1="$WORK/lock-two-stale-reclaimers-1.release"
+  guard_ready2="$WORK/lock-two-stale-reclaimers-2.guard-ready"
+  stale_ready2="$WORK/lock-two-stale-reclaimers-2.stale-ready"
+  stale_release2="$WORK/lock-two-stale-reclaimers-2.stale-release"
+  start_component_install "$root" "$WORK/lock-two-stale-reclaimers-1-owner.log" \
+    AQ_INSTALL_TEST_LOCK_PAUSE_PHASE=stale-observed \
+    AQ_INSTALL_TEST_LOCK_PAUSE_READY="$stale_ready1" \
+    AQ_INSTALL_TEST_LOCK_PAUSE_RELEASE="$stale_release1" \
+    AQ_INSTALL_TEST_PAUSE_PHASE=pending-publication \
+    AQ_INSTALL_TEST_PAUSE_READY="$ready1" AQ_INSTALL_TEST_PAUSE_RELEASE="$release1"
+  pid1=$STARTED_PID
+  ACTIVE_PIDS="$pid1"
+  wait_for_pause "$stale_ready1" "$pid1" lock-two-stale-reclaimers-1
+
+  start_component_install "$root" "$WORK/lock-two-stale-reclaimers-2-owner.log" \
+    AQ_INSTALL_TEST_LOCK_CONTENDED_READY="$guard_ready2" \
+    AQ_INSTALL_TEST_LOCK_PAUSE_PHASE=stale-observed \
+    AQ_INSTALL_TEST_LOCK_PAUSE_READY="$stale_ready2" \
+    AQ_INSTALL_TEST_LOCK_PAUSE_RELEASE="$stale_release2" \
+    AQ_INSTALL_TEST_PAUSE_PHASE=pending-publication \
+    AQ_INSTALL_TEST_PAUSE_READY="$WORK/lock-two-stale-reclaimers-2.ready" \
+    AQ_INSTALL_TEST_PAUSE_RELEASE="$WORK/lock-two-stale-reclaimers-2.release"
+  pid2=$STARTED_PID
+  ACTIVE_PIDS="$pid1 $pid2"
+
+  wait_for_pause "$guard_ready2" "$pid2" lock-two-stale-reclaimers-2
+  [ ! -e "$stale_ready2" ] ||
+    fail "second stale-lock reclaimer inspected the generation while the first held the guard"
+
+  touch "$stale_release1"
+  wait_for_pause "$ready1" "$pid1" lock-two-stale-reclaimers-1
+  if wait "$pid2"; then
+    fail "losing stale-lock reclaimer unexpectedly completed a transaction"
+  fi
+  /usr/bin/grep -Fq 'component transaction is active' \
+    "$WORK/lock-two-stale-reclaimers-2-owner.log" ||
+    fail "losing stale-lock reclaimer lacked an active-owner diagnostic"
+  /bin/kill -0 "$pid1" 2>/dev/null ||
+    fail "losing stale-lock reclaimer removed the successor owner"
+  touch "$release1"
+  wait "$pid1" || fail "winning stale-lock reclaimer did not finish"
+  ACTIVE_PIDS=""
+  assert_managed "$root"
+  [ ! -e "$lock" ] || fail "stale-lock reclaimer left its component lock"
+}
+
+test_lock_live_owner_without_ps_details() {
+  root="$WORK/lock-live-owner-no-ps"
+  make_root "$root"
+  run_paused_install "$root" lock-live-owner-no-ps
+  before=$(snapshot_root "$root")
+  profile="$WORK/lock-live-owner-no-ps.sb"
+  cat > "$profile" <<'SB_EOF'
+(version 1)
+(allow default)
+(deny process-exec (literal "/bin/ps"))
+SB_EOF
+  if /usr/bin/sandbox-exec -f "$profile" "$INSTALLER" install \
+      --root "$root" --payload "$PAYLOAD" --manifest "$MANIFEST" \
+      --cache-command "$CACHE" --cache-verifier "$CACHE_VERIFIER" \
+      >"$WORK/lock-live-owner-no-ps-contender.log" 2>&1; then
+    fail "no-ps contender reclaimed a live owner"
+  fi
+  /usr/bin/grep -Fq 'component transaction is active' \
+    "$WORK/lock-live-owner-no-ps-contender.log" || {
+    /bin/cat "$WORK/lock-live-owner-no-ps-contender.log" >&2 || true
+    fail "no-ps contender lacked an active-owner diagnostic"
+  }
+  [ "$before" = "$(snapshot_root "$root")" ] ||
+    fail "no-ps contender mutated the live transaction"
+  touch "$WORK/lock-live-owner-no-ps.release"
+  wait "$PAUSED_PID" || fail "no-ps lock owner did not finish"
+  ACTIVE_PIDS=""
+  assert_managed "$root"
+}
+
+test_lock_delayed_release_preserves_successor() {
+  root="$WORK/lock-delayed-release"
+  make_root "$root"
+  ready1="$WORK/lock-delayed-release-1.ready"
+  release1="$WORK/lock-delayed-release-1.release"
+  start_component_install "$root" "$WORK/lock-delayed-release-1-owner.log" \
+    AQ_INSTALL_TEST_PAUSE_PHASE=lock-acquired \
+    AQ_INSTALL_TEST_PAUSE_READY="$ready1" AQ_INSTALL_TEST_PAUSE_RELEASE="$release1"
+  pid1=$STARTED_PID
+  ACTIVE_PIDS="$pid1"
+  wait_for_pause "$ready1" "$pid1" lock-delayed-release-1
+
+  lock="$root/usr/share/aquatransport/.openssl098-component.lock"
+  altered="$WORK/lock-delayed-release-altered"
+  /usr/bin/awk -F= '
+    $1 == "boot_sha256" { print "boot_sha256=0000000000000000000000000000000000000000000000000000000000000000"; next }
+    { print }
+  ' "$lock" > "$altered"
+  chmod 0644 "$altered"
+  chown "$(/usr/bin/stat -f '%u:%g' "$root")" "$altered"
+  mv "$altered" "$lock"
+
+  ready2="$WORK/lock-delayed-release-2.ready"
+  release2="$WORK/lock-delayed-release-2.release"
+  start_component_install "$root" "$WORK/lock-delayed-release-2-owner.log" \
+    AQ_INSTALL_TEST_PAUSE_PHASE=lock-acquired \
+    AQ_INSTALL_TEST_PAUSE_READY="$ready2" AQ_INSTALL_TEST_PAUSE_RELEASE="$release2"
+  pid2=$STARTED_PID
+  ACTIVE_PIDS="$pid1 $pid2"
+  wait_for_pause "$ready2" "$pid2" lock-delayed-release-2
+
+  touch "$release1"
+  if wait "$pid1"; then
+    fail "superseded owner unexpectedly released another generation"
+  fi
+  /usr/bin/grep -Fq 'refusing to remove a component lock whose owner changed' \
+    "$WORK/lock-delayed-release-1-owner.log" || {
+    /bin/cat "$WORK/lock-delayed-release-1-owner.log" >&2 || true
+    fail "superseded owner lacked an owner-change diagnostic"
+  }
+  /bin/kill -0 "$pid2" 2>/dev/null ||
+    fail "superseded owner removed the successor process"
+  [ -f "$lock" ] || fail "superseded owner removed the successor lock"
+
+  touch "$release2"
+  wait "$pid2" || fail "successor owner did not finish after delayed release"
+  ACTIVE_PIDS=""
+  assert_managed "$root"
+  [ ! -e "$lock" ] || fail "successor owner left its component lock"
+}
+
+case "${AQ_TEST_LOCK_FOLLOWUP_CASE:-}" in
+  timezone)
+    test_lock_live_owner_across_timezones
+    echo "PASS: live component owner cannot be reclaimed across timezone changes"
+    exit 0
+    ;;
+  publication)
+    test_lock_publication_is_complete
+    echo "PASS: canonical component lock publication is atomic and complete"
+    exit 0
+    ;;
+  reclaimers)
+    test_lock_two_stale_reclaimers
+    echo "PASS: two stale-lock reclaimers preserve one successor owner"
+    exit 0
+    ;;
+  no-ps)
+    test_lock_live_owner_without_ps_details
+    echo "PASS: unavailable ps detail cannot make a live owner reclaimable"
+    exit 0
+    ;;
+  delayed-release)
+    test_lock_delayed_release_preserves_successor
+    echo "PASS: delayed old-owner release cannot remove a successor generation"
+    exit 0
+    ;;
+esac
+
+# A zero cache-command status is not success when the action-specific maps are wrong. Install
+# must roll back through the journal; restore must not delete delegate/state until its pristine
+# mapping is verified; and a wrong recovery map must leave the journal for a later invocation.
+root="$WORK/cache-wrong-install"
+make_root "$root"
+if run_component install "$root" AQ_TEST_CACHE_WRONG=install-once \
+    >"$WORK/cache-wrong-install.log" 2>&1; then
+  fail "successful-but-wrong install cache unexpectedly committed the component"
+fi
+assert_no_active_component "$root"
+assert_cache_verified "$root" install
+assert_cache_verified "$root" restore
+
+root="$WORK/cache-wrong-restore"
+make_root "$root"
+run_component install "$root" >"$WORK/cache-wrong-restore-setup.log"
+rm -f "$root/cache-invocations" "$root/cache-map-x86_64" "$root/cache-map-i386" \
+  "$root/cache-verifications"
+if run_component restore "$root" AQ_TEST_CACHE_WRONG=restore-once \
+    >"$WORK/cache-wrong-restore.log" 2>&1; then
+  fail "successful-but-wrong restore cache unexpectedly removed managed state"
+fi
+assert_no_active_component "$root"
+assert_cache_verified "$root" restore
+
+root="$WORK/cache-wrong-recovery"
+make_root "$root"
+if run_component install "$root" AQ_TEST_CACHE_WRONG=always \
+    >"$WORK/cache-wrong-recovery.log" 2>&1; then
+  fail "permanently wrong cache unexpectedly installed the component"
+fi
+assert_pristine "$root"
+[ -f "$root/usr/share/aquatransport/.openssl098-cache-pending" ] ||
+  fail "wrong recovery mapping did not retain the durable journal"
+assert_cache_verified "$root" install
+assert_cache_verified "$root" restore
+run_component install "$root" >"$WORK/cache-wrong-recovery-final.log"
+assert_managed "$root"
+echo "PASS: action-specific cache mismatches roll back or retain their recovery journal"
+
+if [ "${AQ_TEST_FOCUSED_CACHE_ONLY:-}" = 1 ]; then
+  exit 0
+fi
+
+# A live transaction owns the canonical/journal tuple until final cleanup. Neither a second
+# install nor restore may inspect/recover its pending journal or interleave a cache operation.
+root="$WORK/concurrent-install-install"
+make_root "$root"
+run_paused_install "$root" concurrent-install-install
+before=$(snapshot_root "$root")
+if run_component install "$root" >"$WORK/concurrent-install-install-second.log" 2>&1; then
+  fail "concurrent install/install second owner unexpectedly succeeded"
+fi
+/usr/bin/grep -Fq 'component transaction is active' \
+  "$WORK/concurrent-install-install-second.log" ||
+  fail "concurrent install/install lacked an active-owner diagnostic"
+[ "$before" = "$(snapshot_root "$root")" ] ||
+  fail "concurrent install/install interleaved target writes"
+[ ! -e "$root/cache-invocations" ] ||
+  fail "concurrent install/install interleaved a cache operation"
+touch "$WORK/concurrent-install-install.release"
+wait "$PAUSED_PID" || fail "first concurrent install did not complete"
+ACTIVE_PIDS=""
+assert_managed "$root"
+[ ! -e "$root/usr/share/aquatransport/.openssl098-component.lock" ] ||
+  fail "install/install owner left its component lock"
+
+root="$WORK/concurrent-install-restore"
+cp -R "$WORK/concurrent-install-install" "$root"
+run_paused_install "$root" concurrent-install-restore
+before=$(snapshot_root "$root")
+if run_component restore "$root" >"$WORK/concurrent-install-restore-second.log" 2>&1; then
+  fail "concurrent install/restore second owner unexpectedly succeeded"
+fi
+/usr/bin/grep -Fq 'component transaction is active' \
+  "$WORK/concurrent-install-restore-second.log" ||
+  fail "concurrent install/restore lacked an active-owner diagnostic"
+[ "$before" = "$(snapshot_root "$root")" ] ||
+  fail "concurrent install/restore interleaved target writes"
+touch "$WORK/concurrent-install-restore.release"
+wait "$PAUSED_PID" || fail "first install in install/restore control did not complete"
+ACTIVE_PIDS=""
+assert_managed "$root"
+
+# SIGKILL leaves the atomic owner record behind. Its PID/boot identity is stale, so the next
+# invocation must reclaim it before journal recovery and converge without manual cleanup.
+root="$WORK/stale-owner"
+make_root "$root"
+run_paused_install "$root" stale-owner
+/bin/kill -9 "$PAUSED_PID"
+wait "$PAUSED_PID" >/dev/null 2>&1 || true
+ACTIVE_PIDS=""
+[ -f "$root/usr/share/aquatransport/.openssl098-component.lock" ] ||
+  fail "SIGKILL did not leave the crash-safe owner lock"
+run_component install "$root" >"$WORK/stale-owner-recovery.log"
+assert_managed "$root"
+[ ! -e "$root/usr/share/aquatransport/.openssl098-component.lock" ] ||
+  fail "stale owner lock was not removed after recovery"
+echo "PASS: component lock serializes install/install and install/restore and reclaims stale owners"
+
+if [ "${AQ_TEST_FOCUSED_CONCURRENCY_ONLY:-}" = 1 ]; then
+  exit 0
+fi
 
 # Supported pristine install and explicit restoration preserve the signed source byte-for-byte.
 root="$WORK/pristine"
@@ -213,12 +670,12 @@ make_root "$root"
 PATH="$WORK/no-xcode-bin:/usr/bin:/bin:/usr/sbin:/sbin" /usr/bin/sandbox-exec \
   -f "$WORK/no-xcode.sb" /usr/bin/env PATH="$WORK/no-xcode-bin:/usr/bin:/bin:/usr/sbin:/sbin" \
   "$INSTALLER" install --root "$root" --payload "$PAYLOAD" --manifest "$MANIFEST" \
-  --cache-command "$CACHE" > "$WORK/no-xcode-install.log"
+  --cache-command "$CACHE" --cache-verifier "$CACHE_VERIFIER" > "$WORK/no-xcode-install.log"
 assert_managed "$root"
 PATH="$WORK/no-xcode-bin:/usr/bin:/bin:/usr/sbin:/sbin" /usr/bin/sandbox-exec \
   -f "$WORK/no-xcode.sb" /usr/bin/env PATH="$WORK/no-xcode-bin:/usr/bin:/bin:/usr/sbin:/sbin" \
   "$INSTALLER" restore --root "$root" --payload "$PAYLOAD" --manifest "$MANIFEST" \
-  --cache-command "$CACHE" > "$WORK/no-xcode-restore.log"
+  --cache-command "$CACHE" --cache-verifier "$CACHE_VERIFIER" > "$WORK/no-xcode-restore.log"
 assert_no_active_component "$root"
 
 # Migrate only the exact deterministic development load-command patch with its verified original.
@@ -262,7 +719,7 @@ make_root "$root"
 cp "$WORK/pristine-intel-ppc" "$root/usr/lib/libssl.0.9.8.dylib"
 "$INSTALLER" install --root "$root" --payload "$ppc_payload" \
   --manifest "$ppc_payload/openssl098-supported-builds.tsv" --cache-command "$CACHE" \
-  > "$WORK/additional-apple-slice.log"
+  --cache-verifier "$CACHE_VERIFIER" > "$WORK/additional-apple-slice.log"
 /usr/bin/lipo -thin ppc603 "$root/usr/lib/libssl.0.9.8.dylib.original" \
   -output "$WORK/original-ppc-after"
 /usr/bin/lipo -thin ppc603 "$root/usr/lib/libssl.0.9.8.dylib" \
@@ -727,7 +1184,8 @@ for mutation in hash uuid dependencies signature; do
   before="$(snapshot_root "$root")"
   if "$INSTALLER" install --root "$root" --payload "$bad_payload" \
       --manifest "$bad_payload/openssl098-supported-builds.tsv" \
-      --cache-command "$CACHE" > "$WORK/bad-manifest-$case_number.log" 2>&1; then
+      --cache-command "$CACHE" --cache-verifier "$CACHE_VERIFIER" \
+      > "$WORK/bad-manifest-$case_number.log" 2>&1; then
     fail "bad manifest $mutation was accepted"
   fi
   [ "$before" = "$(snapshot_root "$root")" ] ||
@@ -740,12 +1198,14 @@ root="$WORK/path-root"
 make_root "$root"
 ln -s "$root" "$WORK/root-link"
 if "$INSTALLER" install --root "$WORK/root-link" --payload "$PAYLOAD" \
-    --manifest "$MANIFEST" --cache-command "$CACHE" > "$WORK/root-link.log" 2>&1; then
+    --manifest "$MANIFEST" --cache-command "$CACHE" --cache-verifier "$CACHE_VERIFIER" \
+    > "$WORK/root-link.log" 2>&1; then
   fail "symlinked fake root was accepted"
 fi
 [ ! -e "$root/usr/lib/libssl.0.9.8.apple" ] || fail "symlinked root was mutated"
 if "$INSTALLER" install --root "$root" --payload payload \
-    --manifest "$MANIFEST" --cache-command "$CACHE" > "$WORK/relative.log" 2>&1; then
+    --manifest "$MANIFEST" --cache-command "$CACHE" --cache-verifier "$CACHE_VERIFIER" \
+    > "$WORK/relative.log" 2>&1; then
   fail "relative payload was accepted"
 fi
 
@@ -778,7 +1238,8 @@ if [ "$EUID" != 0 ]; then
     fail "local installer does not recognize restore-openssl098"
   if PATH="$WORK/fake-bin:/usr/bin:/bin:/usr/sbin:/sbin" \
       "$INSTALLER" install --root / --payload relative --manifest relative \
-      --cache-command relative > "$WORK/component-root-euid.log" 2>&1; then
+      --cache-command relative --cache-verifier relative \
+      > "$WORK/component-root-euid.log" 2>&1; then
     fail "PATH-spoofed id bypassed component production-root privilege check"
   fi
   /usr/bin/grep -Fq 'requires effective UID 0' "$WORK/component-root-euid.log" ||
