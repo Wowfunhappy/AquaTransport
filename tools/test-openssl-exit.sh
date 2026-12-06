@@ -9,8 +9,14 @@ ENGINE="$(dirname "$LOADER")/aquatransport_engine.dylib"
 OUT="$DIR/build/openssl-exit-test"
 CONF="$OUT/config"
 TEST="$OUT/exitcontract"
-TEST_CC="${AQUATRANSPORT_TEST_CC:-$(xcrun -f clang)}"
+TEST_CC="${AQUATRANSPORT_TEST_CC:-${AQUATRANSPORT_CC:-/usr/bin/clang}}"
+TEST_DYLD_ROOT_PATH="${AQUATRANSPORT_TEST_DYLD_ROOT_PATH:-${DYLD_ROOT_PATH:-}}"
 
+case "$TEST_CC" in
+    /*) ;;
+    *) echo "AQUATRANSPORT_TEST_CC/AQUATRANSPORT_CC must be an absolute compiler path: $TEST_CC" >&2; exit 1 ;;
+esac
+[ -x "$TEST_CC" ] || { echo "compiler is not executable: $TEST_CC" >&2; exit 1; }
 [ -f "$LOADER" ] || { echo "missing staged loader: $LOADER"; exit 1; }
 [ -f "$ENGINE" ] || { echo "missing staged engine: $ENGINE"; exit 1; }
 mkdir -p "$CONF"
@@ -30,7 +36,8 @@ for architecture in x86_64 i386; do
         echo "FAIL: $architecture staged engine imports atexit"
         exit 1
     fi
-    output=$(AQUATRANSPORT_DIR="$CONF" DYLD_INSERT_LIBRARIES="$LOADER" \
+    output=$(AQUATRANSPORT_DIR="$CONF" DYLD_ROOT_PATH="$TEST_DYLD_ROOT_PATH" \
+        DYLD_INSERT_LIBRARIES="$LOADER" \
         /usr/bin/arch -"$architecture" "$TEST" "$LOADER" "$ENGINE" 2>&1) || {
         status=$?
         echo "$output"

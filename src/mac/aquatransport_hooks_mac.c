@@ -68,7 +68,7 @@ static int trust_service(void) {
 
 // disabled.txt remains an escape hatch from all runtime modifications, including
 // for processes hosting code which objects to having its imports rebound.
-static int process_eligible(void) {
+int tf_process_eligible(void) {
     const char *pn = getprogname();
     if (!pn) return 1;
     if (tf_name_listed("disabled.txt", pn)) return 0;
@@ -80,7 +80,7 @@ static pthread_once_t g_gate = PTHREAD_ONCE_INIT;
 
 static int origs_ready(void);
 
-static void gate_init(void) { g_on = process_eligible(); }
+static void gate_init(void) { g_on = tf_process_eligible(); }
 
 // Runtime gate. Lazily evaluated rather than set from the constructor because another
 // inserted library's initialiser could reach a hook before ours has run. A connection
@@ -785,7 +785,7 @@ static void install_hooks(int tls_only) {
 __attribute__((constructor))
 static void aquatransport_init(void) {
     // Denied processes get nothing installed, not even a gate.
-    if (!process_eligible()) {
+    if (!tf_process_eligible()) {
         // Worth a line even though nothing follows it: an exclusion that silently fails to
         // apply and one that applies but does not help look identical from outside.
         if (tf_debug()) tf_log("not installed in %s: excluded", getprogname() ? getprogname() : "?");

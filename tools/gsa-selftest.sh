@@ -4,8 +4,14 @@
 set -eu
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
+CC=${AQUATRANSPORT_CC:-/usr/bin/clang}
 GSA_CC="${AQUATRANSPORT_GSA_CC:-$DIR/build/gsa-toolchain/bin/clang}"
-[ -x "$GSA_CC" ] || GSA_CC="${AQUATRANSPORT_GSA_CC:-clang}"
+[ -x "$GSA_CC" ] || GSA_CC="${AQUATRANSPORT_GSA_CC:-/usr/bin/clang}"
+case "$CC" in
+    /*) ;;
+    *) echo "FAIL: AQUATRANSPORT_CC must be an absolute compiler path" >&2; exit 1 ;;
+esac
+[ -x "$CC" ] || { echo "FAIL: compiler is not executable: $CC" >&2; exit 1; }
 LIB="$DIR/build/stage/usr/share/aquatransport/aquatransport.dylib"
 [ -f "$LIB" ] || { echo 'Run ./build-macos.sh first'; exit 1; }
 CONF=$(mktemp -d /tmp/aquatransport-gsa-test.XXXXXX)
@@ -48,25 +54,25 @@ restart_test() {
     echo "PASS: $architecture iMessage 2FA crossed a real authentication-process restart"
 }
 python tools/gsa-vectors.py > build/gsa-vectors.h
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 tools/pending-state-test.c -o build/pending-state-test
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 tools/anisette-state-test.c -o build/anisette-state-test
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.7 tools/pending-state-test.c -o build/pending-state-test
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.7 tools/anisette-state-test.c -o build/anisette-state-test
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
     -Ibuild -Ibuild/openssl/include tools/gsacrypto.c build/openssl/lib/libcrypto.a -o build/gsacrypto
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
     -Ibuild/openssl/include tools/gsaprobe.m build/openssl/lib/libcrypto.a -lz -framework Foundation -o build/gsaprobe
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
     -Ibuild/openssl/include tools/gsa-diagnose.m src/mac/aquatransport_gsa_crypto.c \
     src/mac/aquatransport_config.c build/openssl/lib/libcrypto.a \
     -framework Foundation -framework IOKit -lz -o build/gsa-diagnose
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
     -Ibuild/openssl/include tools/anisette-service-test.m build/openssl/lib/libcrypto.a \
     -framework Foundation -framework IOKit -o build/anisette-service-test
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.7 -Wno-deprecated-declarations \
     -Ibuild/openssl/include tools/anisette-ipc-test.m src/mac/aquatransport_gsa_crypto.c \
     src/mac/aquatransport_config.c build/openssl/lib/libcrypto.a \
     -framework Foundation -framework IOKit -lz -o build/anisette-ipc-test
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.7 tools/davprobe.m -framework Foundation -o build/davprobe
-clang -arch x86_64 -mmacosx-version-min=10.7 tools/mailprobe.m -framework Foundation -framework Security -o build/mailprobe
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.7 tools/davprobe.m -framework Foundation -o build/davprobe
+"$CC" -arch x86_64 -mmacosx-version-min=10.7 tools/mailprobe.m -framework Foundation -framework Security -o build/mailprobe
 for mode in success success-opaque missing missing-opaque; do
     # Mavericks MailCore is x86_64 and cannot load into a GC process.
     AQUATRANSPORT_DIR="$CONF" DYLD_INSERT_LIBRARIES="$LIB" build/mailprobe "$mode"

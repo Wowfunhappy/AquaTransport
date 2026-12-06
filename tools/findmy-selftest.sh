@@ -2,10 +2,16 @@
 set -eu
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
+CC=${AQUATRANSPORT_CC:-/usr/bin/clang}
+case "$CC" in
+    /*) ;;
+    *) echo "FAIL: AQUATRANSPORT_CC must be an absolute compiler path" >&2; exit 1 ;;
+esac
+[ -x "$CC" ] || { echo "FAIL: compiler is not executable: $CC" >&2; exit 1; }
 CONF=$(mktemp -d /tmp/aquatransport-findmy-test.XXXXXX)
 trap 'rm -rf "$CONF"' EXIT
 : > "$CONF/flags.txt"
-clang -arch x86_64 -arch i386 -mmacosx-version-min=10.9 tools/findmyprobe.m -framework Foundation -o build/findmyprobe
+"$CC" -arch x86_64 -arch i386 -mmacosx-version-min=10.9 tools/findmyprobe.m -framework Foundation -o build/findmyprobe
 for mode in enabled disabled; do
     for a in x86_64 i386; do
         if [ "$mode" = disabled ]; then
