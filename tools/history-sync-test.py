@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 from __future__ import print_function,unicode_literals
-import os,sys,tempfile,shutil,datetime,unittest,zlib,hashlib
+import os,sys,tempfile,shutil,datetime,unittest,zlib,hashlib,struct
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),'build','cloudtabs-system'))
 import history,client,plists
 from compat import Path
@@ -133,4 +133,117 @@ class HistoryTests(unittest.TestCase):
  def test_native_tenth_second_rounding_does_not_reupload(self):
   local={'URL':'https://example.invalid/','Title':'Fixture','Time':100.05,'HTTPNonGet':False,'LoadSuccessful':True};cloud=dict(local,Time=100.0)
   self.assertFalse(local['Time']>cloud['Time']+history.TIME_TOLERANCE)
+
+class HistoryTitleTests(unittest.TestCase):
+ def setUp(self):
+  self.directory=tempfile.mkdtemp(prefix='aq-history-titles-');self.saved=[];self.cloud={}
+  self.attributes=('STATE','Remote','client','post','_local_account','_local_native','_local_model','_state_account','_state_baseline','_state_current')
+  self.previous={name:getattr(history,name) for name in self.attributes};self.client_state=client.STATE
+  history.STATE=client.STATE=Path(self.directory)
+  for name in self.attributes[4:]:setattr(history,name,None)
+  fixture=self
+  class FakeRemote(object):
+   def __init__(self,*unused):self.unchanged=False;self.acknowledged=set()
+   def current(self,*unused):return dict(fixture.cloud)
+   def save_batch(self,kind,values,device,guard):
+    fixture.saved.append((kind,values))
+    if kind=='Visits':
+     for value in values:
+      visit=dict(value);visit['Time']=visit.pop('VisitTime');fixture.cloud[visit['URL']]=visit
+    return 'fixture-record-%d'%len(fixture.saved)
+  history.Remote=FakeRemote;history.client=lambda:None;history.post=lambda name:None
+  self.now=(datetime.datetime.utcnow()-datetime.datetime(2001,1,1)).total_seconds()-60
+  self.original=self.visit('Original')
+  self.set_base(self.original);self.set_local(self.original);self.cloud={self.original['URL']:self.original}
+  client.private_write(history.KEY_CACHE,b'fixture')
+ def tearDown(self):
+  for name,value in self.previous.items():setattr(history,name,value)
+  client.STATE=self.client_state;shutil.rmtree(self.directory)
+ def visit(self,title,offset=0):
+  return {'URL':'https://example.invalid/title','Title':title,'Time':self.now+offset,'HTTPNonGet':False,'LoadSuccessful':True}
+ def set_base(self,visit):
+  client.private_write(history.STATE_FILE,plists.dumps({'Version':1,'Account':'fixture','Base':{visit['URL']:visit}},fmt=plists.FMT_BINARY))
+ def set_local(self,visit):
+  client.private_write('local-history.plist',plists.dumps({'Version':1,'Account':'fixture','DeviceID':'fixture-device','Token':'a'*64,'Entries':[visit]},fmt=plists.FMT_BINARY))
+  history._local_account=history._local_native=history._local_model=None
+ def sync(self):return history.synchronize('fixture',lambda:True)
+ def incoming(self):return history.read_state('history-incoming.plist',{}).get('Add',[])
+ def test_local_title_change_uploads_without_new_visit_or_repeat(self):
+  updated=self.visit('Updated');self.set_local(updated)
+  result=self.sync();self.assertEqual(result['uploaded'],1);self.assertEqual(result['incoming'],0)
+  self.assertEqual(self.saved[0][1][0]['Title'],'Updated');self.assertEqual(self.saved[0][1][0]['VisitTime'],self.now)
+  self.assertEqual(self.sync()['uploaded'],0);self.assertEqual(len(self.saved),1)
+ def test_empty_local_title_can_be_filled_or_cleared(self):
+  for old_title,new_title in [('', 'Loaded page'),('Loaded page','')]:
+   old=self.visit(old_title);self.set_base(old);self.cloud={old['URL']:old};history._state_account=None
+   self.set_local(self.visit(new_title));self.assertEqual(self.sync()['uploaded'],1)
+   self.assertEqual(self.saved[-1][1][0]['Title'],new_title)
+ def test_remote_title_change_is_applied_without_upload(self):
+  updated=self.visit('Remote title');self.cloud[updated['URL']]=updated
+  result=self.sync();self.assertEqual(result['uploaded'],0);self.assertEqual(result['incoming'],1)
+  self.assertEqual(self.incoming(),[updated])
+ def test_title_update_acknowledgment_does_not_echo_back(self):
+  updated=self.visit('Remote title');self.cloud[updated['URL']]=updated;self.sync()
+  plan=history.read_state('history-pending.plist');self.set_local(updated)
+  client.private_write('history-ack.plist',plists.dumps({'Account':'fixture','Transaction':plan['Transaction'],'Applied':True,'Ignored':[]}))
+  result=self.sync();self.assertEqual(result['uploaded'],0);self.assertEqual(result['incoming'],0)
+ def test_simultaneous_title_edits_keep_local_title(self):
+  local=self.visit('Local title');self.set_local(local);self.cloud[local['URL']]=self.visit('Remote title')
+  result=self.sync();self.assertEqual(result['uploaded'],1);self.assertEqual(result['incoming'],0)
+  self.assertEqual(self.saved[0][1][0]['Title'],'Local title')
+ def test_old_local_title_edit_does_not_overwrite_newer_remote_visit(self):
+  self.set_local(self.visit('Old visit edited'));updated=self.visit('New visit',10);self.cloud[updated['URL']]=updated
+  result=self.sync();self.assertEqual(result['uploaded'],0);self.assertEqual(self.incoming(),[updated])
+ def test_remote_title_for_older_visit_does_not_overwrite_newer_local_visit(self):
+  local=self.visit('New local visit',10);self.set_local(local);self.cloud[local['URL']]=self.visit('Old visit edited')
+  result=self.sync();self.assertEqual(result['uploaded'],1);self.assertEqual(result['incoming'],0)
+ def test_deleted_remote_visit_is_not_resurrected_by_local_title_edit(self):
+  self.set_local(self.visit('Edited title'));self.cloud={}
+  result=self.sync();self.assertEqual(result['uploaded'],0);self.assertEqual(result['removed'],1)
+ def test_deleted_local_visit_is_not_restored_by_remote_title_edit(self):
+  client.private_write('local-history.plist',plists.dumps({'Version':1,'Account':'fixture','DeviceID':'fixture-device','Token':'a'*64,'Entries':[]}))
+  client.private_write('history-local-11111111-2222-4333-8444-555555555555.plist',plists.dumps({'Version':1,'Account':'fixture','Add':[],'Remove':[self.original['URL']]}))
+  self.cloud[self.original['URL']]=self.visit('Remote title')
+  result=self.sync();self.assertEqual(result['tombstones'],1);self.assertEqual(result['incoming'],0)
+ def test_timestamp_rounding_does_not_upload_unchanged_title(self):
+  self.set_local(self.visit('Original',0.05));result=self.sync()
+  self.assertEqual(result['uploaded'],0);self.assertEqual(result['incoming'],0)
+ def test_title_change_with_timestamp_rounding_is_uploaded(self):
+  self.set_local(self.visit('Updated',0.05));self.assertEqual(self.sync()['uploaded'],1)
+ def test_incremental_title_event_is_uploaded(self):
+  self.sync();updated=self.visit('Incremental title')
+  client.private_write('history-local-11111111-2222-4333-8444-555555555555.plist',plists.dumps({'Version':1,'Account':'fixture','Add':[updated],'Remove':[]}))
+  self.assertEqual(self.sync()['uploaded'],1);self.assertEqual(self.saved[0][1][0]['Title'],'Incremental title')
+
+class HistoryTitleOrderTests(unittest.TestCase):
+ def test_newest_record_metadata_wins_for_same_visit_independent_of_uuid(self):
+  zone=pb((1,pb((1,'History'))));old={'id':'z-old','type':'Visits','Modified':10.0,'values':[{'URL':'https://example.invalid/','Title':'Old','Time':100.0}]}
+  new={'id':'a-new','type':'Visits','Modified':20.0,'values':[dict(old['values'][0],Title='New')]}
+  previous=(history.cached_records,history.history_zone,history.service_key_for_zone,history.Protection)
+  class Keys(object):
+   def __init__(self,*unused):pass
+   def unlock(self,*unused):return [],[object()]
+  try:
+   history.history_zone=lambda connection:pb((1,zone));history.service_key_for_zone=lambda *unused:None;history.Protection=Keys
+   for batches in [[old,new],[new,old]]:
+    history.cached_records=lambda *unused:(batches,set())
+    remote=WireRemote.__new__(WireRemote)
+    history.Remote.__init__(remote,None,'fixture')
+    self.assertEqual(remote.current(0)['https://example.invalid/']['Title'],'New')
+    remote.visits.append({'URL':'https://example.invalid/','Title':'Older visit','Time':90.0})
+    self.assertEqual(remote.current(0)['https://example.invalid/']['Title'],'New')
+  finally:history.cached_records,history.history_zone,history.service_key_for_zone,history.Protection=previous
+ def test_cloud_record_modification_date_survives_cache_reload(self):
+  directory=tempfile.mkdtemp(prefix='aq-history-title-order-');previous=(client.STATE,history.STATE,history.decrypt_zone)
+  zone=pb((1,pb((1,'History'))));record_id=identifier('record',zone)
+  date=b'\x09'+struct.pack(b'<d',123.5);raw=pb((2,record_id),(3,pb((1,'Visits'))),(5,pb((2,date))))
+  class Changes(object):
+   def record_changes(self,unused,token=None):return ([(record_id,raw)],b'token') if token is None else ([],b'token')
+  try:
+   client.STATE=history.STATE=Path(directory)
+   data=zlib.compress(plists.dumps({'ClientVersion':3,'Visits':[]},fmt=plists.FMT_BINARY))
+   history.decrypt_zone=lambda *args,**kwargs:[{'id':'record','type':'Visits','fields':{'Version':1,'EncryptedData':data}}]
+   batches,_=history.cached_records(Changes(),pb((1,zone)),'fixture');self.assertEqual(batches[0]['Modified'],123.5)
+   batches,_=history.cached_records(Changes(),pb((1,zone)),'fixture',require_snapshot=True);self.assertEqual(batches[0]['Modified'],123.5)
+  finally:client.STATE,history.STATE,history.decrypt_zone=previous;shutil.rmtree(directory)
 if __name__=='__main__':unittest.main()

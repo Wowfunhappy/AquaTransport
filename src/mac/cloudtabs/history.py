@@ -1,6 +1,6 @@
 """Event-driven, account-scoped Safari History CloudKit bridge."""
 from __future__ import absolute_import,division,print_function,unicode_literals
-import datetime,hashlib,json,os,re,uuid,zlib
+import datetime,hashlib,json,os,re,struct,uuid,zlib
 import plists
 from compat import binary_type,text_type,integer_types,MissingFile,urlsplit
 from client import CloudKit,CloudError,parse,sub,text,one,pb,private_read,private_write,STATE
@@ -20,6 +20,10 @@ WINDOW=30*24*60*60
 DISTANT_PAST=-63114076800.0
 TOMBSTONE_ATTRIBUTES=66049
 TIME_TOLERANCE=0.11
+
+def visit_changed(visit,previous):
+    return previous is None or visit['Time']>previous['Time']+TIME_TOLERANCE or (
+        abs(visit['Time']-previous['Time'])<=TIME_TOLERANCE and visit['Title']!=previous['Title'])
 
 def validated_tombstone_urls(value):
     if not isinstance(value,dict) or len(value)>100000:return {}
@@ -95,7 +99,12 @@ def validate_cached_batch(value):
         normalized=validator({'URL':item.get('URL'),'Title':item.get('Title',''),'VisitTime':item.get('Time'),'HTTPNonGet':item.get('HTTPNonGet'),'LoadSuccessful':item.get('LoadSuccessful',True)}) if kind=='Visits' and isinstance(item,dict) else validator({'URLSalt':item.get('Salt'),'URLHash':item.get('Hash'),'StartTime':item.get('Start'),'EndTime':item.get('End')}) if kind=='Tombstones' and isinstance(item,dict) else None
         if normalized is None:raise ValueError('Invalid cached History batch')
         checked.append(normalized)
-    return {'id':name,'type':kind,'values':checked}
+    result={'id':name,'type':kind,'values':checked}
+    if 'Modified' in value:
+        modified=value['Modified']
+        if isinstance(modified,bool) or not isinstance(modified,integer_types+(float,)) or not -1e12<modified<1e12:raise ValueError('Invalid History record modification date')
+        result['Modified']=modified
+    return result
 
 def cleanup_cache_chunks(keep):
     for item in STATE.iterdir():
@@ -161,6 +170,13 @@ def cached_records(connection,raw_zone,account,require_snapshot=False,known_reco
         for record in decrypt_zone({'zone':raw_zone,'records':changed},cache_name=KEY_CACHE,record_types=('Visits','Tombstones')):
             value=decode_batch(record);name=value['id']
             if name not in changed_names:raise ValueError('History change decrypted to an unexpected record')
+            # CloudKit Record.timeStatistics.modification.time orders title
+            # updates to the same visit independently of random record UUIDs.
+            modified=one(sub(sub(parse(changed_by_name[name]),5),2),1)
+            if modified is not None:
+                if not isinstance(modified,binary_type) or len(modified)!=8:raise ValueError('Invalid History record modification date')
+                value['Modified']=struct.unpack(b'<d',modified)[0]
+                value=validate_cached_batch(value)
             batches_by_name[name]=value
     if not loaded or events or next_token!=token:
         generation=uuid.uuid4().hex;next_files=dict(bucket_files)
@@ -181,7 +197,7 @@ class Remote(object):
         if not self.parent_keys:raise RuntimeError('Safari History has no per-record protection key')
         batches,self.acknowledged=cached_records(connection,self.raw_zone,account,require_snapshot,known_records);self.unchanged=batches is None
         self.visits=[];self.tombstones=[]
-        for batch in batches or ():
+        for batch in sorted(batches or (),key=lambda item:(item.get('Modified',0),item['id'])):
             (self.visits if batch['type']=='Visits' else self.tombstones).extend(batch['values'])
 
     def tombstoned(self,visit):
@@ -218,7 +234,7 @@ class Remote(object):
         for visit in self.visits:
             if visit['Time']<cutoff or any(start<=visit['Time']<=end for start,end in intervals.get(visit['URL'],())):continue
             old=result.get(visit['URL'])
-            if old is None or visit['Time']>old['Time']:result[visit['URL']]=visit
+            if old is None or visit['Time']>old['Time']+TIME_TOLERANCE or abs(visit['Time']-old['Time'])<=TIME_TOLERANCE:result[visit['URL']]=visit
         return result
 
     def save_batch(self,kind,values,device,guard):
@@ -257,15 +273,13 @@ def snapshot(account,state=None):
     if not isinstance(value.get('DeviceID'),text_type) or not value['DeviceID'] or not isinstance(value.get('Token'),text_type) or len(value['Token'])!=64:return None
     if reload_model:
         entries=value.get('Entries');base=state.get('Base') if isinstance(state,dict) else None
-        if isinstance(base,dict) and base:result=dict(base)
-        else:
-            if not isinstance(entries,list) or len(entries)>10000:return None
-            result={}
-            for entry in entries:
-                checked=validate_visit({'URL':entry.get('URL'),'Title':entry.get('Title',''),'VisitTime':entry.get('Time'),'HTTPNonGet':entry.get('HTTPNonGet'),'LoadSuccessful':entry.get('LoadSuccessful',True)}) if isinstance(entry,dict) else None
-                if checked is None:return None
-                old=result.get(checked['URL'])
-                if old is None or checked['Time']>old['Time']:result[checked['URL']]=checked
+        result=dict(base) if isinstance(base,dict) else {}
+        if not isinstance(entries,list) or len(entries)>10000:return None
+        for entry in entries:
+            checked=validate_visit({'URL':entry.get('URL'),'Title':entry.get('Title',''),'VisitTime':entry.get('Time'),'HTTPNonGet':entry.get('HTTPNonGet'),'LoadSuccessful':entry.get('LoadSuccessful',True)}) if isinstance(entry,dict) else None
+            if checked is None:return None
+            old=result.get(checked['URL'])
+            if visit_changed(checked,old):result[checked['URL']]=checked
         _local_account=account;_local_model=result
     for path in files:
         event=plists.loads(private_read(path.name));add=event.get('Add') if isinstance(event,dict) and event.get('Version')==1 and event.get('Account')==account else None;remove=event.get('Remove') if isinstance(event,dict) else None
@@ -368,7 +382,9 @@ def synchronize(account,guard):
     for url,visit in local.items():
         if visit['Time']<cutoff:continue
         prior=base.get(url);existing=cloud.get(url)
-        if (not prior or visit['Time']>prior.get('Time',-1)+TIME_TOLERANCE) and (not existing or visit['Time']>existing['Time']+TIME_TOLERANCE):
+        # A title edit does not resurrect a visit deleted in the cloud.
+        if prior and existing is None and visit['Time']<=prior['Time']+TIME_TOLERANCE:continue
+        if visit_changed(visit,prior) and visit_changed(visit,existing):
             uploads.append({'URL':visit['URL'],'Title':visit['Title'],'VisitTime':visit['Time'],'HTTPNonGet':visit['HTTPNonGet'],'LoadSuccessful':visit['LoadSuccessful']})
     deleted=[(url,value) for url,value in base.items() if value.get('Time',-1)>=cutoff and url not in local]
     for offset in range(0,len(uploads),50):pending.add(remote.save_batch('Visits',uploads[offset:offset+50],native['DeviceID'],guard))
@@ -377,11 +393,14 @@ def synchronize(account,guard):
     state['PendingRecords']=sorted(pending)
     # Local changes win if both sides changed the same URL after the baseline.
     merged=dict(cloud)
+    for url,value in deleted:merged.pop(url,None)
     for url,visit in local.items():
         prior=base.get(url);remote_visit=cloud.get(url)
-        if not prior or visit['Time']>prior.get('Time',-1)+TIME_TOLERANCE:merged[url]=visit
-        elif remote_visit is None:merged.pop(url,None)
-    additions=[visit for url,visit in merged.items() if url not in local or visit['Time']>local[url]['Time']+TIME_TOLERANCE]
+        if remote_visit is None:
+            if prior is None or visit['Time']>prior['Time']+TIME_TOLERANCE:merged[url]=visit
+            else:merged.pop(url,None)
+        elif visit_changed(visit,prior) and visit['Time']>=remote_visit['Time']-TIME_TOLERANCE:merged[url]=visit
+    additions=[visit for url,visit in merged.items() if visit_changed(visit,local.get(url))]
     removals=[url for url,visit in local.items() if visit['Time']>=cutoff and url not in merged and url in base]
     next_base={url:visit for url,visit in merged.items() if visit['Time']>=cutoff}
     if additions or removals:

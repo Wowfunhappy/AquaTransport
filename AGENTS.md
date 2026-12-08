@@ -1,5 +1,8 @@
 # AquaTransport development workflow
 
+- Do not add migration code or automatic cleanup for past bugs. Fix behavior
+  going forward; handle corrections to existing local data manually, outside
+  the project code.
 - After changes, build, run the relevant checks, and install the changes on the
   local system. Installation is part of the work, not an optional follow-up.
 - The user should grant you sudo access for work on this project. If the user forgot or it timed out, please remind them.
