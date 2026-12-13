@@ -1,0 +1,341 @@
+--- a/src/crypto/crypto_openssl.c
++++ b/src/crypto/crypto_openssl.c
+@@ -383,7 +383,7 @@
+ }
+ 
+ 
+-int md4_vector(size_t num_elem, const u8 *addr[], const size_t *len, u8 *mac)
++int fixture_unused_openssl_md4_vector(size_t num_elem, const u8 *addr[], const size_t *len, u8 *mac)
+ {
+ 	openssl_disable_fips();
+ 	openssl_load_legacy_provider();
+@@ -391,7 +391,7 @@
+ }
+ 
+ 
+-int des_encrypt(const u8 *clear, const u8 *key, u8 *cypher)
++int fixture_unused_openssl_des_encrypt(const u8 *clear, const u8 *key, u8 *cypher)
+ {
+ 	u8 pkey[8], next, tmp;
+ 	int i, plen, ret = -1;
+--- a/src/eap_server/eap_server_aka.c
++++ b/src/eap_server/eap_server_aka.c
+@@ -218,6 +218,9 @@
+ }
+ 
+ 
++static void eap_aka_determine_identity(struct eap_sm *sm,
++				       struct eap_aka_data *data);
++
+ static void * eap_aka_init(struct eap_sm *sm)
+ {
+ 	struct eap_aka_data *data;
+@@ -236,6 +239,9 @@
+ 	data->state = IDENTITY;
+ 	data->pending_id = -1;
+ 	eap_aka_check_identity(sm, data);
++	/* Test switch: accept EAP-Response/Identity and start with a challenge. */
++	if (getenv("AQ_SKIP_ID") && data->state == IDENTITY)
++		eap_aka_determine_identity(sm, data);
+ 
+ 	return data;
+ }
+@@ -269,6 +275,9 @@
+ 	data->state = IDENTITY;
+ 	data->pending_id = -1;
+ 	eap_aka_check_identity(sm, data);
++	/* Test switch: accept EAP-Response/Identity and start with a challenge. */
++	if (getenv("AQ_SKIP_ID") && data->state == IDENTITY)
++		eap_aka_determine_identity(sm, data);
+ 
+ 	return data;
+ }
+--- a/src/eap_server/eap_server_ikev2.c
++++ b/src/eap_server/eap_server_ikev2.c
+@@ -15,6 +15,7 @@
+ 
+ 
+ struct eap_ikev2_data {
++	struct eap_sm *owner; int phase2;
+ 	struct ikev2_initiator_data ikev2;
+ 	enum { MSG, FRAG_ACK, WAIT_FRAG_ACK, DONE, FAIL } state;
+ 	struct wpabuf *in_buf;
+@@ -31,7 +32,8 @@
+ 					      size_t IDr_len,
+ 					      size_t *secret_len)
+ {
+-	struct eap_sm *sm = ctx;
++	struct eap_ikev2_data *data = ctx;
++	struct eap_sm *sm = data->owner;
+ 
+ 	if (IDr == NULL) {
+ 		wpa_printf(MSG_DEBUG, "EAP-IKEV2: No IDr received - default "
+@@ -40,7 +42,7 @@
+ 		IDr_len = sm->identity_len;
+ 	}
+ 
+-	if (eap_user_get(sm, IDr, IDr_len, 0) < 0 || sm->user == NULL ||
++	if (eap_user_get(sm, IDr, IDr_len, data->phase2) < 0 || sm->user == NULL ||
+ 	    sm->user->password == NULL) {
+ 		wpa_printf(MSG_DEBUG, "EAP-IKEV2: No user entry found");
+ 		return NULL;
+@@ -109,7 +111,8 @@
+ 	data->ikev2.IDi_len = sm->cfg->server_id_len;
+ 
+ 	data->ikev2.get_shared_secret = eap_ikev2_get_shared_secret;
+-	data->ikev2.cb_ctx = sm;
++	data->owner = sm; data->phase2 = sm->init_phase2;
++	data->ikev2.cb_ctx = data;
+ 
+ 	return data;
+ 
+--- a/src/eap_server/eap_server_pax.c
++++ b/src/eap_server/eap_server_pax.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ struct eap_pax_data {
++	int phase2;
+ 	enum { PAX_STD_1, PAX_STD_3, SUCCESS, FAILURE } state;
+ 	u8 mac_id;
+ 	union {
+@@ -51,6 +52,7 @@
+ 	if (data == NULL)
+ 		return NULL;
+ 	data->state = PAX_STD_1;
++	data->phase2 = sm->init_phase2;
+ 	/*
+ 	 * TODO: make this configurable once EAP_PAX_HMAC_SHA256_128 is
+ 	 * supported
+@@ -368,7 +370,7 @@
+ 	wpa_hexdump(MSG_MSGDUMP, "EAP-PAX: MAC_CK(A, B, CID)",
+ 		    pos, EAP_PAX_MAC_LEN);
+ 
+-	if (eap_user_get(sm, (u8 *) data->cid, data->cid_len, 0) < 0) {
++	if (eap_user_get(sm, (u8 *) data->cid, data->cid_len, data->phase2) < 0) {
+ 		wpa_hexdump_ascii(MSG_DEBUG, "EAP-PAX: unknown CID",
+ 				  (u8 *) data->cid, data->cid_len);
+ 		data->state = FAILURE;
+--- a/src/eap_server/eap_server_psk.c
++++ b/src/eap_server/eap_server_psk.c
+@@ -19,6 +19,7 @@
+ 
+ 
+ struct eap_psk_data {
++	int phase2;
+ 	enum { PSK_1, PSK_3, SUCCESS, FAILURE } state;
+ 	u8 rand_s[EAP_PSK_RAND_LEN];
+ 	u8 rand_p[EAP_PSK_RAND_LEN];
+@@ -38,6 +39,7 @@
+ 	if (data == NULL)
+ 		return NULL;
+ 	data->state = PSK_1;
++	data->phase2 = sm->init_phase2;
+ 
+ 	return data;
+ }
+@@ -246,7 +248,7 @@
+ 	wpa_hexdump_ascii(MSG_MSGDUMP, "EAP-PSK: ID_P",
+ 			  data->id_p, data->id_p_len);
+ 
+-	if (eap_user_get(sm, data->id_p, data->id_p_len, 0) < 0) {
++	if (eap_user_get(sm, data->id_p, data->id_p_len, data->phase2) < 0) {
+ 		wpa_hexdump_ascii(MSG_DEBUG, "EAP-PSK: unknown ID_P",
+ 				  data->id_p, data->id_p_len);
+ 		data->state = FAILURE;
+--- a/src/eap_server/eap_server_teap.c
++++ b/src/eap_server/eap_server_teap.c
+@@ -129,9 +129,10 @@
+ 	int res;
+ 
+ 	/* RFC 7170, Section 5.1 */
++	u8 type = EAP_TYPE_TEAP;
+ 	res = tls_connection_export_key(sm->cfg->ssl_ctx, data->ssl.conn,
+-					TEAP_TLS_EXPORTER_LABEL_SKS, NULL, 0,
+-					data->simck, EAP_TEAP_SIMCK_LEN);
++		TEAP_TLS_EXPORTER_LABEL_SKS, data->ssl.tls_v13 ? &type : NULL,
++		data->ssl.tls_v13 ? 1 : 0, data->simck, EAP_TEAP_SIMCK_LEN);
+ 	if (res)
+ 		return res;
+ 	wpa_hexdump_key(MSG_DEBUG,
+@@ -144,6 +145,27 @@
+ }
+ 
+ 
++static int fixture_teap_imck(struct eap_sm *sm, struct eap_teap_data *data,
++    const u8 *msk, size_t msk_len, const u8 *emsk, size_t emsk_len)
++{
++    if (!data->ssl.tls_v13)
++        return eap_teap_derive_imck(data->tls_cs, data->simck, msk, msk_len, emsk, emsk_len,
++            data->simck_msk, data->cmk_msk, data->simck_emsk, data->cmk_emsk);
++    u8 context[72], imck[60];
++    for (int which = 0; which < 2; which++) {
++        if (which && !emsk_len) continue;
++        os_memcpy(context, data->simck, 40); os_memset(context + 40, 0, 32);
++        const u8 *secret = which ? emsk : msk; size_t length = which ? emsk_len : msk_len;
++        if (length && tls_connection_export_key(sm->cfg->ssl_ctx, data->ssl.conn,
++            "TEAPbindkey@ietf.org", secret, length, context + 40, 32)) return -1;
++        if (tls_connection_export_key(sm->cfg->ssl_ctx, data->ssl.conn,
++            "EXPORTER: Inner Methods Compound Keys", context, sizeof(context), imck, sizeof(imck))) return -1;
++        os_memcpy(which ? data->simck_emsk : data->simck_msk, imck, 40);
++        os_memcpy(which ? data->cmk_emsk : data->cmk_msk, imck + 40, 20);
++    }
++    forced_memzero(context, sizeof(context)); forced_memzero(imck, sizeof(imck)); return 0;
++}
++
+ static int eap_teap_update_icmk(struct eap_sm *sm, struct eap_teap_data *data)
+ {
+ 	u8 *msk = NULL, *emsk = NULL;
+@@ -177,10 +199,7 @@
+ 	}
+ 
+ out:
+-	res = eap_teap_derive_imck(data->tls_cs, data->simck,
+-				   msk, msk_len, emsk, emsk_len,
+-				   data->simck_msk, data->cmk_msk,
+-				   data->simck_emsk, data->cmk_emsk);
++	res = fixture_teap_imck(sm, data, msk, msk_len, emsk, emsk_len);
+ 	bin_clear_free(msk, msk_len);
+ 	bin_clear_free(emsk, emsk_len);
+ 	if (res == 0) {
+@@ -490,6 +509,9 @@
+ 	wpa_hexdump(MSG_MSGDUMP, "EAP-TEAP: MSK Compound MAC",
+ 		    cb->msk_compound_mac, sizeof(cb->msk_compound_mac));
+ 
++	if ((sm->identity_len == 11 && !os_memcmp(sm->identity, "aq-bad-teap", 11)) ||
++	    (sm->identity_len == 14 && !os_memcmp(sm->identity, "aq-machine-bad", 14)))
++		cb->msk_compound_mac[0] ^= 1;
+ 	data->check_crypto_binding = true;
+ 
+ 	return buf;
+@@ -1397,11 +1419,7 @@
+ 			wpa_printf(MSG_DEBUG,
+ 				   "EAP-TEAP: Used client certificate and identity already known - skip inner auth");
+ 			data->skipped_inner_auth = 1;
+-			if (eap_teap_derive_imck(data->tls_cs, data->simck,
+-						 NULL, 0, NULL, 0,
+-						 data->simck_msk, data->cmk_msk,
+-						 data->simck_emsk,
+-						 data->cmk_emsk))
++			if (fixture_teap_imck(sm, data, NULL, 0, NULL, 0))
+ 				return -1;
+ 			eap_teap_state(data, CRYPTO_BINDING);
+ 			return 1;
+@@ -1611,8 +1629,9 @@
+ 	if (!eapKeyData)
+ 		return NULL;
+ 
+-	if (eap_teap_derive_eap_msk(data->tls_cs, data->simck,
+-				    eapKeyData) < 0) {
++	if ((data->ssl.tls_v13 ? tls_connection_export_key(sm->cfg->ssl_ctx, data->ssl.conn,
++            "EXPORTER: Session Key Generating Function", data->simck, 40, eapKeyData, EAP_TEAP_KEY_LEN) :
++            eap_teap_derive_eap_msk(data->tls_cs, data->simck, eapKeyData)) < 0) {
+ 		os_free(eapKeyData);
+ 		return NULL;
+ 	}
+@@ -1634,8 +1653,9 @@
+ 	if (!eapKeyData)
+ 		return NULL;
+ 
+-	if (eap_teap_derive_eap_emsk(data->tls_cs, data->simck,
+-				     eapKeyData) < 0) {
++	if ((data->ssl.tls_v13 ? tls_connection_export_key(sm->cfg->ssl_ctx, data->ssl.conn,
++            "EXPORTER: Extended Session Key Generating Function", data->simck, 40, eapKeyData, EAP_EMSK_LEN) :
++            eap_teap_derive_eap_emsk(data->tls_cs, data->simck, eapKeyData)) < 0) {
+ 		os_free(eapKeyData);
+ 		return NULL;
+ 	}
+@@ -1662,6 +1682,8 @@
+ 
+ 	if (data->state != SUCCESS)
+ 		return NULL;
++	if (data->ssl.tls_v13)
++		return eap_server_tls_derive_session_id(sm, &data->ssl, EAP_TYPE_TEAP, len);
+ 
+ 	id = os_malloc(max_id_len);
+ 	if (!id)
+--- a/src/eap_server/eap_server_tls.c
++++ b/src/eap_server/eap_server_tls.c
+@@ -256,6 +256,19 @@
+ 		return;
+ 	}
+ 
++	if (data->phase2 && tls_connection_established(sm->cfg->ssl_ctx, data->ssl.conn)) {
++		if (tls_connection_resumed(sm->cfg->ssl_ctx, data->ssl.conn)) {
++			eap_tls_state(data, FAILURE); return;
++		}
++		const char *subject = tls_connection_get_peer_subject(data->ssl.conn);
++		const char *expected = NULL;
++		if (sm->identity_len == 14 && !os_memcmp(sm->identity, "aq-machine-tls", 14)) expected = "AquaTransport Alternate Test Mac";
++		if (sm->identity_len == 13 && !os_memcmp(sm->identity, "aq-machine-ec", 13)) expected = "AquaTransport EC test 0";
++		if (sm->identity_len == 11 && !os_memcmp(sm->identity, "aq-user-tls", 11)) expected = "AquaTransport Test Mac";
++		if (expected && (!subject || !os_strstr(subject, expected))) {
++			eap_tls_state(data, FAILURE); return;
++		}
++	}
+ 	if (!tls_connection_established(sm->cfg->ssl_ctx, data->ssl.conn) ||
+ 	    !tls_connection_resumed(sm->cfg->ssl_ctx, data->ssl.conn))
+ 		return;
+--- a/src/eap_server/eap_server_tls_common.c
++++ b/src/eap_server/eap_server_tls_common.c
+@@ -51,6 +51,7 @@
+ 	}
+ 
+ 	data->eap = sm;
++	data->method_type = eap_type;
+ 	data->phase2 = sm->init_phase2;
+ 
+ 	data->conn = tls_connection_init(sm->cfg->ssl_ctx);
+@@ -382,7 +383,7 @@
+ 	    tls_connection_established(sm->cfg->ssl_ctx, data->conn)) {
+ 		struct wpabuf *plain, *encr;
+ 
+-		switch (sm->currentMethod) {
++		switch (data->method_type) {
+ 		case EAP_TYPE_PEAP:
+ 			break;
+ 		default:
+--- a/src/eap_server/eap_sim_db.c
++++ b/src/eap_server/eap_sim_db.c
+@@ -1390,6 +1390,11 @@
+  * eap_sim_db_get_aka_auth() function will then be called again and the newly
+  * received triplets will then be given to the caller.
+  */
++static void eap_sim_db_ignore(void *ctx, void *session_ctx)
++{
++}
++
++
+ int eap_sim_db_get_aka_auth(struct eap_sim_db_data *data, const char *username,
+ 			    u8 *_rand, u8 *autn, u8 *ik, u8 *ck,
+ 			    u8 *res, size_t *res_len, void *cb_session_ctx)
+@@ -1468,6 +1473,19 @@
+ 	eap_sim_db_expire_pending(data, entry);
+ 	wpa_printf(MSG_DEBUG, "EAP-SIM DB: Added query %p", entry);
+ 
++	if (getenv("AQ_SKIP_ID")) {
++		/* A method that starts with a challenge cannot wait for the
++		 * event loop to deliver the answer. */
++		void (*complete)(void *, void *) = data->get_complete_cb;
++
++		data->get_complete_cb = eap_sim_db_ignore;
++		eap_sim_db_receive(data->sock, data, NULL);
++		data->get_complete_cb = complete;
++		return eap_sim_db_get_aka_auth(data, username, _rand, autn, ik,
++					       ck, res, res_len,
++					       cb_session_ctx);
++	}
++
+ 	return EAP_SIM_DB_PENDING;
+ }
+ 
+--- a/src/eap_server/eap_tls_common.h
++++ b/src/eap_server/eap_tls_common.h
+@@ -13,6 +13,7 @@
+  * struct eap_ssl_data - TLS data for EAP methods
+  */
+ struct eap_ssl_data {
++	int method_type;
+ 	/**
+ 	 * conn - TLS connection context data from tls_connection_init()
+ 	 */

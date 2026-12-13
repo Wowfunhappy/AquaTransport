@@ -102,7 +102,7 @@ done
 
 # ---- 2. the dylib ----------------------------------------------------------
 echo "==> building aquatransport.dylib (min $MIN)"
-SRCS=("$DIR/src/aquatransport_engine.c" "$DIR/src/mac/aquatransport_hooks_mac.c" "$DIR/src/mac/aquatransport_config.c"
+SRCS=("$DIR/src/mac/aquatransport_eap_client.c" "$DIR/src/aquatransport_engine.c" "$DIR/src/mac/aquatransport_hooks_mac.c" "$DIR/src/mac/aquatransport_config.c"
       "$DIR/src/mac/aquatransport_airdrop.c" "$DIR/src/mac/aquatransport_maps.c" "$DIR/src/mac/aquatransport_safari.c" "$DIR/src/mac/aquatransport_rewrite.c" "$DIR/src/mac/aquatransport_trust_mac.c" "$DIR/src/mac/aquatransport_cfhook.c"
       "$DIR/deps/fishhook/fishhook.c")
 OBJDIR="$BUILD/obj"; rm -rf "$OBJDIR"; mkdir -p "$OBJDIR"
@@ -118,6 +118,7 @@ maps_slices=()
 cloudtabs_native_slices=()
 printf '_AQCloudTabsNativeCall\n_AQCloudTabsNativeFree\n' > "$BUILD/cloudtabs-native.exp"
 for a in "${ARCHS[@]}"; do
+  bash "$DIR/tools/build-eap-methods.sh" "$a" "$MIN"
   objs=()
   for src in "${SRCS[@]}"; do
     o="$OBJDIR/$(basename "${src%.c}")-$a.o"
@@ -129,7 +130,7 @@ for a in "${ARCHS[@]}"; do
   out="$OBJDIR/aquatransport_engine-$a.dylib"
   clang -arch "$a" -mmacosx-version-min="$MIN" -dynamiclib -o "$out" \
     -install_name /usr/share/aquatransport/aquatransport_engine.dylib \
-    "${objs[@]}" "$LS_OUT/lib/libssl.a" "$LS_OUT/lib/libcrypto.a" \
+    "${objs[@]}" "$BUILD/eap-methods/$a/libaquatransport_eap.a" "$LS_OUT/lib/libssl.a" "$LS_OUT/lib/libcrypto.a" \
     -Wl,-lazy_framework,Security -Wl,-lazy_framework,CoreFoundation \
     -Wl,-exported_symbols_list,"$BUILD/engine.exp"
   slices+=("$out")

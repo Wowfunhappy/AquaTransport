@@ -122,6 +122,10 @@ static OSStatus (*o_SSLSetCertificate)(SSLContextRef, CFArrayRef);
 static void (*o_SSLContextFinalize)(CFTypeRef);
 
 #include "aquatransport_reporting.inc"
+#include "aquatransport_eap.inc"
+#include "aquatransport_eap_peap.inc"
+#include "aquatransport_eap_fast.inc"
+#include "aquatransport_eap_dispatch.inc"
 
 // Which side of the handshake a context speaks is settled when it is created and never named
 // again: Secure Transport on 10.6-10.9 exports no way to ask a context afterwards. So the two
@@ -159,7 +163,14 @@ static OSStatus my_SSLSetIOFuncs(SSLContextRef c, SSLReadFunc rf, SSLWriteFunc w
     if (!tf_on() || ensure_ready() != 1) return o_SSLSetIOFuncs(c, rf, wf);
     OSStatus r = o_SSLSetIOFuncs(c, rf, wf);
     Shadow *s = sh_create(c);
-    if (s) { s->rf = rf; s->wf = wf; sh_release(s); }
+    if (s) {
+        s->rf = rf; s->wf = wf;
+        if (!s->inited && r == noErr) {
+            s->eapTLS = eap_io_callbacks(rf, wf);
+            if (s->eapTLS) eap_attach_context(s);
+        }
+        sh_release(s);
+    }
     return r;
 }
 
@@ -293,6 +304,8 @@ static OSStatus my_SSLHandshake(SSLContextRef c) {
     if (!tf_on()) return o_SSLHandshake(c);
     Shadow *s = sh_get(c);
     if (!s) return o_SSLHandshake(c);
+    if(s->eapConfigurationInvalid){sh_release(s);return errSSLNegotiation;}
+    if(s->eapTLS && s->state==SH_STATE_FAILED){sh_release(s);return ST_ClosedAbort;}
     // A live legacy AirDrop request must keep Mavericks' original TLS contract.
     // Decide before any OpenSSL bytes are sent, and retain the choice per context.
     if (!s->serverSide && !s->inited && tf_airdrop_native_peer(s->host)) s->clientBypass=1;
@@ -301,13 +314,14 @@ static OSStatus my_SSLHandshake(SSLContextRef c) {
     sh_unblock_write(s);   // an entry like any other; see bio_bwrite
     if (!s->inited) {
         capture_reporting(s);
-        if (ossl_init(s)) { s->state = SH_STATE_FAILED; rv = o_SSLHandshake(c); goto done; }
+        if (ossl_init(s)) { s->state = SH_STATE_FAILED; rv = s->eapTLS ? ST_Internal : o_SSLHandshake(c); goto done; }
         s->state = SH_STATE_HANDSHAKING;
     }
     if (s->state == SH_STATE_PEER_AUTH) s->approved = 1;   // app approved the server after the auth break, let it proceed
     ERR_clear_error();                    // see the note above my_SSLRead
     int ret = SSL_do_handshake(s->ssl);
     if (ret == 1) {
+        if(!ossl_eap_security_policy(s)){s->state=SH_STATE_FAILED;rv=errSSLXCertChainInvalid;goto done;}
         if (tf_debug())
             { STACK_OF(X509) *pc = SSL_get_peer_cert_chain(s->ssl);
               tf_log("handshake ok  host=%s proto=%s cipher=%s %s%s chain=%d",
@@ -318,6 +332,12 @@ static OSStatus my_SSLHandshake(SSLContextRef c) {
                    pc ? sk_X509_num(pc) : -1); }
         // server-auth-only pinning has no client-cert pause point, so ask the app here (once) before connecting
         if (!s->serverSide && s->breakAuth && !s->approved) { s->state = SH_STATE_PEER_AUTH; rv = ST_PeerAuth; goto done; }
+        if (s->eapMethod && SSL_version(s->ssl) == TLS1_3_VERSION) {
+            if(eap_presented_revoked(s)){s->state=SH_STATE_FAILED;rv=errSSLXCertChainInvalid;goto done;}
+            if(s->eapMethod==13){rv=eap_tls13_finish(s);goto done;}
+            // Phase two starts on the next EAP request. The transport adapter
+            // consumes post-handshake TLS records before invoking that parser.
+        }
         s->state = SH_STATE_CONNECTED; rv = noErr; goto done;
     }
     int e = SSL_get_error(s->ssl, ret);
@@ -370,7 +390,9 @@ done:
 static OSStatus my_SSLRead(SSLContextRef c, void *data, size_t len, size_t *processed) {
     if (!tf_on()) return o_SSLRead(c, data, len, processed);
     Shadow *s = sh_get(c);
+    if(s && s->eapTLS && s->state==SH_STATE_FAILED){if(processed)*processed=0;sh_release(s);return ST_ClosedAbort;}
     if (!s || s->state != SH_STATE_CONNECTED) { OSStatus r = o_SSLRead(c, data, len, processed); sh_release(s); return r; }
+    eap_transport_drop_synthetic(s);
     // A read is another entry, so it is another chance for the queue to go out. One attempt,
     // never a wait: the caller's own flush is what this connection depends on, and a read must
     // not hold the thread waiting on a socket in the other direction.
@@ -381,15 +403,15 @@ static OSStatus my_SSLRead(SSLContextRef c, void *data, size_t len, size_t *proc
     if (len) {
         size_t want = len > IO_RUN_MAX ? IO_RUN_MAX : len;
         ERR_clear_error();
-        int n = SSL_read(s->ssl, (unsigned char *)data, (int)want);
+        int e=0;int n = sh_eap_read(s,data,want,&e);
         if (n > 0) total = (size_t)n;
         else {
-            int e = SSL_get_error(s->ssl, n);
             if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) rv = errSSLWouldBlock;
             else if (e == SSL_ERROR_ZERO_RETURN) rv = ST_ClosedGraceful;
             else rv = ST_ClosedAbort;
         }
     }
+    if(total && (!eap_teap_read(s,data,&total,len) || !eap_fast_hold_binding(s,data,&total,len) || !eap_fast13_read(s,data,total) || !eap_fast_inner_read(s,data,&total) || !eap_peap_binding_read(s,data,total) || !eap_peap_inner_read(s,data,&total,len))){OPENSSL_cleanse(data,total);total=0;s->state=SH_STATE_FAILED;rv=ST_ClosedAbort;}
     *processed = total;
     sh_release(s);
     return rv;
@@ -422,8 +444,30 @@ static OSStatus my_SSLRead(SSLContextRef c, void *data, size_t len, size_t *proc
 static OSStatus my_SSLWrite(SSLContextRef c, const void *data, size_t len, size_t *processed) {
     if (!tf_on()) return o_SSLWrite(c, data, len, processed);
     Shadow *s = sh_get(c);
+    if(s && s->eapTLS && s->state==SH_STATE_FAILED){if(processed)*processed=0;sh_release(s);return ST_ClosedAbort;}
     if (!s || s->state != SH_STATE_CONNECTED) { OSStatus r = o_SSLWrite(c, data, len, processed); sh_release(s); return r; }
+    if(s->peapSuppressNativeWrite){s->peapSuppressNativeWrite=0;*processed=len;sh_release(s);return noErr;}
     *processed = 0;
+    size_t original_length=len,teap_length=len;
+    unsigned char *eap_data=NULL;
+    int teap_changed=eap_teap_write(s,data,len,&eap_data,&teap_length);
+    if(teap_changed<0){s->state=SH_STATE_FAILED;sh_release(s);return ST_ClosedAbort;}
+    int fast13=teap_changed?0:eap_fast13_write(s,data,len,&eap_data);
+    if(fast13<0){s->state=SH_STATE_FAILED;sh_release(s);return ST_ClosedAbort;}
+    size_t eap_prefix=0;
+    if(!teap_changed){
+        // The native plugin sends its PAC request beside the compound binding.
+        unsigned char *request=NULL;
+        eap_prefix=eap_fast_pac_request(s,fast13?eap_data:data,len,&request);
+        if(request){if(eap_data){OPENSSL_cleanse(eap_data,len);free(eap_data);}eap_data=request;}
+    }
+    if(!eap_prefix && !fast13 && !teap_changed)eap_prefix=eap_peap_binding_write(s,data,len,&eap_data);
+    if(eap_prefix==(size_t)-1){if(eap_data){OPENSSL_cleanse(eap_data,len);free(eap_data);}sh_release(s);return errSecAllocate;}
+    if(eap_data){data=eap_data;len=teap_changed?teap_length:len+eap_prefix;}
+    unsigned char *filtered=NULL;size_t eap_removed=0;
+    int filtered_result=eap_fast_remove_placeholder(s,data,len,&filtered,&eap_removed);
+    if(filtered_result<0){if(eap_data){OPENSSL_cleanse(eap_data,len);free(eap_data);}s->state=SH_STATE_FAILED;sh_release(s);return ST_ClosedAbort;}
+    if(filtered_result){if(eap_data){OPENSSL_cleanse(eap_data,len);free(eap_data);}eap_data=filtered;data=filtered;len-=eap_removed;}
     sh_unblock_write(s);
 
     OSStatus rv;
@@ -454,6 +498,18 @@ static OSStatus my_SSLWrite(SSLContextRef c, const void *data, size_t len, size_
     *processed = len;
     rv = noErr;
 done:
+    if(eap_data){
+        // FAST's memory writer accepts complete records. SSL_write has partial
+        // writes disabled, and this transformation is bounded to one record.
+        if(s->eapMethod==25 && *processed==len){s->peapBindingUsed=1;s->peapBindingPending=0;}
+        if(fast13 && *processed==len){s->fastBindingUsed=1;s->fastBindingPending=0;}
+        int complete=*processed==len;
+        if(teap_changed)eap_teap_write_done(s,complete);
+        if(complete)*processed=original_length;
+        else{*processed=0;s->state=SH_STATE_FAILED;rv=ST_ClosedAbort;}
+        OPENSSL_cleanse(eap_data,len);free(eap_data);
+    }
+    if(*processed && s->eapMethod && SSL_version(s->ssl)==TLS1_3_VERSION)s->eapApplicationWritten=1;
     sh_release(s);
     return rv;
 }
@@ -541,7 +597,12 @@ static OSStatus my_SSLGetNegotiatedProtocolVersion(SSLContextRef c, SSLProtocol 
     if (!tf_on()) return o_SSLGetNegotiatedProtocolVersion(c, p);
     Shadow *s = sh_get(c);
     OSStatus rv;
-    if (s && (s->state == SH_STATE_CONNECTED || s->state == SH_STATE_PEER_AUTH)) {
+    if(s && s->pacCallbackActive){
+        int version=s->pacWireProtocol?(int)s->pacWireProtocol:SSL_version(s->ssl);
+        rv=p?noErr:errSecParam;
+        if(p)*p=version==TLS1_VERSION?kTLSProtocol1:version==TLS1_1_VERSION?(SSLProtocol)7:(SSLProtocol)8;
+    }
+    else if (s && (s->state == SH_STATE_CONNECTED || s->state == SH_STATE_PEER_AUTH)) {
         rv = p ? s->reportedProtocolStatus : errSecParam;
         if (p) *p = s->reportedProtocol;
     }
@@ -554,7 +615,13 @@ static OSStatus my_SSLGetNegotiatedCipher(SSLContextRef c, SSLCipherSuite *ciphe
     if (!tf_on()) return o_SSLGetNegotiatedCipher(c, cipher);
     Shadow *s = sh_get(c);
     OSStatus rv;
-    if (s && (s->state == SH_STATE_CONNECTED || s->state == SH_STATE_PEER_AUTH)) {
+    if(s && s->pacCallbackActive){
+        const SSL_CIPHER *suite=SSL_get_pending_cipher(s->ssl);
+        if(!suite)suite=SSL_get_current_cipher(s->ssl);
+        rv=!cipher?errSecParam:(!suite && !s->pacWireCipher)?errSecBadReq:noErr;
+        if(cipher && rv==noErr)*cipher=s->pacWireCipher?s->pacWireCipher:(SSLCipherSuite)SSL_CIPHER_get_protocol_id(suite);
+    }
+    else if (s && (s->state == SH_STATE_CONNECTED || s->state == SH_STATE_PEER_AUTH)) {
         rv = cipher ? s->reportedCipherStatus : errSecParam;
         if (cipher) *cipher = s->reportedCipher;
     }
@@ -579,6 +646,7 @@ static OSStatus my_SSLGetBufferedReadSize(SSLContextRef c, size_t *sz) {
     if (s && s->state == SH_STATE_CONNECTED) {
         size_t n = (size_t)SSL_pending(s->ssl);
         if (n == 0 && SSL_has_pending(s->ssl)) n = 1;   // buffered, just not decrypted yet
+        if (s->eapPlainActive) n = s->eapPlainLength - s->eapPlainOffset;
         if (sz) *sz = n;
         rv = noErr;
     }
@@ -676,6 +744,16 @@ static const struct {
     { "SSLCopyPeerTrust",                (void *)my_SSLCopyPeerTrust,                (void **)&o_SSLCopyPeerTrust },
     { "SSLCopyPeerCertificates",         (void *)my_SSLCopyPeerCertificates,         (void **)&o_SSLCopyPeerCertificates },
     { "SSLSetCertificate",               (void *)my_SSLSetCertificate,               (void **)&o_SSLSetCertificate },
+    { "SSLInternalMasterSecret", (void *)my_SSLInternalMasterSecret, (void **)&o_SSLInternalMasterSecret, (void *)st_unavailable },
+    { "SSLInternalClientRandom", (void *)my_SSLInternalClientRandom, (void **)&o_SSLInternalClientRandom, (void *)st_unavailable },
+    { "SSLInternalServerRandom", (void *)my_SSLInternalServerRandom, (void **)&o_SSLInternalServerRandom, (void *)st_unavailable },
+    { "SSLInternal_PRF", (void *)my_SSLInternal_PRF, (void **)&o_SSLInternal_PRF, (void *)st_unavailable },
+    { "SSLGetResumableSessionInfo", (void *)my_SSLGetResumableSessionInfo, (void **)&o_SSLGetResumableSessionInfo, (void *)st_unavailable },
+    { "SSLGetCipherSizes", (void *)my_SSLGetCipherSizes, (void **)&o_SSLGetCipherSizes, (void *)st_unavailable },
+    { "SSLSetSessionCacheTimeout", (void *)my_SSLSetSessionCacheTimeout, (void **)&o_SSLSetSessionCacheTimeout, (void *)st_unavailable },
+    { "SecTrustEvaluate", (void *)eap_trust_evaluate, (void **)&o_SecTrustEvaluateEAP, (void *)st_unavailable },
+    { "SSLInternalSetMasterSecretFunction", (void *)my_SSLInternalSetMasterSecretFunction, (void **)&o_SSLInternalSetMasterSecretFunction, (void *)st_unavailable },
+    { "SSLInternalSetSessionTicket", (void *)my_SSLInternalSetSessionTicket, (void **)&o_SSLInternalSetSessionTicket, (void *)st_unavailable },
 };
 #define NHOOKS (sizeof kHooks / sizeof kHooks[0])
 
@@ -747,12 +825,14 @@ static void install_hooks(int tls_only) {
         ssl[i].providers   = tf_security_providers;
     }
 
-    struct tf_hook_group groups[] = { { ssl, NHOOKS }, {0}, {0}, {0}, {0} };
+    struct tf_hook_group groups[] = { { ssl, NHOOKS }, {0}, {0}, {0}, {0}, {0}, {0} };
     if (!tls_only) {
         groups[1] = tf_airdrop_hooks();
         groups[2] = tf_maps_hooks();
         groups[3] = tf_rewrite_hooks();
         groups[4] = tf_trust_hooks();
+        groups[5] = eap_dispatch_hooks();
+        groups[6] = tf_eap_client_hooks();
     }
     size_t count = 0;
     for (size_t i = 0; i < sizeof groups / sizeof groups[0]; i++) count += groups[i].count;

@@ -205,6 +205,138 @@ nothing but libc, and it is the only thing Security.framework's load command nam
 `aquatransport_engine.dylib` is everything else — the hooks and OpenSSL — and the loader
 `dlopen()`s it, from beside itself, only for processes not named in `disabled.txt`.
 
+Apple's EAP framework derives link keys through `SSLInternalMasterSecret`,
+`SSLInternalClientRandom`, `SSLInternalServerRandom`, and `SSLInternal_PRF`.
+AquaTransport implements these against the active OpenSSL connection: MD5/SHA-1
+for TLS 1.0/1.1 and the negotiated SHA-256/SHA-384 PRF for TLS 1.2. Authentication
+and the subsequent Wi-Fi key exchange therefore use the same secrets. There is
+no automatic `eapolclient` exclusion. EAP traffic uses the OpenSSL engine;
+unsupported client-key algorithms retain the existing native fallback. RSA and
+P-256/P-384/P-521 signing use the keychain without exporting private keys.
+
+The EAP adapter also hooks the framework's versioned plugin interface. It tracks
+method and parent-tunnel identity without reading Apple's private plugin structs.
+EAP-TLS 1.3 uses the RFC 9190 exporter, Method-ID and protected success indication.
+PEAP and TTLS support TLS 1.3 exporters and challenges from RFC 9427. Their legacy
+key-helper calls are bridged only inside the owning plugin's active call frame;
+ordinary TLS 1.3 callers cannot obtain a fictitious master secret. TLS control
+records, including post-handshake tickets, are processed before native phase-two
+parsers receive plaintext. Fragmentation and exact request retransmissions are
+handled at the EAP layer.
+
+PEAP verifies and answers compound-binding TLVs, derives compound link keys, and
+supports native password methods and inner EAP-TLS. An inner TLS 1.3 server that
+omits its own protected success must supply a valid outer compound binding before
+its keys are released. The TTLS adapter fills the old framework's missing inner
+EAP implementation for MSCHAPv2, GTC, MD5, PWD and client certificates, and asks for a
+password only if an allowed inner method uses one; native PAP, CHAP, MSCHAP and MSCHAPv2
+remain available. FAST uses OpenSSL for authenticated and anonymous PAC
+provisioning, external tickets and PAC-derived master secrets. Anonymous ciphers
+are enabled only for the native FAST anonymous-provisioning request. FAST also
+supports the RFC 9427 TLS 1.3 exporter schedule, including compound-binding
+verification and resumption. PAC provisioning explicitly requested by a profile
+retains TLS 1.2, since PACs are deprecated with TLS 1.3.
+
+PEAP and FAST accept an inner method listed in `InnerAcceptEAPTypes`, the native key
+for it. A type in `AcceptEAPTypes` is accepted inside the tunnel as well, but the
+native client withholds the real user name only when every type in that list is a
+tunnel, so inner methods belong in `InnerAcceptEAPTypes`.
+
+A FAST server may bind the tunnel without running an inner method, for example after
+resuming a session. The native plugin crashes in that case, because it asks an inner
+module that was never loaded for its key. AquaTransport holds the server's message
+back, presents a GTC request that loads a module, discards the reply without sending
+it, and then delivers the message. The placeholder uses dummy credentials, so it never
+prompts for a password. Anonymous tunnels are refused, since nothing has
+authenticated their server.
+
+Known methods retain TLS 1.0/1.1 compatibility by default and honor explicit
+`TLSMinimumVersion`/`TLSMaximumVersion` profile constraints. A connection that falls back
+to Apple's TLS stack, because of `disable-mtls` or a client certificate this engine cannot
+use, runs TLS 1.0 and enforces neither those constraints nor the 192-bit and 128-bit
+requirements. Unclassified EAP
+memory-I/O contexts remain capped at TLS 1.2, since they have no TLS 1.3 key
+adapter. Ordinary application TLS keeps its existing version policy.
+
+TEAP (type 55) supports TLS 1.2/1.3, verified compound binding, protected
+resumption, and chained user/machine authentication. Each stage must complete
+before final success can release link keys. Client certificates are selected by
+role and exact SHA-256 fingerprint. Inner TLS starts a fresh authentication for
+each stage; inner TLS session resumption is disabled. When the server asks for a user
+or machine identity that the profile does not have, the reply names the identity type in
+use and the server decides whether to accept it. The default MSK binding
+interoperates with deployed servers; profiles may prefer or require EMSK binding.
+TEAP PACs are deprecated and are not provisioned.
+
+Additional native EAP plugins use the upstream hostap 2.12.1 implementation:
+PAX (46), PSK (47), SAKE (48), IKEv2 (49), GPSK (51), PWD (52), and EKE (53).
+PWD supports P-256, P-384 and P-521, fragmentation and password prompts. The
+methods can also run inside supported EAP tunnels when selected by the profile.
+Link keys are withheld until authentication succeeds. Only EAP and cryptographic
+helper sources are linked; no third-party Wi-Fi driver or network manager is
+installed. The upstream BSD notice is retained in `deps/hostapd-NOTICE.txt`,
+not installed as a runtime file. Binary redistribution must include that notice
+in accompanying documentation or other distribution materials.
+
+Additional profile properties live inside `EAPClientConfiguration`:
+
+| Property | Meaning |
+| --- | --- |
+| `EAPSharedSecret` | Binary shared key: PAX/PSK 16 bytes, SAKE 32 bytes, GPSK at least 16 bytes; otherwise the password supplies the credential. |
+| `EAPMethodOptions` | Method-specific upstream options. |
+| `TEAPInnerEAPTypes` | Allowed inner EAP type numbers. |
+| `TEAPIdentityType` | Primary identity role: user 1, machine 2. |
+| `TEAPCertificateIdentityType` | Role of the supplied primary client certificate. |
+| `TEAPUserName`, `TEAPUserPassword` | User-stage credentials. |
+| `TEAPMachineUserName`, `TEAPMachinePassword` | Machine-stage credentials. |
+| `TEAPUserCertificateSHA256`, `TEAPMachineCertificateSHA256` | Exact certificate fingerprints as 32-byte data values. |
+| `TEAPUserSharedSecret`, `TEAPMachineSharedSecret` | Role-specific binary shared keys. |
+| `TEAPUseEMSK`, `TEAPRequireEMSK` | Prefer or require authenticated EMSK binding. |
+| `TEAPAllowBasicPassword` | Permit basic-password authentication (default true). |
+| `TEAPOuterClientCertificate` | Offer the selected certificate in outer TLS. |
+| `TEAPAllowOuterCertificateOnly` | Explicitly permit outer-certificate-only authentication. |
+| `TEAPAllowUnauthenticatedClient` | Explicitly permit server-only authentication. |
+
+AquaTransport adds EAP methods to networks that the native Wi-Fi driver can join.
+Association, encryption and the key handshake belong to that driver. It offers only
+open, shared-key and LEAP authentication, and no protected management frames, so
+networks that require WPA3, OWE or protected management frames cannot be joined.
+Networks offering both WPA2 and WPA3 connect natively with WPA2.
+
+The native client sends `OuterIdentity` only when every type in `AcceptEAPTypes` is
+PEAP, TTLS or FAST. AquaTransport also allows TEAP and the SIM methods in that list. Any
+other type in it makes the client send the real name in the clear. The SIM methods derive
+their keys from whichever name was sent, and inside a tunnel from the real one.
+
+SIM, AKA and AKA-prime accept provisioned Milenage credentials or the system PCSC
+smartcard provider. Software AKA counters are authenticated and atomically saved;
+user-mode counters live in private per-UID directories under
+`/usr/share/aquatransport/user-state`, provisioned before the stock supplicant drops
+privileges. Root counters remain under AquaTransport's protected system state.
+
+EAP session caching is separate from ordinary application caching. Cache keys
+include profile properties, credentials, the actual client-certificate fingerprint
+and parent tunnel scope. Dictionary keys are sorted before hashing, so harmless
+property insertion/removal does not change the cache identity. Sessions enter the cache only after EAP authentication
+succeeds. Copies isolate cached sessions from later connection teardown. The native
+client decides whether to trust the server, at every TLS version. Stapled certificate
+status is optional, because most authentication servers send none and the Mac cannot
+fetch it before it has a network. With TLS 1.3, a status that is signed for the
+certificate's issuer and says it is revoked refuses the server, even if the user has
+approved it. Failure paths withhold link keys.
+
+`tools/test-eap-keys.sh` compares the real Apple key helper against independent
+OpenSSL exporters in both architectures, including legacy TLS and PAC callbacks.
+`tools/test-eap-radius.py` drives the actual native plugins against RADIUS and
+compares the resulting MSK with authenticated server key attributes. It covers
+full and resumed authentication, duplicate requests, wrong passwords, server
+names, identity changes and TLS 1.3 certificate status failures. Its test client
+uses a scratch keychain and in-memory PAC preferences. `tools/test-eap-loader.sh`
+checks loading and explicit exclusions; `tools/test-trust-transport.sh` exercises
+native trust decisions for ordinary apps and trust services;
+`tools/test-captive-portal.py` checks HTTP-to-HTTPS login, cookies, POST/303 handling
+and the final connectivity probe without changing system trust.
+
 The split exists because a load command is unconditional. Whatever Security names is mapped
 into every process on the system, and a process hosting third-party code cannot always afford
 that: Google's Widevine CDM inspects its own address space and refuses to decrypt when it finds

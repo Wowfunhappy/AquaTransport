@@ -43,6 +43,13 @@ typedef enum {
     SH_STATE_PEER_AUTH = 3       // waiting for the application's trust decision
 } ShadowState;
 
+typedef struct AQEAPStatus {
+    unsigned char certificate[32];
+    unsigned char *response;
+    size_t responseLength;
+    struct AQEAPStatus *next;
+} AQEAPStatus;
+
 typedef struct {
     SSLContextRef    ctx;
     SSLReadFunc      rf;
@@ -70,6 +77,50 @@ typedef struct {
     int              noCertVerify;
     int              approved;
     int              clientBypass;
+    // Apple's legacy EAP framing/key schedule predates EAP-TLS 1.3 (RFC 9190).
+    // Identify its memory-I/O contexts, not the process: other TLS stays 1.3.
+    int              eapTLS;
+    unsigned         eapMethod;
+    int              eapNested, eapClientCertificateSent;
+    const void      *eapOwner;
+    unsigned         eapReadEpoch;
+    unsigned char    eapScope[32];
+    int              eapScopeValid;
+    int              eapMinimum, eapMaximum, eapConfigurationInvalid, eapSecurity192, eapSuiteB128;
+    int              eapKeyBridgeFailed;
+    unsigned char   *eapPlain;
+    size_t           eapPlainLength, eapPlainOffset;
+    int              eapPlainActive, eapPeerClosed, eapSyntheticInput;
+    int              eapApplicationWritten;
+    int              eapAppRecordSeen;
+    int              eapProtectedSuccess;
+    int              eapAuthenticated;
+    int              eapAnonymous;
+    unsigned         peapVersion, peapInnerType;
+    int              peapISKReady, peapBindingUsed, peapBindingPending;
+    int              peapSuppressNativeWrite;
+    unsigned char    peapISK[32], peapBindingResponse[60], peapKeys[128];
+    unsigned char    fastSIMCK[40], fastNativeSIMCK[40], fastCMK[20], fastNativeCMK[20];
+    unsigned char    fastISK[32], fastIMSK[32], fastKeys[128];
+    unsigned char    innerMSK[64], innerEMSK[64];
+    size_t           innerMSKLength, innerEMSKLength;
+    unsigned         fastInnerType;
+    int              fastSeedReady, fastISKReady, fastBindingPending, fastBindingUsed;
+    int              fastCustomInner, fastCustomSchedule, fastSuppressPayload;
+    unsigned char   *fastHeld;       // FAST message waiting for the native parser, see eap_fast_hold_binding
+    size_t           fastHeldLength;
+    AQEAPStatus     *eapStatus;
+    unsigned char    sessionKey[32];
+    size_t           sessionKeyLen;
+    SSL_SESSION     *pendingSession;
+    uint32_t         sessionTimeout;
+    void           (*pacMaster)(SSLContextRef, const void *, void *, size_t *);
+    const void      *pacArgument;
+    unsigned char   *pacTicket;
+    size_t           pacTicketLen;
+    int              pacCallbackActive;
+    unsigned         pacWireProtocol;
+    SSLCipherSuite   pacWireCipher;
     // Server support is enabled separately from the existing client path.
     int              serverSide;
     int              serverAuth;
@@ -107,6 +158,10 @@ Shadow    *sh_create(SSLContextRef c);
 void       sh_release(Shadow *s);
 void       sh_free(SSLContextRef c);
 int        ossl_init(Shadow *s);
+void       sh_eap_session_commit(Shadow *s);
+int        sh_eap_collect(Shadow *s);
+int        sh_eap_read(Shadow *s, void *data, size_t length, int *error);
+void       sh_eap_plain_clear(Shadow *s);
 void       capture_identity(Shadow *s, CFArrayRef certRefs);
 int        sh_build_trust(Shadow *s, SecTrustRef *trust);
 CFArrayRef sh_cert_array(Shadow *s);
@@ -121,5 +176,9 @@ int        sh_hold_write(Shadow *s, const void *data, size_t len);
 // which fragments internally and documents no limit. Bounds the write queue too: a blocked run
 // adds at most this much to it.
 #define IO_RUN_MAX      ((size_t)65536)
+
+int ossl_eap_security_policy(Shadow *s);
+int ossl_eap_suiteb_trust_policy(CFArrayRef chain);
+int ossl_eap_certificate_policy(const unsigned char *der,size_t length,int *type);
 
 #endif

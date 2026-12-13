@@ -3,6 +3,7 @@
 #include <openssl/x509_vfy.h>
 #include <openssl/bio.h>
 #include <openssl/rsa.h>
+#include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/bn.h>
 #include <openssl/sha.h>
@@ -46,6 +47,8 @@ static SSL_CTX *gCtx = NULL;          // shared client context
 static BIO_METHOD *gBioMeth = NULL;   // custom BIO bridged to CFNetwork's IO funcs
 static RSA_METHOD *gRsaMeth = NULL;   // custom RSA method: private op to SecKeyRawSign (mtls)
 static int gRsaExIdx = -1;
+static EC_KEY_METHOD *gEcMeth = NULL;
+static int gEcExIdx = -1;
 static int gSslExIdx = -1;
 
 static pthread_key_t gGuardKey;
@@ -96,26 +99,29 @@ int tf_reentrant(void) {
 // path either: the chain lives on in the SSL_SESSION, so SSLCopyPeerTrust still hands
 // CFNetwork the same certificates to evaluate, on a resumed connection as on a fresh one.
 #define MAXSESS 32
-typedef struct { unsigned char key[256]; size_t keyLen; SSL_SESSION *sess; unsigned lastUse; } SessEnt;
+typedef struct { unsigned char key[256]; size_t keyLen; SSL_SESSION *sess; unsigned lastUse; int eap; } SessEnt;
 static SessEnt gSess[MAXSESS];
 static unsigned gSessClock = 0;
 static pthread_mutex_t gSessLock = PTHREAD_MUTEX_INITIALIZER;
 
 // The peer id is arbitrary bytes rather than a string, so the whole blob and its length have
 // to match -- a prefix of another caller's id is a different endpoint.
-static int key_eq(const SessEnt *e, const unsigned char *key, size_t keyLen) {
-    return e->keyLen == keyLen && !memcmp(e->key, key, keyLen);
+static int key_eq(const SessEnt *e, const unsigned char *key, size_t keyLen,int eap) {
+    return e->eap==eap && e->keyLen == keyLen && !memcmp(e->key, key, keyLen);
 }
 
-static SSL_SESSION *sess_get(const unsigned char *key, size_t keyLen) {
+static SSL_SESSION *sess_get(const unsigned char *key, size_t keyLen,int eap) {
     if (!key || !keyLen) return NULL;
     SSL_SESSION *r = NULL;
     pthread_mutex_lock(&gSessLock);
     for (int i = 0; i < MAXSESS; i++) {
-        if (gSess[i].sess && key_eq(&gSess[i], key, keyLen)) {
+        if (gSess[i].sess && key_eq(&gSess[i], key, keyLen,eap) &&
+            SSL_SESSION_get_time(gSess[i].sess) + SSL_SESSION_get_timeout(gSess[i].sess) > time(NULL)) {
             gSess[i].lastUse = ++gSessClock;
-            r = gSess[i].sess;
-            SSL_SESSION_up_ref(r);
+            // A resumed EAP transport also ends without TLS close_notify.
+            // Never lend out the cache's mutable session object itself.
+            if(eap)r=SSL_SESSION_dup(gSess[i].sess);
+            else{r=gSess[i].sess;SSL_SESSION_up_ref(r);}
             break;
         }
     }
@@ -124,13 +130,13 @@ static SSL_SESSION *sess_get(const unsigned char *key, size_t keyLen) {
 }
 
 // Takes ownership of sess (the new_session_cb reference).
-static void sess_put(const unsigned char *key, size_t keyLen, SSL_SESSION *sess) {
+static void sess_put(const unsigned char *key, size_t keyLen, SSL_SESSION *sess,int eap) {
     if (!key || !keyLen || keyLen > sizeof gSess[0].key || !sess) { if (sess) SSL_SESSION_free(sess); return; }
     SSL_SESSION *drop = NULL;
     pthread_mutex_lock(&gSessLock);
     int slot = -1;
     for (int i = 0; i < MAXSESS; i++) {
-        if (gSess[i].sess && key_eq(&gSess[i], key, keyLen)) { slot = i; break; }
+        if (gSess[i].sess && key_eq(&gSess[i], key, keyLen,eap)) { slot = i; break; }
         if (!gSess[i].sess && slot < 0) slot = i;
     }
     if (slot < 0) {                                  // full: evict least recently used
@@ -140,6 +146,7 @@ static void sess_put(const unsigned char *key, size_t keyLen, SSL_SESSION *sess)
     drop = gSess[slot].sess;                         // replaced or evicted, freed below
     memcpy(gSess[slot].key, key, keyLen);
     gSess[slot].keyLen = keyLen;
+    gSess[slot].eap=eap;
     gSess[slot].sess = sess;
     gSess[slot].lastUse = ++gSessClock;
     pthread_mutex_unlock(&gSessLock);
@@ -151,9 +158,51 @@ static void sess_put(const unsigned char *key, size_t keyLen, SSL_SESSION *sess)
 // handshake -- during an SSL_read -- so it must not assume it is running inside a handshake.
 static int new_session_cb(SSL *ssl, SSL_SESSION *sess) {
     Shadow *s = (Shadow *)SSL_get_ex_data(ssl, gSslExIdx);
-    if (!s || !s->peerIDLen || s->clientX509) return 0;
+    if (!s) return 0;
+    if (s->eapTLS) {
+        if (!s->sessionKeyLen || s->pacMaster || s->eapAnonymous) return 0;
+        if (s->pendingSession) SSL_SESSION_free(s->pendingSession);
+        s->pendingSession = sess;
+        sh_eap_session_commit(s);
+        return 1;
+    }
+    if (!s->peerIDLen || s->clientX509) return 0;
     if (tf_debug()) tf_log("session cached  host=%s", s->host);
-    sess_put(s->peerID, s->peerIDLen, sess);
+    sess_put(s->peerID, s->peerIDLen, sess,0);
+    return 1;
+}
+
+void sh_eap_session_commit(Shadow *s) {
+    if (!s || !s->eapAuthenticated || !s->pendingSession || !s->sessionKeyLen ||
+        s->state != SH_STATE_CONNECTED || (s->breakAuth && !s->approved)) return;
+    SSL_SESSION *session = s->pendingSession;
+    s->pendingSession = NULL;
+    // Successful EAP ends at the EAP layer, without TLS close_notify. Keep a
+    // snapshot so freeing that transport cannot invalidate the cached ticket.
+    SSL_SESSION *snapshot = SSL_SESSION_dup(session);
+    SSL_SESSION_free(session);
+    if (!snapshot) return;
+    session = snapshot;
+    long timeout = s->sessionTimeout ? (long)s->sessionTimeout : 43200;
+    if (timeout < SSL_SESSION_get_timeout(session)) SSL_SESSION_set_timeout(session, timeout);
+    sess_put(s->sessionKey, s->sessionKeyLen, session,1);
+}
+
+static int eap_cache_key(Shadow *s) {
+    // RFC 9930 forbids resuming an inner TLS method. Resume the authenticated
+    // outer tunnel instead; each explicitly requested inner method runs fresh.
+    if (!s->eapScopeValid || !s->peerIDLen || s->pacMaster || s->eapAnonymous || s->eapNested) return 0;
+    SHA256_CTX digest;
+    SHA256_Init(&digest);
+    SHA256_Update(&digest, "AquaTransport EAP session", 25);
+    SHA256_Update(&digest, s->eapScope, sizeof s->eapScope);
+    SHA256_Update(&digest, &s->peerIDLen, sizeof s->peerIDLen);
+    SHA256_Update(&digest, s->peerID, s->peerIDLen);
+    unsigned char identity[32] = {0}; unsigned length = 0;
+    if (s->clientX509 && (!X509_digest(s->clientX509, EVP_sha256(), identity, &length) || length != 32)) return 0;
+    SHA256_Update(&digest, identity, sizeof identity);
+    SHA256_Final(s->sessionKey, &digest);
+    s->sessionKeyLen = sizeof s->sessionKey;
     return 1;
 }
 
@@ -233,11 +282,58 @@ static void sh_free_mem(Shadow *s) {
     if (!s) return;
     if (s->wpend) free(s->wpend);
     if (s->ssl) SSL_free(s->ssl);
+    if (s->pendingSession) SSL_SESSION_free(s->pendingSession);
+    sh_eap_plain_clear(s);
+    while(s->eapStatus){AQEAPStatus*next=s->eapStatus->next;free(s->eapStatus->response);free(s->eapStatus);s->eapStatus=next;}
+    if (s->pacTicket) { OPENSSL_cleanse(s->pacTicket, s->pacTicketLen); free(s->pacTicket); }
     if (s->clientX509) X509_free(s->clientX509);
     if (s->clientChain) sk_X509_pop_free(s->clientChain, X509_free);
     if (s->clientKey) CFRelease(s->clientKey);
     if (s->trust) CFRelease(s->trust);
+    if(s->fastHeld){OPENSSL_cleanse(s->fastHeld,s->fastHeldLength);free(s->fastHeld);}
+    OPENSSL_cleanse(s, sizeof *s);
     free(s);
+}
+
+void sh_eap_plain_clear(Shadow *s){
+    if(s->eapPlain){OPENSSL_cleanse(s->eapPlain,s->eapPlainLength);free(s->eapPlain);}
+    s->eapPlain=NULL;s->eapPlainLength=s->eapPlainOffset=0;s->eapPlainActive=0;
+}
+int sh_eap_collect(Shadow *s){
+    if(s->eapPlainActive && s->eapPlainOffset<s->eapPlainLength)return 1;
+    sh_eap_plain_clear(s);s->eapPlainActive=1;
+    unsigned char bytes[16384];int ok=1;
+    for(;;){
+        ERR_clear_error();int n=SSL_read(s->ssl,bytes,sizeof bytes);
+        if(n>0){
+            if(s->eapMethod!=13 && SSL_session_reused(s->ssl) && !s->eapAppRecordSeen && n==1 && bytes[0]==0){
+                s->eapAppRecordSeen=1;s->eapProtectedSuccess=1;continue;
+            }
+            s->eapAppRecordSeen=1;s->eapProtectedSuccess=0;
+            if((size_t)n>128*1024-s->eapPlainLength){ok=0;break;}
+            unsigned char*p=realloc(s->eapPlain,s->eapPlainLength+(size_t)n);
+            if(!p){ok=0;break;}s->eapPlain=p;memcpy(p+s->eapPlainLength,bytes,(size_t)n);s->eapPlainLength+=(size_t)n;
+            continue;
+        }
+        int error=SSL_get_error(s->ssl,n);
+        if(error==SSL_ERROR_ZERO_RETURN){s->eapPeerClosed=1;break;}
+        if(error!=SSL_ERROR_WANT_READ && error!=SSL_ERROR_WANT_WRITE){
+            if(tf_debug()){unsigned long code;while((code=ERR_get_error())){char why[192];ERR_error_string_n(code,why,sizeof why);tf_log("EAP TLS control read failed: error=%d %s",error,why);}}
+            ok=0;
+        }
+        break;
+    }
+    OPENSSL_cleanse(bytes,sizeof bytes);
+    return !ok?-1:s->eapPlainLength?1:0;
+}
+int sh_eap_read(Shadow*s,void*data,size_t length,int*error){
+    if(s->eapPlainActive){
+        size_t n=s->eapPlainLength-s->eapPlainOffset;if(n>length)n=length;if(n>INT_MAX)n=INT_MAX;
+        if(n){memcpy(data,s->eapPlain+s->eapPlainOffset,n);OPENSSL_cleanse(s->eapPlain+s->eapPlainOffset,n);s->eapPlainOffset+=n;*error=SSL_ERROR_NONE;return (int)n;}
+        *error=SSL_ERROR_WANT_READ;return -1;
+    }
+    ERR_clear_error();int n=SSL_read(s->ssl,data,(int)(length>INT_MAX?INT_MAX:length));
+    *error=n>0?SSL_ERROR_NONE:SSL_get_error(s->ssl,n);return n;
 }
 void sh_release(Shadow *s) {
     if (!s) return;
@@ -444,6 +540,42 @@ static int rsa_seckey_priv_enc(int flen, const unsigned char *from, unsigned cha
     return (int)tlen;
 }
 
+static ECDSA_SIG *ec_seckey_sign_sig(const unsigned char *digest,int length,
+                                    const BIGNUM *kinv,const BIGNUM *rp,EC_KEY *ec){
+    (void)kinv;(void)rp;
+    SecKeyRef key=(SecKeyRef)EC_KEY_get_ex_data(ec,gEcExIdx);
+    if(!key || !digest || length<=0 || length>64)return NULL;
+    unsigned char encoded[256];size_t size=sizeof encoded;
+    OSStatus status=SecKeyRawSign(key,kSecPaddingNone,digest,(size_t)length,encoded,&size);
+    if(status!=noErr || size>sizeof encoded){if(tf_debug())tf_log("EC keychain signature failed (%d)",(int)status);return NULL;}
+    const unsigned char *p=encoded;ECDSA_SIG *signature=d2i_ECDSA_SIG(NULL,&p,(long)size);
+    if(signature && p!=encoded+size){ECDSA_SIG_free(signature);signature=NULL;}
+    if(!signature){
+        ERR_clear_error();
+        // Older key providers return fixed-width r||s instead of X9.62 DER.
+        size_t width=(size_t)(EC_GROUP_get_degree(EC_KEY_get0_group(ec))+7)/8;
+        if(size==2*width){
+            BIGNUM *r=BN_bin2bn(encoded,(int)width,NULL),*q=BN_bin2bn(encoded+width,(int)width,NULL);
+            signature=ECDSA_SIG_new();
+            if(!r || !q || !signature || !ECDSA_SIG_set0(signature,r,q)){
+                BN_free(r);BN_free(q);ECDSA_SIG_free(signature);signature=NULL;
+            }
+        }
+    }
+    OPENSSL_cleanse(encoded,sizeof encoded);
+    if(signature && ECDSA_do_verify(digest,length,signature,ec)!=1){ECDSA_SIG_free(signature);signature=NULL;}
+    return signature;
+}
+static int ec_seckey_sign(int type,const unsigned char *digest,int length,unsigned char *out,
+                          unsigned int *out_length,const BIGNUM *kinv,const BIGNUM *rp,EC_KEY *ec){
+    (void)type;
+    ECDSA_SIG *signature=ec_seckey_sign_sig(digest,length,kinv,rp,ec);if(!signature)return 0;
+    int size=i2d_ECDSA_SIG(signature,NULL);
+    if(size<=0 || size>ECDSA_size(ec)){ECDSA_SIG_free(signature);return 0;}
+    unsigned char *p=out;int result=i2d_ECDSA_SIG(signature,&p);ECDSA_SIG_free(signature);
+    if(result!=size)return 0;*out_length=(unsigned int)size;return 1;
+}
+
 void capture_identity(Shadow *s, CFArrayRef certRefs) {
     if (!certRefs || CFArrayGetCount(certRefs) < 1) { s->clientBypass = 1; return; }
     CFTypeRef first = CFArrayGetValueAtIndex(certRefs, 0);
@@ -459,9 +591,9 @@ void capture_identity(Shadow *s, CFArrayRef certRefs) {
     CFRelease(leaf);
     if (!x) { CFRelease(key); s->clientBypass = 1; return; }
     EVP_PKEY *pub = X509_get_pubkey(x);
-    int isRSA = (pub && EVP_PKEY_base_id(pub) == EVP_PKEY_RSA);
+    int supported = pub && (EVP_PKEY_base_id(pub)==EVP_PKEY_RSA || EVP_PKEY_base_id(pub)==EVP_PKEY_EC);
     if (pub) EVP_PKEY_free(pub);
-    if (!isRSA) { X509_free(x); CFRelease(key); s->clientBypass = 1; return; }   // non-RSA -> system stack
+    if (!supported) { X509_free(x); CFRelease(key); s->clientBypass = 1; return; }
     STACK_OF(X509) *chain = NULL;
     for (CFIndex i = 1, n = CFArrayGetCount(certRefs); i < n; i++) {
         SecCertificateRef ic = (SecCertificateRef)CFArrayGetValueAtIndex(certRefs, i);
@@ -514,6 +646,61 @@ static int sec_cb(const SSL *ssl, const SSL_CTX *ctx, int op, int bits, int nid,
     return g_default_sec_cb(ssl, ctx, op, bits, nid, other, ex);
 }
 
+static int eap_192_certificate(X509*certificate,int expected_type){
+    if(!certificate)return 0;EVP_PKEY*key=X509_get_pubkey(certificate);if(!key)return 0;
+    int type=EVP_PKEY_base_id(key),valid=0;
+    if(type==EVP_PKEY_RSA || type==EVP_PKEY_RSA_PSS)valid=EVP_PKEY_bits(key)>=3072;
+    else if(type==EVP_PKEY_EC){EC_KEY*ec=EVP_PKEY_get1_EC_KEY(key);valid=ec && EC_GROUP_get_curve_name(EC_KEY_get0_group(ec))==NID_secp384r1;EC_KEY_free(ec);}
+    EVP_PKEY_free(key);if(expected_type && ((expected_type==EVP_PKEY_EC)!=(type==EVP_PKEY_EC)))valid=0;
+    int digest=0,signature=0,bits=0;uint32_t flags=0;
+    if(!X509_get_signature_info(certificate,&digest,&signature,&bits,&flags) || (digest!=NID_sha384 && digest!=NID_sha512))valid=0;
+    return valid;
+}
+static int eap_192_chain(STACK_OF(X509)*chain,int type){
+    for(int i=0;chain && i<sk_X509_num(chain);i++)if(!eap_192_certificate(sk_X509_value(chain,i),type))return 0;return 1;
+}
+int ossl_eap_certificate_policy(const unsigned char*der,size_t length,int*type){
+    if(length>LONG_MAX)return 0;const unsigned char*p=der;X509*x=d2i_X509(NULL,&p,(long)length);if(!x)return 0;
+    int valid=p==der+length && eap_192_certificate(x,*type);if(valid && !*type){EVP_PKEY*k=X509_get_pubkey(x);*type=k?EVP_PKEY_base_id(k):0;EVP_PKEY_free(k);}
+    X509_free(x);return valid;
+}
+static int eap_suiteb_chain(X509*leaf,STACK_OF(X509)*certificates){
+ STACK_OF(X509)*chain=sk_X509_new_null();if(!chain)return 0;int valid=leaf && sk_X509_push(chain,leaf);
+ for(int i=0;valid && certificates && i<sk_X509_num(certificates);i++){X509*x=sk_X509_value(certificates,i);if(X509_cmp(x,leaf))valid=sk_X509_push(chain,x)!=0;}
+ int depth=0;if(valid)valid=X509_chain_check_suiteb(&depth,NULL,chain,X509_V_FLAG_SUITEB_128_LOS)==X509_V_OK;sk_X509_free(chain);return valid;
+}
+int ossl_eap_suiteb_trust_policy(CFArrayRef certificates){
+ if(!certificates || CFArrayGetCount(certificates)<1 || CFArrayGetCount(certificates)>32)return 0;STACK_OF(X509)*chain=sk_X509_new_null();if(!chain)return 0;int valid=1;
+ for(CFIndex i=0;valid && i<CFArrayGetCount(certificates);i++){CFDataRef der=SecCertificateCopyData((SecCertificateRef)CFArrayGetValueAtIndex(certificates,i));if(!der){valid=0;break;}const unsigned char*p=CFDataGetBytePtr(der);X509*x=d2i_X509(NULL,&p,CFDataGetLength(der));CFRelease(der);if(!x || !sk_X509_push(chain,x)){X509_free(x);valid=0;}}
+ int depth=0;if(valid)valid=X509_chain_check_suiteb(&depth,NULL,chain,X509_V_FLAG_SUITEB_128_LOS)==X509_V_OK;sk_X509_pop_free(chain,X509_free);return valid;
+}
+static int eap_suiteb_signing_digest(X509*certificate){
+ EVP_PKEY*key=certificate?X509_get_pubkey(certificate):NULL;EC_KEY*ec=key?EVP_PKEY_get1_EC_KEY(key):NULL;int curve=ec?EC_GROUP_get_curve_name(EC_KEY_get0_group(ec)):0;EC_KEY_free(ec);EVP_PKEY_free(key);return curve==NID_X9_62_prime256v1?NID_sha256:curve==NID_secp384r1?NID_sha384:NID_undef;
+}
+int ossl_eap_security_policy(Shadow*s){
+    if(s->eapSuiteB128){
+        X509*peer=SSL_get1_peer_certificate(s->ssl);int valid=eap_suiteb_chain(peer,SSL_get_peer_cert_chain(s->ssl)) && eap_suiteb_chain(s->clientX509,s->clientChain);
+        int bits=SSL_CIPHER_get_bits(SSL_get_current_cipher(s->ssl),NULL),group=SSL_get_negotiated_group(s->ssl);
+        if((bits==128 && group!=NID_X9_62_prime256v1) || (bits==256 && group!=NID_secp384r1) || (bits!=128 && bits!=256))valid=0;
+        if(!SSL_session_reused(s->ssl)){int peer_digest=0,local_digest=0;if(!SSL_get_peer_signature_nid(s->ssl,&peer_digest) || peer_digest!=eap_suiteb_signing_digest(peer) || !SSL_get_signature_nid(s->ssl,&local_digest) || local_digest!=eap_suiteb_signing_digest(s->clientX509))valid=0;}
+        X509_free(peer);if(!valid)return 0;
+    }
+    if(!s->eapSecurity192)return 1;
+    X509*peer=SSL_get1_peer_certificate(s->ssl);EVP_PKEY*key=peer?X509_get_pubkey(peer):NULL;int type=key?EVP_PKEY_base_id(key):0;
+    int valid=eap_192_certificate(peer,0) && eap_192_chain(SSL_get_peer_cert_chain(s->ssl),type);
+    EVP_PKEY_free(key);X509_free(peer);
+    key=s->clientX509?X509_get_pubkey(s->clientX509):NULL;int client_type=key?EVP_PKEY_base_id(key):0;EVP_PKEY_free(key);
+    if(!eap_192_certificate(s->clientX509,0) || !eap_192_chain(s->clientChain,client_type))valid=0;
+    int group=SSL_get_negotiated_group(s->ssl);
+    // A resumed session has no key exchange of its own. The session is cached under
+    // this policy, so the handshake that created it passed the check below.
+    if(!SSL_session_reused(s->ssl) && group!=NID_secp384r1 && group!=NID_ffdhe3072 && group!=NID_ffdhe4096 && group!=NID_ffdhe6144 && group!=NID_ffdhe8192){
+        EVP_PKEY*temporary=NULL;int available=SSL_get_peer_tmp_key(s->ssl,&temporary);int kind=temporary?EVP_PKEY_base_id(temporary):0;
+        if(!available || !temporary || (kind!=EVP_PKEY_DH && kind!=EVP_PKEY_DHX) || EVP_PKEY_bits(temporary)<3072)valid=0;EVP_PKEY_free(temporary);
+    }
+    return valid;
+}
+
 // Provides our client cert during the handshake; -1 suspends before sending it.
 //
 // Uses the SSL_CTX_set_client_cert_cb contract: hand back owned references in
@@ -529,8 +716,20 @@ static int client_cert_cb(SSL *ssl, X509 **px509, EVP_PKEY **ppkey) {
     Shadow *s = (Shadow *)SSL_get_ex_data(ssl, gSslExIdx);
     if (!s || !s->clientX509) return 0;          // no identity -> send no certificate
     if (!s->serverSide && s->breakAuth && !s->approved) return -1;
+    if(s->eapSuiteB128 && !eap_suiteb_chain(s->clientX509,s->clientChain))return 0;
+    if(s->eapSecurity192){
+        EVP_PKEY*key=X509_get_pubkey(s->clientX509);int type=key?EVP_PKEY_base_id(key):0;EVP_PKEY_free(key);
+        if(!eap_192_certificate(s->clientX509,0) || !eap_192_chain(s->clientChain,type))return 0;
+    }
     EVP_PKEY *certpub = X509_get_pubkey(s->clientX509);
     if (!certpub) return 0;
+    EVP_PKEY *pk=NULL;
+    if(EVP_PKEY_base_id(certpub)==EVP_PKEY_EC){
+        EC_KEY *public_ec=EVP_PKEY_get1_EC_KEY(certpub);
+        EC_KEY *ec=public_ec?EC_KEY_dup(public_ec):NULL;EC_KEY_free(public_ec);EVP_PKEY_free(certpub);
+        if(!ec || !gEcMeth || gEcExIdx<0 || !EC_KEY_set_method(ec,gEcMeth) || !EC_KEY_set_ex_data(ec,gEcExIdx,s->clientKey)){EC_KEY_free(ec);return 0;}
+        pk=EVP_PKEY_new();if(!pk || !EVP_PKEY_assign_EC_KEY(pk,ec)){EC_KEY_free(ec);EVP_PKEY_free(pk);return 0;}
+    }else{
     RSA *rpub = EVP_PKEY_get1_RSA(certpub); EVP_PKEY_free(certpub);
     if (!rpub) return 0;
     const BIGNUM *n = NULL, *e = NULL; RSA_get0_key(rpub, &n, &e, NULL);
@@ -539,9 +738,10 @@ static int client_cert_cb(SSL *ssl, X509 **px509, EVP_PKEY **ppkey) {
     RSA_free(rpub);
     RSA_set_method(r, gRsaMeth);
     RSA_set_ex_data(r, gRsaExIdx, s->clientKey);
-    EVP_PKEY *pk = EVP_PKEY_new();
+    pk = EVP_PKEY_new();
     if (!pk) { RSA_free(r); return 0; }
     EVP_PKEY_assign_RSA(pk, r);
+    }
     if (s->clientChain)
         for (int i = 0; i < sk_X509_num(s->clientChain); i++) SSL_add1_chain_cert(ssl, sk_X509_value(s->clientChain, i));
     X509_up_ref(s->clientX509);                  // callee owns both references
@@ -550,9 +750,93 @@ static int client_cert_cb(SSL *ssl, X509 **px509, EVP_PKEY **ppkey) {
     return 1;
 }
 
+static int pac_secret_cb(SSL *ssl, void *secret, int *length,
+                         STACK_OF(SSL_CIPHER) *peers, const SSL_CIPHER **cipher, void *arg) {
+    (void)ssl; (void)peers; (void)cipher;
+    Shadow *s = arg;
+    if (!s || !s->pacMaster || *length < 48) return 0;
+    size_t size = 48;
+    s->pacCallbackActive = 1;
+    s->pacMaster(s->ctx, s->pacArgument, secret, &size);
+    s->pacCallbackActive = 0;
+    if (size != 48) { OPENSSL_cleanse(secret, 48); return 0; }
+    *length = 48;
+    return 1;
+}
+
+static size_t eap_u24(const unsigned char *p){return ((size_t)p[0]<<16)|((size_t)p[1]<<8)|p[2];}
+static void eap_status_message(int writing,int version,int content,const void *message,size_t length,SSL *ssl,void *arg){
+    (void)version;Shadow*s=arg;const unsigned char*p=message;
+    if(content!=22 || length<4)return;
+    if(writing){
+        if(!s->serverSide && p[0]==11){
+            size_t offset=SSL_version(ssl)==TLS1_3_VERSION && length>=5?5+(size_t)p[4]:4;
+            if(offset+3<=length && eap_u24(p+offset)>0)s->eapClientCertificateSent=1;
+        }
+        return;
+    }
+    if(s->pacMaster && p[0]==2 && length>=42 && eap_u24(p+1)==length-4){
+        size_t offset=39+(size_t)p[38];
+        if(offset+2<length){s->pacWireProtocol=((unsigned)p[4]<<8)|p[5];s->pacWireCipher=(SSLCipherSuite)(((unsigned)p[offset]<<8)|p[offset+1]);}
+    }
+    if(!s->eapMethod || p[0]!=11 || SSL_version(ssl)!=TLS1_3_VERSION)return;
+    if(length>128*1024 || eap_u24(p+1)!=length-4 || length<8)return;
+    size_t offset=5+(size_t)p[4];
+    if(offset+3>length || eap_u24(p+offset)!=length-offset-3)return;
+    offset+=3;unsigned certificates=0;
+    while(offset<length){
+        if(++certificates>32 || offset+3>length)return;
+        size_t certlen=eap_u24(p+offset);offset+=3;
+        if(!certlen || certlen>length-offset || offset+certlen+2>length)return;
+        unsigned char digest[32];SHA256(p+offset,certlen,digest);offset+=certlen;
+        size_t extlen=((size_t)p[offset]<<8)|p[offset+1];offset+=2;
+        if(extlen>length-offset)return;
+        size_t end=offset+extlen;
+        while(offset<end){
+            if(offset+4>end)return;
+            unsigned type=((unsigned)p[offset]<<8)|p[offset+1];size_t n=((size_t)p[offset+2]<<8)|p[offset+3];offset+=4;
+            if(n>end-offset)return;
+            if(type==5){
+                if(n<4 || p[offset]!=1 || eap_u24(p+offset+1)!=n-4)return;
+                AQEAPStatus*entry=calloc(1,sizeof *entry);
+                if(!entry)return;
+                entry->responseLength=n-4;entry->response=malloc(n-4);
+                if(!entry->response){free(entry);return;}
+                memcpy(entry->certificate,digest,32);memcpy(entry->response,p+offset+4,n-4);
+                entry->next=s->eapStatus;s->eapStatus=entry;
+            }
+            offset+=n;
+        }
+    }
+}
+
 int ossl_init(Shadow *s) {
     s->ssl = SSL_new(gCtx);
     if (!s->ssl) return -1;
+    // EAP-TLS 1.3 changes more than TLS: the EAP peer needs new key labels and
+    // framing. These OS versions implement the pre-1.3 EAP protocol. Upgrade
+    // their TLS to 1.2, but never negotiate a wire contract they cannot speak.
+    if(s->eapTLS){
+        int minimum=s->eapMinimum?s->eapMinimum:TLS1_VERSION;
+        int maximum=s->eapMaximum?s->eapMaximum:((s->eapMethod==13 || s->eapMethod==21 || s->eapMethod==25 || s->eapMethod==43 || s->eapMethod==55)?TLS1_3_VERSION:TLS1_2_VERSION);
+        SSL_set_min_proto_version(s->ssl,minimum);SSL_set_max_proto_version(s->ssl,maximum);
+        // Preserve existing EAP networks that the OS could authenticate with
+        // TLS 1.0/1.1. Provisioned minimum versions override that compatibility.
+        if(minimum<TLS1_2_VERSION)SSL_set_security_level(s->ssl,0);
+    }
+    if(s->eapSuiteB128){
+        SSL_set_security_level(s->ssl,2);
+        if(!SSL_set_cipher_list(s->ssl,"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384") || !SSL_set_ciphersuites(s->ssl,"TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384") || !SSL_set1_groups_list(s->ssl,"P-256:P-384") || !SSL_set1_sigalgs_list(s->ssl,"ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384"))return -1;
+    }
+    if(s->eapSuiteB128 && s->clientX509){int digest=eap_suiteb_signing_digest(s->clientX509);if(digest==NID_undef || !SSL_set1_client_sigalgs_list(s->ssl,digest==NID_sha256?"ecdsa_secp256r1_sha256":"ecdsa_secp384r1_sha384"))return -1;}
+    if(s->eapSecurity192){
+        SSL_set_security_level(s->ssl,3);
+        if(!SSL_set_cipher_list(s->ssl,"ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:DHE-RSA-AES256-GCM-SHA384") ||
+           !SSL_set_ciphersuites(s->ssl,"TLS_AES_256_GCM_SHA384") ||
+           !SSL_set1_groups_list(s->ssl,"P-384:ffdhe3072:ffdhe4096:ffdhe6144:ffdhe8192") ||
+           !SSL_set1_sigalgs_list(s->ssl,"ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pss_pss_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pss_pss_sha512:rsa_pkcs1_sha512"))return -1;
+    }
+    if(s->eapTLS || s->pacMaster){SSL_set_msg_callback(s->ssl,eap_status_message);SSL_set_msg_callback_arg(s->ssl,s);}
     // "allow-legacy-tls" reaches back to what a 10.6-era server can speak: TLS 1.0 and 1.1, and the
     // old cipher suites. Security level 0 is required alongside the list, because the level is
     // what decides whether a suite may be *used* once selected, while the list decides what is
@@ -560,13 +844,46 @@ int ossl_init(Shadow *s) {
     //
     // Set on the connection rather than the context so the flag applies to connections opened
     // after the file changes, without restarting the application holding them.
-    if (tf_flag("allow-legacy-tls")) {
+    if (tf_flag("allow-legacy-tls") && !s->eapTLS) {
         SSL_set_security_level(s->ssl, 0);
         SSL_set_min_proto_version(s->ssl, TLS1_VERSION);
         // "ALL" would also offer the anonymous suites, which carry no certificate: a server
         // answering with AECDH gets an encrypted connection that authenticates nobody, and
         // there is no chain for the trust evaluation to reject. Excluded in every mode.
         SSL_set_cipher_list(s->ssl, "ALL:!aNULL:!eNULL");
+    }
+    if (s->eapMethod == 43) {
+        // EAP-FAST's deployed TLS-1.2 key-block extension uses SHA-256.
+        // Negotiate those suites explicitly instead of a SHA-384 PRF that
+        // older FAST servers cannot use for their compound MAC. AES-256 and
+        // DHE come last, for servers that allow nothing else.
+        SSL_set_cipher_list(s->ssl,
+            "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:"
+            "ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-CHACHA20-POLY1305:"
+            "ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES128-SHA:AES128-SHA256:AES128-SHA:"
+            "ECDHE-ECDSA-AES128-SHA256:ECDHE-ECDSA-AES128-SHA:AES128-GCM-SHA256:"
+            "ECDHE-RSA-AES256-SHA:ECDHE-ECDSA-AES256-SHA:AES256-SHA256:AES256-SHA:"
+            "DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA:"
+            "DHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA");
+        size_t count = 0;
+        SSLCipherSuite cipher = 0;
+        if (SSLGetNumberEnabledCiphers(s->ctx, &count) == noErr && count == 1 &&
+            SSLGetEnabledCiphers(s->ctx, &cipher, &count) == noErr && cipher == 0x0034) {
+            // Only Apple's explicit EAP-FAST anonymous-PAC provisioning request
+            // may use this suite. Other TLS clients never offer anonymous TLS.
+            s->eapAnonymous = 1;
+            SSL_set_max_proto_version(s->ssl,TLS1_2_VERSION);
+            SSL_set_security_level(s->ssl, 0);
+            SSL_set_cipher_list(s->ssl, "ADH-AES128-SHA");
+            SSL_set_verify(s->ssl, SSL_VERIFY_NONE, NULL);
+        }
+    }
+    if (s->pacMaster) {
+        SSL_set_max_proto_version(s->ssl, TLS1_2_VERSION);
+        SSL_set_session_secret_cb(s->ssl, pac_secret_cb, s);
+    }
+    if (s->pacTicketLen && !SSL_set_session_ticket_ext(s->ssl, s->pacTicket, (int)s->pacTicketLen)) {
+        SSL_free(s->ssl); s->ssl = NULL; return -1;
     }
     SSL_set_ex_data(s->ssl, gSslExIdx, s);
     BIO *bio = BIO_new(gBioMeth);
@@ -598,10 +915,13 @@ server_failed:
     // presenting a client certificate (see the cache comment). OpenSSL checks the session's
     // own validity and falls back to a full handshake if it has expired or the server
     // declines it, so nothing here has to reason about lifetime.
-    if (!s->clientX509 && s->peerIDLen) {
-        SSL_SESSION *cached = sess_get(s->peerID, s->peerIDLen);
+    if ((!s->clientX509 && !s->eapTLS && s->peerIDLen) || (s->eapTLS && eap_cache_key(s))) {
+        SSL_SESSION *cached = s->eapTLS ? sess_get(s->sessionKey, s->sessionKeyLen,1) : sess_get(s->peerID, s->peerIDLen,0);
         if (tf_debug()) tf_log("session %s   host=%s", cached ? "offered" : "MISS   ", s->host);
-        if (cached) { SSL_set_session(s->ssl, cached); SSL_SESSION_free(cached); }
+        if (cached) {
+            SSL_set_session(s->ssl, cached);
+            SSL_SESSION_free(cached);
+        }
     }
     SSL_set_connect_state(s->ssl);
     // Client-certificate connections need no version cap. Both halves TLS 1.3 requires are
@@ -783,6 +1103,9 @@ static void do_ready(void) {
     gRsaExIdx = RSA_get_ex_new_index(0, NULL, NULL, NULL, NULL);
     gRsaMeth = RSA_meth_dup(RSA_get_default_method());
     if (gRsaMeth) { RSA_meth_set1_name(gRsaMeth, "aquatransport-seckey"); RSA_meth_set_priv_enc(gRsaMeth, rsa_seckey_priv_enc); }
+    gEcExIdx=EC_KEY_get_ex_new_index(0,NULL,NULL,NULL,NULL);
+    gEcMeth=EC_KEY_METHOD_new(EC_KEY_OpenSSL());
+    if(gEcMeth)EC_KEY_METHOD_set_sign(gEcMeth,ec_seckey_sign,NULL,ec_seckey_sign_sig);
     gCtx = SSL_CTX_new(TLS_method());
     if (gCtx) {
         // TLS 1.2 and 1.3 only, at OpenSSL's own default security level and cipher list. That

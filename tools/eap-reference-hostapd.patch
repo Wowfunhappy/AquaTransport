@@ -1,0 +1,253 @@
+--- a/src/crypto/crypto_openssl.c
++++ b/src/crypto/crypto_openssl.c
+@@ -319,14 +319,14 @@
+ 
+ #ifndef CONFIG_FIPS
+ 
+-int md4_vector(size_t num_elem, const u8 *addr[], const size_t *len, u8 *mac)
++int fixture_unused_openssl_md4_vector(size_t num_elem, const u8 *addr[], const size_t *len, u8 *mac)
+ {
+ 	openssl_load_legacy_provider();
+ 	return openssl_digest_vector(EVP_md4(), num_elem, addr, len, mac);
+ }
+ 
+ 
+-int des_encrypt(const u8 *clear, const u8 *key, u8 *cypher)
++int fixture_unused_openssl_des_encrypt(const u8 *clear, const u8 *key, u8 *cypher)
+ {
+ 	u8 pkey[8], next, tmp;
+ 	int i, plen, ret = -1;
+--- a/src/eap_server/eap_server_fast.c
++++ b/src/eap_server/eap_server_fast.c
+@@ -278,7 +278,11 @@
+ 	 * Extra key material after TLS key_block: session_key_seed[40]
+ 	 */
+ 
+-	sks = eap_fast_derive_key(sm->cfg->ssl_ctx, data->ssl.conn,
++	if (data->ssl.tls_v13) {
++		u8 type = EAP_TYPE_FAST;
++		sks = eap_server_tls_derive_key(sm, &data->ssl,
++			"EXPORTER: teap session key seed", &type, 1, EAP_FAST_SKS_LEN);
++	} else sks = eap_fast_derive_key(sm->cfg->ssl_ctx, data->ssl.conn,
+ 				  EAP_FAST_SKS_LEN);
+ 	if (sks == NULL) {
+ 		wpa_printf(MSG_DEBUG, "EAP-FAST: Failed to derive "
+@@ -330,6 +334,14 @@
+ }
+ 
+ 
++/* Test account: the server accepts the tunnel without an inner method. */
++static int eap_fast_no_inner(struct eap_sm *sm)
++{
++	return sm->identity_len == 11 &&
++		!os_memcmp(sm->identity, "aq-no-inner", 11);
++}
++
++
+ static int eap_fast_get_phase2_key(struct eap_sm *sm,
+ 				   struct eap_fast_data *data,
+ 				   u8 *isk, size_t isk_len)
+@@ -339,6 +351,9 @@
+ 
+ 	os_memset(isk, 0, isk_len);
+ 
++	if (eap_fast_no_inner(sm))
++		return 0;
++
+ 	if (data->phase2_method == NULL || data->phase2_priv == NULL) {
+ 		wpa_printf(MSG_DEBUG, "EAP-FAST: Phase 2 method not "
+ 			   "available");
+@@ -382,9 +397,27 @@
+ 	if (eap_fast_get_phase2_key(sm, data, isk, sizeof(isk)) < 0)
+ 		return -1;
+ 	wpa_hexdump_key(MSG_MSGDUMP, "EAP-FAST: ISK[j]", isk, sizeof(isk));
++	if (data->ssl.tls_v13) {
++		u8 context[72];
++		os_memcpy(context, data->simck, 40);
++		os_memset(context + 40, 0, 32);
++		if (data->phase2_method && data->phase2_method->getKey) {
++			size_t secret_len = sizeof(isk); u8 *emsk = NULL;
++			if (data->phase2_method->get_emsk)
++				emsk = data->phase2_method->get_emsk(sm, data->phase2_priv, &secret_len);
++			int failed = tls_connection_export_key(sm->cfg->ssl_ctx, data->ssl.conn,
++			    "TEAPbindkey@ietf.org", emsk ? emsk : isk, emsk ? secret_len : sizeof(isk), context + 40, 32);
++			if (emsk) bin_clear_free(emsk, secret_len);
++			if (failed) return -1;
++		}
++		if (tls_connection_export_key(sm->cfg->ssl_ctx, data->ssl.conn,
++		    "EXPORTER: Inner Methods Compound Keys", context, sizeof(context), imck, sizeof(imck))) return -1;
++		forced_memzero(context, sizeof(context));
++	} else {
+ 	sha1_t_prf(data->simck, EAP_FAST_SIMCK_LEN,
+ 		   "Inner Methods Compound Keys",
+ 		   isk, sizeof(isk), imck, sizeof(imck));
++	}
+ 	data->simck_idx++;
+ 	os_memcpy(data->simck, imck, EAP_FAST_SIMCK_LEN);
+ 	wpa_hexdump_key(MSG_MSGDUMP, "EAP-FAST: S-IMCK[j]",
+@@ -429,7 +462,9 @@
+ 		return NULL;
+ 	}
+ 
+-	if (tls_connection_set_cipher_list(sm->cfg->ssl_ctx, data->ssl.conn,
++	/* Test switch: use openssl_ciphers instead of the built-in list. */
++	if (!getenv("AQ_FAST_CIPHERS") &&
++	    tls_connection_set_cipher_list(sm->cfg->ssl_ctx, data->ssl.conn,
+ 					   ciphers) < 0) {
+ 		wpa_printf(MSG_INFO, "EAP-FAST: Failed to set TLS cipher "
+ 			   "suites");
+@@ -656,6 +691,8 @@
+ 	hmac_sha1(data->cmk, EAP_FAST_CMK_LEN,
+ 		  (u8 *) binding, sizeof(*binding),
+ 		  binding->compound_mac);
++	if (sm->identity_len == 14 && !os_memcmp(sm->identity, "aq-bad-binding", 14))
++		binding->compound_mac[0] ^= 1;
+ 
+ 	wpa_printf(MSG_DEBUG, "EAP-FAST: Add Crypto-Binding TLV: Version %d "
+ 		   "Received Version %d SubType %d",
+@@ -877,7 +914,9 @@
+ 					   "Phase 2");
+ 				if (eap_fast_process_phase2_start(sm, data))
+ 					break;
+-				req = eap_fast_build_phase2_req(sm, data, id);
++				req = data->state == CRYPTO_BINDING ?
++					eap_fast_build_crypto_binding(sm, data) :
++					eap_fast_build_phase2_req(sm, data, id);
+ 				piggyback = 1;
+ 			}
+ 		}
+@@ -1481,6 +1520,11 @@
+ 	int next_vendor;
+ 	enum eap_type next_type;
+ 
++	if (eap_fast_no_inner(sm)) {
++		eap_fast_state(data, CRYPTO_BINDING);
++		return eap_fast_update_icmk(sm, data);
++	}
++
+ 	if (data->identity) {
+ 		os_free(sm->identity);
+ 		sm->identity = data->identity;
+@@ -1572,7 +1616,9 @@
+ 	if (eapKeyData == NULL)
+ 		return NULL;
+ 
+-	if (eap_fast_derive_eap_msk(data->simck, eapKeyData) < 0) {
++	if ((data->ssl.tls_v13 ? tls_connection_export_key(sm->cfg->ssl_ctx, data->ssl.conn,
++            "EXPORTER: Session Key Generating Function", data->simck, 40, eapKeyData, EAP_FAST_KEY_LEN) :
++            eap_fast_derive_eap_msk(data->simck, eapKeyData)) < 0) {
+ 		os_free(eapKeyData);
+ 		return NULL;
+ 	}
+@@ -1594,7 +1640,9 @@
+ 	if (eapKeyData == NULL)
+ 		return NULL;
+ 
+-	if (eap_fast_derive_eap_emsk(data->simck, eapKeyData) < 0) {
++	if ((data->ssl.tls_v13 ? tls_connection_export_key(sm->cfg->ssl_ctx, data->ssl.conn,
++            "EXPORTER: Extended Session Key Generating Function", data->simck, 40, eapKeyData, EAP_EMSK_LEN) :
++            eap_fast_derive_eap_emsk(data->simck, eapKeyData)) < 0) {
+ 		os_free(eapKeyData);
+ 		return NULL;
+ 	}
+--- a/src/eap_server/eap_server_peap.c
++++ b/src/eap_server/eap_server_peap.c
+@@ -591,11 +591,22 @@
+ 		data->ssl.tls_out = eap_peap_build_phase2_soh(sm, data, id);
+ 		break;
+ #endif /* EAP_SERVER_TNC */
+-	case PHASE2_TLV:
+-		wpabuf_free(data->ssl.tls_out);
++	case PHASE2_TLV: {
++		struct wpabuf *response = eap_peap_build_phase2_tlv(sm, data, id);
++		if (!response) return NULL;
++		if (data->ssl.tls_v13 && data->ssl.tls_out) {
++			if (wpabuf_resize(&data->ssl.tls_out, wpabuf_len(response)) < 0) {
++				wpabuf_free(response); return NULL;
++			}
++			wpabuf_put_buf(data->ssl.tls_out, response);
++			wpabuf_free(response);
++		} else {
++			wpabuf_free(data->ssl.tls_out);
++			data->ssl.tls_out = response;
++		}
+ 		data->ssl.tls_out_pos = 0;
+-		data->ssl.tls_out = eap_peap_build_phase2_tlv(sm, data, id);
+ 		break;
++	}
+ 	case SUCCESS_REQ:
+ 		data->ssl.tls_out = eap_peap_build_phase2_term(sm, data, id,
+ 							       1);
+--- a/src/eap_server/eap_server_tls_common.c
++++ b/src/eap_server/eap_server_tls_common.c
+@@ -55,6 +55,7 @@
+ 	}
+ 
+ 	data->eap = sm;
++	data->method_type = eap_type;
+ 	data->phase2 = sm->init_phase2;
+ 
+ 	data->conn = tls_connection_init(sm->cfg->ssl_ctx);
+@@ -386,7 +387,7 @@
+ 	    tls_connection_established(sm->cfg->ssl_ctx, data->conn)) {
+ 		struct wpabuf *plain, *encr;
+ 
+-		switch (sm->currentMethod) {
++		switch (data->method_type) {
+ 		case EAP_TYPE_PEAP:
+ 			break;
+ 		default:
+--- a/src/eap_server/eap_server_ttls.c
++++ b/src/eap_server/eap_server_ttls.c
+@@ -25,6 +25,7 @@
+ 
+ 
+ struct eap_ttls_data {
++	int requests, notified; /* for the AQ_NOTIFY test switch */
+ 	struct eap_ssl_data ssl;
+ 	enum {
+ 		START, PHASE1, PHASE2_START, PHASE2_METHOD,
+@@ -397,7 +398,18 @@
+ 	struct wpabuf *buf, *encr_req;
+ 
+ 
+-	buf = data->phase2_method->buildReq(sm, data->phase2_priv, id);
++	/* Test switch: send a Notification before the Nth inner request. */
++	if (getenv("AQ_NOTIFY") && !data->notified && data->phase2_method !=
++	    eap_server_get_eap_method(EAP_VENDOR_IETF, EAP_TYPE_IDENTITY) &&
++	    ++data->requests == atoi(getenv("AQ_NOTIFY"))) {
++		buf = eap_msg_alloc(EAP_VENDOR_IETF, EAP_TYPE_NOTIFICATION, 5,
++				    EAP_CODE_REQUEST, id);
++		if (buf)
++			wpabuf_put_data(buf, "hello", 5);
++		data->notified = 1;
++	} else {
++		buf = data->phase2_method->buildReq(sm, data->phase2_priv, id);
++	}
+ 	if (buf == NULL)
+ 		return NULL;
+ 
+@@ -869,6 +881,13 @@
+ 	hdr = (struct eap_hdr *) in_data;
+ 	pos = (u8 *) (hdr + 1);
+ 
++	if (data->notified == 1) {
++		data->notified = 2;
++		if (in_len != sizeof(*hdr) + 1 || *pos != EAP_TYPE_NOTIFICATION)
++			eap_ttls_state(data, FAILURE);
++		return;
++	}
++
+ 	if (in_len > sizeof(*hdr) && *pos == EAP_TYPE_NAK) {
+ 		left = in_len - sizeof(*hdr);
+ 		wpa_hexdump(MSG_DEBUG, "EAP-TTLS/EAP: Phase2 type Nak'ed; "
+--- a/src/eap_server/eap_tls_common.h
++++ b/src/eap_server/eap_tls_common.h
+@@ -13,6 +13,7 @@
+  * struct eap_ssl_data - TLS data for EAP methods
+  */
+ struct eap_ssl_data {
++	int method_type; /* Includes inner TLS, unlike sm->currentMethod. */
+ 	/**
+ 	 * conn - TLS connection context data from tls_connection_init()
+ 	 */
