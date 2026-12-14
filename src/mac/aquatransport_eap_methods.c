@@ -26,7 +26,7 @@ struct aq_eap_peer {
     unsigned type;
     char *options;
     uint32_t generation;
-    int confirmed, authenticated, failed, pin_required;
+    int confirmed, authenticated, failed, failure, pin_required, input_rejected;
     unsigned char keys[64], emsk[64];
     unsigned char credentials[32];
     unsigned char *request, *response;
@@ -109,15 +109,20 @@ const u8 *eap_get_config_password2(struct eap_sm *sm,size_t *length,int *hash){
 }
 const u8 *eap_get_config_password(struct eap_sm*sm,size_t*length){return extra_password(((struct aq_eap_peer*)sm)->plugin,length);}
 const char *eap_get_config_phase1(struct eap_sm *sm){struct aq_eap_peer*s=(struct aq_eap_peer*)sm;return s->options?s->options:s->type==52?"eap_pwd_groups=19,20,21":NULL;}
-int eap_get_config_fragment_size(struct eap_sm *sm){return (int)((struct aq_eap_peer*)sm)->plugin->mtu-5;}
+int eap_get_config_fragment_size(struct eap_sm *sm){
+    // IKEv2 adds a checksum to each fragment without counting it.
+    struct aq_eap_peer *s=(struct aq_eap_peer*)sm;return (int)s->plugin->mtu-5-(s->type==49?16:0);
+}
 
 static int extra_sim(unsigned type){return type==18 || type==23 || type==50;}
-static char *extra_string(AQEAPPlugin*p,const char*name){
-    CFTypeRef v=extra_property(p,name);if(!v || CFGetTypeID(v)!=CFStringGetTypeID())return NULL;
+static CFStringRef extra_user_name(unsigned,CFDictionaryRef);
+static char *extra_utf8(CFTypeRef v){
+    if(!v || CFGetTypeID(v)!=CFStringGetTypeID())return NULL;
     CFIndex n=CFStringGetMaximumSizeForEncoding(CFStringGetLength(v),kCFStringEncodingUTF8)+1;
     if(n<1 || n>4096)return NULL;char*r=malloc((size_t)n);
     if(r && !CFStringGetCString(v,r,n,kCFStringEncodingUTF8)){free(r);r=NULL;}return r;
 }
+static char *extra_string(AQEAPPlugin*p,const char*name){return extra_utf8(extra_property(p,name));}
 static void extra_sim_clear(struct aq_eap_peer*s){
     s->pin_required=0;
     if(s->sm.scard_ctx)scard_deinit(s->sm.scard_ctx);s->sm.scard_ctx=NULL;
@@ -158,6 +163,9 @@ int aq_eap_outer_identity_sent(CFDictionaryRef properties){
     AQEAPPlugin plugin;memset(&plugin,0,sizeof plugin);plugin.properties=properties;
     CFTypeRef types=extra_property(&plugin,"AcceptEAPTypes"),identity=extra_property(&plugin,"OuterIdentity");
     if(!types || CFGetTypeID(types)!=CFArrayGetTypeID() || !identity || CFGetTypeID(identity)!=CFStringGetTypeID() || !CFStringGetLength(identity))return 0;
+    // A longer name does not fit in RADIUS, and the client does not send it either.
+    char name[254];
+    if(!CFStringGetCString(identity,name,sizeof name,kCFStringEncodingUTF8)){tf_log("EAP: OuterIdentity is longer than 253 bytes, so the real name is sent");return 0;}
     CFIndex count=CFArrayGetCount(types);
     for(CFIndex i=0;i<count;i++){
         CFTypeRef value=CFArrayGetValueAtIndex(types,i);int type=0;
@@ -171,6 +179,47 @@ int aq_eap_outer_identity_sent(CFDictionaryRef properties){
 static char *extra_outer_identity(AQEAPPlugin *p){
     return !aq_eap_pwd_inner_active(p) && aq_eap_outer_identity_sent(p->properties)?extra_string(p,"OuterIdentity"):NULL;
 }
+// Remembers the PINs that a card refused while this client runs, which covers repeated
+// logins on one connection. Each refusal uses up one of a few attempts.
+static int extra_pin_refused(const struct aq_eap_peer *s,int record){
+    static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;static unsigned char list[8][32];static unsigned count;
+    unsigned char digest[32];SHA256_CTX hash;SHA256_Init(&hash);SHA256_Update(&hash,s->reader,strlen(s->reader)+1);
+    SHA256_Update(&hash,s->pin,strlen(s->pin));SHA256_Final(digest,&hash);OPENSSL_cleanse(&hash,sizeof hash);
+    pthread_mutex_lock(&lock);
+    if(record)memcpy(list[count++%8],digest,32);
+    int refused=0;for(unsigned i=0;i<count && i<8;i++)if(!CRYPTO_memcmp(list[i],digest,32))refused=1;
+    pthread_mutex_unlock(&lock);OPENSSL_cleanse(digest,sizeof digest);return refused;
+}
+// Unlocks the card with the PIN of the profile, or with a typed one if there is none or
+// the card has refused it.
+static int extra_unlock(struct aq_eap_peer *s){
+    AQEAPPlugin *p=s->plugin;int typed=!s->pin;s->pin_required=0;
+    // Never consume a final PIN attempt, and do not ask for a PIN that cannot be used.
+    int left=scard_get_pin_retry_counter(s->sm.scard_ctx);if(left<=1)return 17;
+    for(;;){
+        if(typed){
+            if(!p->password || !p->password_length){s->pin_required=1;return 3;}
+            if(s->pin)bin_clear_free(s->pin,strlen(s->pin));
+            s->pin=calloc(1,(size_t)p->password_length+1);if(!s->pin)return 2;
+            memcpy(s->pin,p->password,p->password_length);
+            size_t n=strlen(s->pin);int valid=n==p->password_length && n>=4 && n<=8;
+            for(size_t i=0;i<n;i++)if(s->pin[i]<'0' || s->pin[i]>'9')valid=0;
+            if(!valid){s->input_rejected=1;return 1;}
+        }
+        if(!extra_pin_refused(s,0)){
+            // The client runs anew for each attempt to join, so only the card can tell that
+            // a PIN was refused before. A card starts with three attempts.
+            if(!typed && left<3){typed=1;continue;}
+            if(!scard_set_pin(s->sm.scard_ctx,s->pin))return 0;
+            // A card that still has as many attempts did not judge the PIN.
+            int now=scard_get_pin_retry_counter(s->sm.scard_ctx);if(now<0 || now>=left)return 17;
+            extra_pin_refused(s,1);
+            if(!typed){s->pin_required=1;return 3;}
+        }
+        if(typed){s->input_rejected=1;return 1;}
+        typed=1;
+    }
+}
 static int pwd_start(struct aq_eap_peer *s){
     AQEAPPlugin *p=s->plugin;
     size_t secret_length=0;const unsigned char*secret=extra_password(p,&secret_length);
@@ -178,7 +227,10 @@ static int pwd_start(struct aq_eap_peer *s){
     if(configured_secret && (CFGetTypeID(configured_secret)!=CFDataGetTypeID() || !secret_length))return 17;
     if(!p->username || (!extra_sim(s->type) && !secret))return 3;
     if(p->mtu<64 || p->mtu>65535 || p->username_length>65530 || secret_length>65535)return 17;
-    if(((s->type==46 || s->type==47) && secret_length!=16) || (s->type==48 && secret_length!=32) || (s->type==51 && secret_length<16))return 17;
+    if(((s->type==46 || s->type==47) && secret_length!=16) || (s->type==48 && secret_length!=32) || (s->type==51 && secret_length<16)){
+        if(configured_secret)return 17;
+        s->input_rejected=1;return 1;   // Typed, so let the user try again.
+    }
     CFTypeRef option=extra_property(p,"EAPMethodOptions");
     free(s->options);s->options=NULL;
     if(option){
@@ -199,7 +251,10 @@ static int pwd_start(struct aq_eap_peer *s){
             for(CFIndex i=0;i<n;i++){UniChar c=CFStringGetCharacterAtIndex(configured_pin,i);if(c<'0' || c>'9')return 17;}
         }
         s->config.phase1=s->options;
-        char*permanent=extra_string(p,"UserName");const u8*identity=permanent?(u8*)permanent:p->username;size_t identity_length=permanent?strlen(permanent):p->username_length;
+        // The client's own user name may be a temporary one that an earlier login received.
+        char*permanent=extra_string(p,"UserName");
+        if(!permanent){CFStringRef name=extra_user_name(s->type,p->properties);permanent=extra_utf8(name);if(name)CFRelease(name);}
+        const u8*identity=permanent?(u8*)permanent:p->username;size_t identity_length=permanent?strlen(permanent):p->username_length;
         s->sim_identity=os_memdup(identity,identity_length);s->sim_identity_length=identity_length;free(permanent);if(!s->sim_identity)return 2;
         s->config.identity=s->sim_identity;s->config.identity_len=s->sim_identity_length;
         char*outer=extra_outer_identity(p);const u8*wire_identity=outer?(u8*)outer:p->username;size_t wire_length=outer?strlen(outer):p->username_length;
@@ -210,19 +265,7 @@ static int pwd_start(struct aq_eap_peer *s){
             if(!s->sm.scard_ctx)return 8;
             // A NULL PIN only queries the selected card's cached PIN-required
             // state; it does not send a VERIFY command or consume an attempt.
-            if(scard_set_pin(s->sm.scard_ctx,NULL)){
-                if(!s->pin && p->password && p->password_length){
-                    if(p->password_length<4 || p->password_length>8)return 17;
-                    s->pin=malloc((size_t)p->password_length+1);if(!s->pin)return 2;
-                    memcpy(s->pin,p->password,p->password_length);s->pin[p->password_length]=0;
-                    if(strlen(s->pin)!=p->password_length)return 17;
-                }
-                if(!s->pin){s->pin_required=1;return 3;}
-                size_t pin_length=strlen(s->pin);if(pin_length<4 || pin_length>8)return 17;
-                for(size_t i=0;i<pin_length;i++)if(s->pin[i]<'0' || s->pin[i]>'9')return 17;
-                // Never consume a final PIN attempt on an automatic reconnect.
-                if(scard_get_pin_retry_counter(s->sm.scard_ctx)<=1 || scard_set_pin(s->sm.scard_ctx,s->pin))return 17;
-            }
+            if(scard_set_pin(s->sm.scard_ctx,NULL)){int status=extra_unlock(s);if(status)return status;}
             if(s->type!=18 && !scard_supports_umts(s->sm.scard_ctx))return 17;
         }else{
             size_t n=strlen(s->milenage);if(n!=(s->type==18?65:78))return 17;
@@ -248,7 +291,7 @@ static void pwd_reset(struct aq_eap_peer *s){
 // or server that starts over does not say so, and the upstream methods ignore or reject
 // an opening message that arrives late. The SIM methods accept one at any time.
 static int pwd_restarts(const struct aq_eap_peer *s,const unsigned char *message,size_t length){
-    const unsigned char *last=s->request;if(!last || s->request_size<6 || length<6)return 0;
+    const unsigned char *last=s->request;if(!last || (s->request_size<6 && s->type!=49) || length<6)return 0;
     if(s->request_size==length && !memcmp(last,message,length))return 0;
     switch(s->type){
         case 46:case 51:case 53:return message[5]==1;                 // PAX_STD-1, GPSK-1, EKE-ID
@@ -263,13 +306,25 @@ static int pwd_restarts(const struct aq_eap_peer *s,const unsigned char *message
     }
     return 0;
 }
+// Whether a message repeats a step that has been answered. Upstream PWD and EKE give up
+// the login when one arrives, where the other methods ignore it.
+static int pwd_repeats(const struct aq_eap_peer *s,const unsigned char *message,size_t length){
+    const unsigned char *last=s->request;if(!last || s->request_size<6 || length<6)return 0;
+    if(s->type==53)return message[5]<=last[5];
+    // The fragments of one PWD message, and their acknowledgements, share its step.
+    return s->type==52 && (message[5]&0x3f)<=(last[5]&0x3f) && !(last[5]&0x40) &&
+        !(s->response && s->response_size>=6 && (s->response[5]&0x40));
+}
 static int32_t extra_init(AQEAPPlugin *p,unsigned type,CFArrayRef *required,int32_t *error){
     if(required)*required=NULL;if(error)*error=0;
     pthread_once(&pwd_once,pwd_register);if(!p || type>=256 || !extra_methods[type])return 8;
     struct aq_eap_peer *s=calloc(1,sizeof *s);if(!s)return 2;
     s->plugin=p;s->type=type;s->method=extra_methods[type];p->private_data=s;int status=pwd_start(s);
+    // The client forgets a wrong PIN or key only when a running method reports it, so
+    // start and let pwd_process do that.
+    if(s->input_rejected)return 0;
     if(status==3 && required)*required=pwd_required(p);
-    if(status && status!=3){extra_sim_clear(s);free(s->options);OPENSSL_cleanse(s,sizeof *s);free(s);p->private_data=NULL;}
+    if(status){extra_sim_clear(s);free(s->options);OPENSSL_cleanse(s,sizeof *s);free(s);p->private_data=NULL;}
     return status;
 }
 static void pwd_free(AQEAPPlugin *p){
@@ -283,20 +338,26 @@ static uint32_t pwd_process(AQEAPPlugin *p,const AQEAPPacket *input,AQEAPPacket 
     *output=NULL;*status=0;*error=0;
     struct aq_eap_peer *s=p?p->private_data:NULL;
     if(!s || !input){*status=17;return 2;}
+    if(s->input_rejected){*status=1;return 2;}   // The client frees the method after this.
     size_t length=aq_eap_packet_length(input);
-    if((s->confirmed || s->failed) && input->code==1 && length>=6 && ((const unsigned char*)input)[4]==s->type &&
+    if(((s->confirmed && extra_sim(s->type)) || s->failed) && input->code==1 && length>=6 && ((const unsigned char*)input)[4]==s->type &&
        (s->type!=52 || (((const unsigned char*)input)[5]&0x3f)==1) &&
        !(s->request && s->request_size==length && !memcmp(s->request,input,length)))pwd_reset(s);
     else if(input->code==1 && length>=6 && ((const unsigned char*)input)[4]==s->type && pwd_restarts(s,(const unsigned char*)input,length))pwd_reset(s);
-    if(s->failed){*status=1;return 2;}
+    // Status 1 makes the client discard the typed password and ask again. That cannot
+    // replace a shared secret, and for a SIM it is the PIN, which the card has accepted.
+    // Anything but a refusal is a protocol error.
+    int refused=extra_sim(s->type) || extra_property(p,"EAPSharedSecret")?4:1,failure=17;
+    AQEAPPacket *last=NULL;
+    if(s->failed){*status=s->failure;return 2;}
     if(length<4)goto failed;
-    if(input->code==4)goto failed;
+    if(input->code==4){failure=refused;goto failed;}
     if(input->code==3){
         if(length!=4 || !s->confirmed)goto failed;
         s->authenticated=1;return 1;
     }
     if(input->code==1 && length>=5 && ((const unsigned char*)input)[4]!=s->type)return 0;
-    if(input->code!=1 || length<6)goto failed;
+    if(input->code!=1 || length<(s->type==49?5u:6u))goto failed;
     if(!s->peer){*status=pwd_start(s);if(*status)return *status==3?0:2;}
     if(p->generation!=s->generation){
         size_t secret_length=0;if(!p->username || (!extra_sim(s->type) && !extra_password(p,&secret_length)))goto failed;
@@ -305,19 +366,32 @@ static uint32_t pwd_process(AQEAPPlugin *p,const AQEAPPacket *input,AQEAPPacket 
         if(changed){
             if(s->request_size || s->confirmed)goto failed;
             s->method->deinit((struct eap_sm*)s,s->peer);s->peer=NULL;
-            *status=pwd_start(s);if(*status)goto failed;
+            *status=pwd_start(s);if(*status)return *status==3?0:2;
         }else s->generation=p->generation;
     }
     if(s->request_size==length && s->request && !memcmp(s->request,input,length)){
         if(s->response_size){*output=malloc(s->response_size);if(!*output)goto failed;memcpy(*output,s->response,s->response_size);}
         return 0;
     }
-    if(s->confirmed)goto failed;
+    // Neither a retransmission nor a new login, so it does not belong here.
+    if(s->confirmed || pwd_repeats(s,(const unsigned char*)input,length))return 0;
+    // IKEv2 acknowledges a fragment with a message that has no content. Upstream gives
+    // up the login when one arrives that does not follow a fragment.
+    if(length==5 && !(s->response && s->response_size>=6 && (s->response[5]&0x40)))return 0;
     struct wpabuf *request=wpabuf_alloc_copy(input,length);if(!request)goto failed;
     struct eap_method_ret ret;memset(&ret,0,sizeof ret);
     struct wpabuf *response=s->method->process((struct eap_sm*)s,s->peer,&ret,request);
     wpabuf_free(request);
-    if((ret.methodState==METHOD_DONE || (!response && !ret.ignore)) && ret.decision==DECISION_FAIL){wpabuf_clear_free(response);goto failed;}
+    // The method did not expect this message. It is not part of the login.
+    if(ret.ignore){wpabuf_clear_free(response);return 0;}
+    if((ret.methodState==METHOD_DONE || (!response && !ret.ignore)) && ret.decision==DECISION_FAIL){
+        // The opening message only offers parameters. No credential has been used yet.
+        if(s->request)failure=refused;
+        // Some methods tell the server why they give up, so that it does not wait.
+        size_t count=response?wpabuf_len(response):0;
+        if(count>=4 && count<=p->mtu && (last=malloc(count)))memcpy(last,wpabuf_head(response),count);
+        wpabuf_clear_free(response);goto failed;
+    }
     if(response){
         size_t count=wpabuf_len(response);
         if(count<4 || count>p->mtu || count>65535){wpabuf_clear_free(response);goto failed;}
@@ -338,8 +412,8 @@ static uint32_t pwd_process(AQEAPPlugin *p,const AQEAPPacket *input,AQEAPPacket 
     return 0;
 failed:
     tf_log("EAP method %u rejected packet: code=%u type=%u length=%zu generation=%u/%u confirmed=%d",s->type,input->code,length>=5?((const unsigned char*)input)[4]:0,length,p->generation,s->generation,s->confirmed);
-    free(*output);*output=NULL;s->failed=1;s->authenticated=s->confirmed=0;
-    OPENSSL_cleanse(s->keys,sizeof s->keys);OPENSSL_cleanse(s->emsk,sizeof s->emsk);*status=1;return 2;
+    free(*output);*output=last;s->failed=1;s->failure=failure;s->authenticated=s->confirmed=0;
+    OPENSSL_cleanse(s->keys,sizeof s->keys);OPENSSL_cleanse(s->emsk,sizeof s->emsk);*status=failure;return 2;
 }
 void *aq_eap_pwd_key(AQEAPPlugin *p,int *length,int server,int inner){
     struct aq_eap_peer *s=p?p->private_data:NULL;if(length)*length=0;

@@ -96,6 +96,7 @@ def run(client,host,port,config,expected=True,duplicates=False,prompt_password=N
             again=client.packet(request);assert again[1]==3 and not again[4],'pending prompt changed on retransmission'
             client.update_password(prompt_password);native=client.packet(request);prompt_password=None;prompted=True
         cs,status,error,eap,msk,flags=native;allflags|=flags
+        assert status!=3,('asked again after the answer' if prompted else 'asked for input',cs,status,error,step+1)
         if code==2:
             assert expected,'unexpected authentication success'
             assert cs==1 and status==0,('client did not accept',cs,status,error)
@@ -106,7 +107,7 @@ def run(client,host,port,config,expected=True,duplicates=False,prompt_password=N
             return {'pac_provisioned':True,'requires_reconnect':True,'rounds':step+1}
         if code==3 or cs==2:
             assert not expected,('authentication failed',code,cs,status,error,step+1)
-            return {'rejected':True,'rounds':step+1}
+            return {'rejected':True,'rounds':step+1,'status':status,'error':error,'last_reply':eap}
         assert code==11 and eap,('no response',code,cs,status,error,step+1)
         if duplicates and step%3==1:
             again=client.packet(request);assert again[3]==eap,'retransmission changed response'

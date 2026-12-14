@@ -64,7 +64,7 @@ static int eap_ttls_passwordless(AQEAPState *state){
     for(CFIndex i=0;i<CFArrayGetCount(types);i++){
         CFTypeRef item=CFArrayGetValueAtIndex(types,i);int type=0;
         if(CFGetTypeID(item)!=CFNumberGetTypeID() || !CFNumberGetValue(item,kCFNumberIntType,&type))return 0;
-        if(type!=13 && type!=18 && type!=23 && type!=50 && !(shared && ((type>=46 && type<=49) || type==51)))return 0;
+        if(type!=13 && type!=18 && type!=23 && type!=50 && !(shared && type>=46 && type<=53))return 0;
     }
     return 1;
 }
@@ -95,7 +95,7 @@ static int eap_ttls_inner(AQEAPState *state,Shadow *s,const AQEAPPacket *packet,
             count=0;
             for(CFIndex i=0;i<CFArrayGetCount(configured)&&count<12;i++){
                 CFTypeRef item=CFArrayGetValueAtIndex(configured,i);int v=0;
-                if(CFGetTypeID(item)==CFNumberGetTypeID() && CFNumberGetValue(item,kCFNumberIntType,&v) && (v==26||v==6||v==4||v==17||v==13||eap_extra_owned((unsigned)v)))allowed[count++]=(unsigned char)v;
+                if(CFGetTypeID(item)==CFNumberGetTypeID() && CFNumberGetValue(item,kCFNumberIntType,&v) && (v==26||v==6||v==4||v==17||(v==13&&eap_has_certificate(state->plugin))||eap_extra_owned((unsigned)v)))allowed[count++]=(unsigned char)v;
             }
         }
         int accepted=0;for(size_t i=0;i<count;i++)if(type==allowed[i])accepted=1;

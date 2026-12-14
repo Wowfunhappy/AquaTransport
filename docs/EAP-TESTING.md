@@ -101,8 +101,8 @@ in `InnerAcceptEAPTypes`, TEAP servers that ask for an identity type the profile
 FAST servers that skip the inner method, dates past January 2038, certificate status
 that is missing, stale or revoked, periodic re-authentication, servers that restart
 authentication at any point, servers that repeat the message length on every fragment,
-notifications inside TTLS, FAST cipher suites, AKA inside tunnels, and reconnecting under
-the 192-bit policy.
+notifications inside TTLS, FAST cipher suites, AKA inside tunnels, reconnecting under the
+192-bit policy, and how each method reports a wrong password.
 Run it for both architectures:
 
 ```sh
@@ -118,6 +118,11 @@ and read these switches from the server's environment:
 | `AQ_FAST_CIPHERS` | FAST uses `openssl_ciphers` instead of its built-in list. |
 | `AQ_NOTIFY=N` | TTLS sends a Notification before the Nth inner request. |
 | `AQ_SKIP_ID` | AKA starts with a challenge, without asking for the identity. |
+| `AQ_FAIL_RESUMED` | PEAP resumes a session and then refuses the login. |
+| `AQ_TEAP_SKIP_RESUMED` | TEAP binds a resumed session without an inner method. With the value 2 it asks for the identity first. |
+| `AQ_TEAP_EARLY` | TEAP ends the second stage early, with the keys of the first. |
+| `AQ_TEAP_TWICE` | TEAP runs both methods of a user for one identity. With the value 2 the second starts in the message that binds the first, and its answer must name the identity type. |
+| `AQ_TEAP_BIND_FIRST` | TEAP binds the tunnel alone, then runs the inner method. |
 
 ## Extended methods and TEAP
 

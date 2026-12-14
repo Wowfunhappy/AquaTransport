@@ -26,28 +26,28 @@ sources=(eap_peer/eap_sim.c eap_peer/eap_aka.c eap_common/eap_sim_common.c
  common/dragonfly.c crypto/crypto_openssl.c crypto/sha256-prf.c crypto/sha256-kdf.c
  crypto/ms_funcs.c crypto/md4-internal.c utils/os_unix.c utils/common.c
  utils/wpabuf.c utils/base64.c utils/wpa_debug.c)
+# Every object is built each time. The sources share headers with the rest of the engine,
+# and an object that kept an older structure layout would corrupt it.
 objects=()
 for relative in "${sources[@]}" "$DIR/src/mac/aquatransport_eap_methods.c"; do
     source="$source_root/src/$relative"
     [[ "$relative" != /* ]] || source="$relative"
     object="$output/$(basename "${source%.c}").o"
-    if [ ! -f "$object" ] || [ "$source" -nt "$object" ] || [ "$0" -nt "$object" ] || [ "$DIR/src/mac/aquatransport_eap_sim_state.inc" -nt "$object" ] || [ "$DIR/src/mac/aquatransport_pcsc.h" -nt "$object" ] || [ "$DIR/src/mac/aquatransport_eap_debug.h" -nt "$object" ] || [ "$source_root/.aquatransport-source" -nt "$object" ]; then
-        extra=(-DAQ_HOSTAP_BUILD=1)
-        [ "$relative" != eap_peer/eap_aka.c ] || extra+=(-Dmilenage_check=aq_eap_milenage_check)
-        [ "$relative" != utils/pcsc_funcs.c ] || extra+=(-include "$DIR/src/mac/aquatransport_pcsc.h")
-        case "$relative" in
-          eap_peer/eap_eke.c|eap_peer/eap_ikev2.c|eap_peer/ikev2.c|eap_common/eap_eke_common.c|eap_common/ikev2_common.c|crypto/crypto_openssl.c)
-            extra+=(-include "$DIR/src/mac/aquatransport_eap_debug.h");;
-        esac
-        # EAP-pwd's optional NT hash preparation uses the internal MD4 primitive;
-        # loading an OpenSSL legacy provider into host applications is unnecessary.
-        [ "$relative" != crypto/crypto_openssl.c ] || extra+=(-Dmd4_vector=aq_unused_openssl_md4_vector)
-        clang -arch "$architecture" -mmacosx-version-min="$minimum" -O2 -fPIC -fvisibility=hidden \
-          -Wno-deprecated-declarations -Wno-attributes -Wno-gcc-compat -DIEEE8021X_EAPOL -DPCSC_FUNCS -DCONFIG_SIM_SIMULATOR -DCONFIG_USIM_SIMULATOR -DEAP_AKA_PRIME -DCONFIG_ECC -DCONFIG_EAP_PWD -DCONFIG_SHA256 -DCONFIG_SHA512 -DEAP_GPSK_SHA256 -DALL_DH_GROUPS -DCONFIG_NO_RANDOM_POOL \
-          -DCONFIG_NO_STDOUT_DEBUG -DCONFIG_NO_WPA_MSG -DCONFIG_NO_RC4 \
-          -I"$source_root/src" -I"$source_root/src/utils" -I"$source_root/src/eap_peer" -I"$DIR/build/openssl/include" \
-          "${extra[@]}" -c "$source" -o "$object"
-    fi
+    extra=(-DAQ_HOSTAP_BUILD=1)
+    [ "$relative" != eap_peer/eap_aka.c ] || extra+=(-Dmilenage_check=aq_eap_milenage_check)
+    [ "$relative" != utils/pcsc_funcs.c ] || extra+=(-include "$DIR/src/mac/aquatransport_pcsc.h")
+    case "$relative" in
+      eap_peer/eap_eke.c|eap_peer/eap_ikev2.c|eap_peer/ikev2.c|eap_common/eap_eke_common.c|eap_common/ikev2_common.c|crypto/crypto_openssl.c)
+        extra+=(-include "$DIR/src/mac/aquatransport_eap_debug.h");;
+    esac
+    # EAP-pwd's optional NT hash preparation uses the internal MD4 primitive;
+    # loading an OpenSSL legacy provider into host applications is unnecessary.
+    [ "$relative" != crypto/crypto_openssl.c ] || extra+=(-Dmd4_vector=aq_unused_openssl_md4_vector)
+    clang -arch "$architecture" -mmacosx-version-min="$minimum" -O2 -fPIC -fvisibility=hidden \
+      -Wno-deprecated-declarations -Wno-attributes -Wno-gcc-compat -DIEEE8021X_EAPOL -DPCSC_FUNCS -DCONFIG_SIM_SIMULATOR -DCONFIG_USIM_SIMULATOR -DEAP_AKA_PRIME -DCONFIG_ECC -DCONFIG_EAP_PWD -DCONFIG_SHA256 -DCONFIG_SHA512 -DEAP_GPSK_SHA256 -DALL_DH_GROUPS -DCONFIG_NO_RANDOM_POOL \
+      -DCONFIG_NO_STDOUT_DEBUG -DCONFIG_NO_WPA_MSG -DCONFIG_NO_RC4 \
+      -I"$source_root/src" -I"$source_root/src/utils" -I"$source_root/src/eap_peer" -I"$DIR/build/openssl/include" \
+      "${extra[@]}" -c "$source" -o "$object"
     objects+=("$object")
 done
 libtool -static -o "$output/libaquatransport_eap.a" "${objects[@]}"

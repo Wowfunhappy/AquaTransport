@@ -109,6 +109,7 @@ typedef struct {
     int              fastCustomInner, fastCustomSchedule, fastSuppressPayload;
     unsigned char   *fastHeld;       // FAST message waiting for the native parser, see eap_fast_hold_binding
     size_t           fastHeldLength;
+    int              fastNoInner;     // the bound tunnel ran only the placeholder
     AQEAPStatus     *eapStatus;
     unsigned char    sessionKey[32];
     size_t           sessionKeyLen;
@@ -159,6 +160,9 @@ void       sh_release(Shadow *s);
 void       sh_free(SSLContextRef c);
 int        ossl_init(Shadow *s);
 void       sh_eap_session_commit(Shadow *s);
+void       sh_eap_session_forget(Shadow *s);
+// An OpenSSL error raised when the keychain does not sign with the key of an identity.
+#define TF_KEY_REFUSED 1
 int        sh_eap_collect(Shadow *s);
 int        sh_eap_read(Shadow *s, void *data, size_t length, int *error);
 void       sh_eap_plain_clear(Shadow *s);

@@ -107,8 +107,15 @@ static Shadow *eap_state_shadow(AQEAPState *);
 static void *eap_teap_introspect(const char *);
 static AQEAPPlugin *eap_method_source(AQEAPState *);
 static int eap_teap_append_control(AQEAPState *,Shadow *);
+static void eap_teap_hold_control(AQEAPState *,int);
+// Whether the client can answer EAP-TLS. The default settings list that type even when the
+// user has only a name and password, and the server may offer it before a password method.
+static int eap_has_certificate(const AQEAPPlugin *p){
+    return p->sec_identity || eap_property(p->properties,"TLSIdentityHandle");
+}
 static int eap_teap_queue_payload(AQEAPState *,const void *,size_t);
 static int eap_teap_update_source(AQEAPState *);
+static int eap_credentials_refused(AQEAPState *,Shadow *);
 static int32_t eap_init_hook(void *,AQEAPPlugin *,CFArrayRef *,int32_t *);
 static void eap_free_hook(void *,AQEAPPlugin *);
 static uint32_t eap_process_hook(void *,AQEAPPlugin *,const AQEAPPacket *,AQEAPPacket **,int32_t *,int32_t *);
@@ -194,6 +201,8 @@ static int eap_scope_value(SHA256_CTX *hash,CFTypeRef value,unsigned depth){
     unsigned char tag=3;eap_hash_field(hash,&tag,1);
     eap_hash_field(hash,CFDataGetBytePtr(encoded),(size_t)CFDataGetLength(encoded));CFRelease(encoded);return 1;
 }
+// Stands in for a password that the native TTLS plugin demands and nothing uses.
+static const uint8_t eap_stand_in_password[]="x";
 static int eap_scope_hash(AQEAPPlugin *p, unsigned method, unsigned char out[32]) {
     if ((!p->unique_id && p->unique_id_length) || (!p->username && p->username_length) ||
         (!p->password && p->password_length)) return 0;
@@ -204,7 +213,7 @@ static int eap_scope_hash(AQEAPPlugin *p, unsigned method, unsigned char out[32]
     eap_hash_field(&hash, &p->system_mode, sizeof p->system_mode);
     eap_hash_field(&hash, p->unique_id, p->unique_id_length);
     eap_hash_field(&hash, p->username, p->username_length);
-    eap_hash_field(&hash, p->password, p->password_length);
+    eap_hash_field(&hash, p->password, p->password==eap_stand_in_password ? 0 : p->password_length);
     if(p->sec_identity){
         SecCertificateRef certificate=NULL;
         if(SecIdentityCopyCertificate(p->sec_identity,&certificate)!=noErr || !certificate){OPENSSL_cleanse(&hash,sizeof hash);return 0;}
@@ -255,7 +264,7 @@ static void eap_attach_context(Shadow *s) {
         s->eapMaximum=TLS1_2_VERSION;
     s->eapSecurity192=eap_boolean_true(eap_property(p->properties,"TLSRequire192BitSecurity"));
     s->eapSuiteB128=eap_boolean_true(eap_property(p->properties,"TLSRequireSuiteB128BitSecurity"));
-    if((s->eapSecurity192 || s->eapSuiteB128) && s->eapMinimum<TLS1_2_VERSION)s->eapMinimum=TLS1_2_VERSION;
+    if((s->eapSecurity192 || s->eapSuiteB128) && s->eapMinimum>0 && s->eapMinimum<TLS1_2_VERSION)s->eapMinimum=TLS1_2_VERSION;
     s->eapConfigurationInvalid=((s->eapSecurity192 || s->eapSuiteB128) && s->eapMethod!=13) || s->eapMinimum<0 || s->eapMaximum<0 || s->eapMinimum>s->eapMaximum;
     state->context = s->ctx;
     state->keys_ready = state->authenticated = 0;
@@ -339,7 +348,7 @@ static OSStatus eap_trust_evaluate(SecTrustRef trust,SecTrustResultType *result)
     if(status || !result || tf_reentrant() || (*result!=kSecTrustResultUnspecified && *result!=kSecTrustResultProceed))return status;
     pthread_once(&eap_frame_once,eap_frame_init);AQEAPFrame*frame=pthread_getspecific(eap_frame_key);
     Shadow*s=frame?eap_state_shadow(frame->state):NULL;
-    if(s && (s->eapSecurity192 || s->eapSuiteB128)){
+    if(s && !s->clientBypass && (s->eapSecurity192 || s->eapSuiteB128)){
         CFArrayRef chain=NULL;SecTrustResultType native_result;CSSM_TP_APPLE_EVIDENCE_INFO*evidence=NULL;
         int valid=SecTrustGetResult(trust,&native_result,&chain,&evidence)==noErr && chain && CFArrayGetCount(chain)>0 && CFArrayGetCount(chain)<=32,type=0;
         if(valid && s->eapSuiteB128)valid=ossl_eap_suiteb_trust_policy(chain);
@@ -375,8 +384,9 @@ static int32_t eap_init_hook(void *module, AQEAPPlugin *plugin, CFArrayRef *requ
     AQEAPFrame frame = {state,plugin,0}, *previous = eap_frame_enter(&frame);
     int32_t result = eap_init_original(module, plugin, required, error);
     pthread_setspecific(eap_frame_key, previous);
-    // Input-required is a live plugin that may be retried with supplied properties.
-    if (result != 0 && result != 3) { eap_state_release(state); return result; }
+    // The client keeps a method only once it has started. One that needs input starts
+    // again after the user has answered, without being freed.
+    if (result) { eap_state_release(state); return result; }
     pthread_mutex_lock(&eap_states_lock);
     state->next = eap_states; eap_states = state;
     pthread_mutex_unlock(&eap_states_lock);
@@ -402,8 +412,19 @@ static uint32_t eap_fast_replay(void *module,AQEAPPlugin *plugin,AQEAPState *sta
     sh_release(s);return result;
 }
 
-static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPPacket *input,
-                                AQEAPPacket **output, int32_t *status, int32_t *error) {
+static void eap_fail(AQEAPState *state,Shadow *s,int32_t *status,int32_t *error){
+    // The native plugin sees a failed inner method only as a failed read. Report
+    // wrong credentials as such, so that the client asks for others.
+    if(state->peap_custom && state->inner_status==1){*status=1;*error=state->inner_error;}
+    // Status 1 also discards what the user typed. Report an invalid configuration
+    // instead when that was not the problem, and a protocol error when nothing is known.
+    if(*status==1 && !eap_credentials_refused(state,s))*status=4;
+    if(!*status)*status=17;
+    state->failed=1;if(s)s->state=SH_STATE_FAILED;
+}
+
+static uint32_t eap_process_packet(void *module, AQEAPPlugin *plugin, const AQEAPPacket *input,
+                                  AQEAPPacket **output, int32_t *status, int32_t *error) {
     pthread_once(&eap_original_once, eap_resolve);
     if (!eap_process_original) return 2;
     AQEAPState *state = eap_state_get(plugin);
@@ -424,6 +445,13 @@ static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPP
         if(initialized){*output=NULL;*status=initialized;return initialized==3?0:2;}
         return eap_process_hook(module,plugin,input,output,status,error);
     }
+    unsigned char acknowledgement[6];
+    if(input && input->code==1 && size==10 && ((const unsigned char*)input)[4]==state->method && (((const unsigned char*)input)[5]&0xe0)==0x80 &&
+       !memcmp((const unsigned char*)input+6,"\0\0\0\0",4)){
+        // A length of zero means an acknowledgement, which normally has no length at all.
+        memcpy(acknowledgement,input,6);acknowledgement[2]=0;acknowledgement[3]=6;acknowledgement[5]&=0x7f;
+        input=(const AQEAPPacket*)acknowledgement;size=6;
+    }
     int invalid_frame=input && size<4;
     if(input && input->code==1 && size>=5 && ((const unsigned char*)input)[4]==state->method){
         const unsigned char *bytes=(const unsigned char*)input;
@@ -431,7 +459,10 @@ static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPP
         else if((bytes[5]&0x80) && !(bytes[5]&0x20)){
             if(size<10)invalid_frame=1;
             else{uint32_t declared;memcpy(&declared,bytes+6,4);declared=ntohl(declared);
-                if(!declared || declared>AQ_EAP_TUNNEL_LIMIT || size-10>declared)invalid_frame=1;}
+                // Old Cisco PEAP servers set the flag on a whole message without adding a
+                // length. The native plugin recognizes that by the impossible value.
+                int omitted=state->method==25 && !(bytes[5]&0x40) && declared>AQ_EAP_TUNNEL_LIMIT;
+                if(!omitted && (!declared || declared>AQ_EAP_TUNNEL_LIMIT || size-10>declared))invalid_frame=1;}
         }
     }
     if(invalid_frame){
@@ -471,16 +502,15 @@ static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPP
         int ok=state->peap_custom?eap_peap_inner_step(state,before,state->pending_inner,status,error):
             eap_ttls_inner(state,before,state->pending_inner,status,error);
         before->fastSuppressPayload=0;
-        if(ok && state->method==55 && *status!=3)ok=eap_teap_append_control(state,before);
+        if(ok && state->method==55 && *status!=3){eap_teap_hold_control(state,0);ok=eap_teap_append_control(state,before);}
         pthread_setspecific(eap_frame_key,previous);
         state->inner_status=*status;state->inner_error=*error;
-        if(!ok){state->failed=1;before->state=SH_STATE_FAILED;*output=NULL;sh_release(before);eap_state_release(state);return 2;}
+        if(!ok){*output=NULL;eap_fail(state,before,status,error);sh_release(before);eap_state_release(state);return 2;}
         if(io->write->length){
             state->cipher_output=io->write->data;state->cipher_size=io->write->length;state->cipher_offset=0;
             memset(io->write,0,sizeof *io->write);*output=eap_ttls_fragment(state,input->identifier);
         }else{
-            unsigned char *ack=calloc(1,6);*output=(AQEAPPacket*)ack;
-            if(ack){ack[0]=2;ack[1]=input->identifier;ack[3]=6;ack[4]=(uint8_t)state->method;if(state->method==25)ack[5]=(uint8_t)state->peap_version;}
+            *output=eap_transport_ack(state,input->identifier);
         }
         if(*status==3){free(*output);*output=NULL;free(state->response);state->response=NULL;state->response_size=0;memcpy(state->request_hash,hash,32);sh_release(before);eap_state_release(state);return 0;}
         if(*output){
@@ -551,6 +581,9 @@ static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPP
         *output=NULL;*status=17;*error=0;state->failed=1;if(before)before->state=SH_STATE_FAILED;sh_release(before);eap_state_release(state);return 2;
     }
     AQEAPPacket *synthetic=NULL;
+    // The user has answered the prompt of a native method. Ask again only if it does.
+    if(state->native_pending && input && input->code==1 && plugin->generation!=state->native_generation)
+        state->inner_status=state->inner_error=0;
     int native_retry=before && before->state==SH_STATE_CONNECTED && state->native_pending &&
         input && input->code==1 && size>=6 && plugin->generation!=state->native_generation &&
         !CRYPTO_memcmp(hash,state->request_hash,32);
@@ -578,7 +611,6 @@ static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPP
         *output=NULL;*status=17;*error=0;state->failed=1;before->state=SH_STATE_FAILED;
         sh_release(before);eap_state_release(state);return 2;
     }
-    sh_release(before);
     AQEAPFrame frame = {state,plugin,0}, *previous = eap_frame_enter(&frame);
     uint32_t result;
     if(resumed_success){result=1;*output=NULL;*status=0;*error=0;}
@@ -587,7 +619,7 @@ static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPP
         // not ask for a password that nothing uses. Inner methods run after this call and
         // never see the stand-in, which a SIM method would take for a PIN.
         int stand_in=eap_ttls_passwordless(state);
-        if(stand_in){plugin->password=(const uint8_t*)"x";plugin->password_length=1;}
+        if(stand_in){plugin->password=eap_stand_in_password;plugin->password_length=1;}
         result=eap_process_original(module, plugin, synthetic?synthetic:input, output, status, error);
         if(stand_in){plugin->password=NULL;plugin->password_length=0;}
         result=eap_fast_replay(module,plugin,state,input,result,output,status,error);
@@ -617,7 +649,7 @@ static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPP
     }
     if (state->ttls_eap && result != 2 && input && input->code == 1 && s && s->state == SH_STATE_CONNECTED) {
         AQEAPFrame inner_frame={state,plugin,0},*inner_previous=eap_frame_enter(&inner_frame);
-        if (!eap_ttls_process(state,s,input,output,status,error)) result=2;
+        if (!eap_ttls_process(state,s,input,output,status,error)) {result=2;state->inner_status=*status;}
         pthread_setspecific(eap_frame_key,inner_previous);
     }
     if (s && s->ssl && state->method == 13 && SSL_version(s->ssl) == TLS1_3_VERSION) {
@@ -666,13 +698,30 @@ static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPP
         sh_eap_session_commit(s);
         }
     } else if (result == 2) {
-        state->failed=1;if(s)s->state=SH_STATE_FAILED;
+        // The native plugin closes a connection that failed, which leaves only `before`.
+        eap_fail(state,s?s:before,status,error);
         state->keys_ready = state->authenticated = 0;
         OPENSSL_cleanse(state->keys, sizeof state->keys);
         if (s && s->pendingSession) { SSL_SESSION_free(s->pendingSession); s->pendingSession=NULL; }
     }
-    sh_release(s); eap_state_release(state);
+    sh_release(s); sh_release(before); eap_state_release(state);
     return result;
+}
+
+static uint32_t eap_process_hook(void *module, AQEAPPlugin *plugin, const AQEAPPacket *input,
+                                AQEAPPacket **output, int32_t *status, int32_t *error) {
+    // The native plugin closes a connection that failed. Keep its record until then.
+    AQEAPState *earlier=eap_state_get(plugin);Shadow *before=eap_state_shadow(earlier);eap_state_release(earlier);
+    uint32_t result=eap_process_packet(module,plugin,input,output,status,error);
+    if(result==2 || (input && input->code==4)){
+        // A server can resume a TLS session and still refuse the login. Forget the
+        // session, so that the next attempt logs in from the start. The native PEAP
+        // plugin does not report every EAP-Failure as one.
+        AQEAPState *state=eap_state_get(plugin);Shadow *s=eap_state_shadow(state);
+        if(s || before)sh_eap_session_forget(s?s:before);
+        sh_release(s);eap_state_release(state);
+    }
+    sh_release(before);return result;
 }
 
 static void eap_free_hook(void *module, AQEAPPlugin *plugin) {
@@ -1033,7 +1082,7 @@ static int eap_peap_inner_read(Shadow*s,void *data,size_t *length,size_t capacit
     // requests TLS inside a password-only PEAP profile.
     unsigned requested=state->peap_version==0?bytes[0]:n>=5?bytes[4]:0;
     if(requested!=13 && !eap_extra_owned(requested))return 1;
-    if(!eap_inner_allowed(state,requested))return 1;
+    if(!eap_inner_allowed(state,requested) || (requested==13 && !eap_has_certificate(state->plugin)))return 1;
     if(state->peap_version==0){
         if(n>65531)return 0;packet=malloc(n+4);if(!packet)return 0;
         packet->code=1;packet->identifier=state->current_identifier;packet->length[0]=(uint8_t)((n+4)>>8);packet->length[1]=(uint8_t)(n+4);
@@ -1062,11 +1111,17 @@ static int eap_fast_inner_read(Shadow*s,void *data,size_t *length){
         size_t size=((size_t)p[offset+2]<<8)|p[offset+3];if(size>*length-offset-4)return 0;
         if(type==9 && size>=5 && p[offset+4]==1){
             unsigned method=p[offset+8];
+            if(!s->fastHeld)s->fastNoInner=0;
+            // The native parser accepts EAP-TLS and then fails for want of a certificate. It
+            // declines a type that it does not know, and asks for a password method.
+            if(s->eapMethod==43 && method==13 && !eap_has_certificate(state->plugin))p[offset+8]=255;
             if(!eap_extra_owned(method)){s->fastCustomInner=0;offset+=4+size;continue;}
             if(!eap_inner_allowed(state,method))return 1;
             AQEAPPacket*packet=(AQEAPPacket*)(p+offset+4);if(aq_eap_packet_length(packet)!=size)return 0;
             s->fastCustomInner=s->fastCustomSchedule=1;
             if(!eap_peap_inner_step(state,s,packet,&state->inner_status,&state->inner_error))return 0;
+            // What is sent while the user is being asked gets discarded.
+            if(state->inner_status==3)eap_teap_hold_control(state,1);
             uint8_t identifier=packet->identifier;
             memmove(p+offset+9,p+offset+4+size,*length-offset-4-size);
             p[offset+2]=0;p[offset+3]=5;p[offset+4]=1;p[offset+5]=identifier;p[offset+6]=0;p[offset+7]=5;p[offset+8]=6;

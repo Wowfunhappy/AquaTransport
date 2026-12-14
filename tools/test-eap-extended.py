@@ -100,7 +100,7 @@ def main():
             premature(client,host,port,config);print('PASS',args.arch,'no success after outer TLS alone',method,flush=True);count+=1
         for method in [13,21,25,43,55]:
             client.config(dict(base,Method=method,UserName='aq-test'))
-            result=client.packet(bytes([1,1,0,10,method,0x80,0x7f,0xff,0xff,0xff]))
+            result=client.packet(bytes([1,1,0,10,method,0xc0,0x7f,0xff,0xff,0xff]))
             assert result[0]==2 and not result[4];print('PASS',args.arch,'oversized TLS flight rejected',method,flush=True);count+=1
         print('TOTAL',args.arch,count,'checks passed',flush=True)
     finally:client.close()

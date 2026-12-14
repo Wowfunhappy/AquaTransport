@@ -42,6 +42,8 @@ static void teap_clear_string(char **value){if(*value){OPENSSL_cleanse(*value,st
 static CFTypeRef teap_security_constant(const char*name){
     CFTypeRef*value=fishhook_resolve(tf_security_providers,name);return value?*value:NULL;
 }
+// Fails only for a malformed fingerprint. A certificate that cannot be found, such as one
+// in a user's keychain at the login window, leaves its role without one.
 static int teap_find_identity(CFTypeRef fingerprint,SecIdentityRef*identity){
     *identity=NULL;if(!fingerprint)return 1;
     if(CFGetTypeID(fingerprint)!=CFDataGetTypeID() || CFDataGetLength(fingerprint)!=32)return 0;
@@ -53,7 +55,7 @@ static int teap_find_identity(CFTypeRef fingerprint,SecIdentityRef*identity){
         fishhook_resolve(tf_corefoundation_providers,"kCFTypeDictionaryKeyCallBacks"),
         fishhook_resolve(tf_corefoundation_providers,"kCFTypeDictionaryValueCallBacks"));
     if(!query)return 0;CFTypeRef matches=NULL;OSStatus result=SecItemCopyMatching(query,&matches);CFRelease(query);
-    if(result!=noErr || !matches)return 0;
+    if(result!=noErr || !matches)return 1;
     CFIndex count=CFGetTypeID(matches)==CFArrayGetTypeID()?CFArrayGetCount(matches):1;
     for(CFIndex i=0;i<count;i++){
         CFTypeRef item=CFGetTypeID(matches)==CFArrayGetTypeID()?CFArrayGetValueAtIndex(matches,i):matches;
@@ -64,20 +66,54 @@ static int teap_find_identity(CFTypeRef fingerprint,SecIdentityRef*identity){
         int equal=!CRYPTO_memcmp(digest,CFDataGetBytePtr(fingerprint),32);OPENSSL_cleanse(digest,sizeof digest);
         if(equal){*identity=(SecIdentityRef)CFRetain(item);break;}
     }
-    CFRelease(matches);return *identity!=NULL;
+    CFRelease(matches);return 1;
 }
 static void teap_optional_property(CFMutableDictionaryRef properties,const char*name,CFTypeRef value){
     if(value){eap_set_property(properties,name,value);return;}
     CFStringRef key=CFStringCreateWithCString(NULL,name,kCFStringEncodingUTF8);if(key){CFDictionaryRemoveValue(properties,key);CFRelease(key);}
 }
-static int teap_has_identity(const AQTEAP*m,unsigned role){
-    return role==m->primary_role || (role==2?m->machine_user:m->user_name)!=NULL;
+// The certificate supplied for other uses, which a role may use unless it names its own.
+static int teap_uses_supplied(const AQTEAP*m,const AQEAPPlugin*p,unsigned role){
+    return role==m->certificate_role && !eap_property(p->properties,role==1?"TEAPUserCertificateSHA256":"TEAPMachineCertificateSHA256");
+}
+// Whether an inner method is configured and a role has the credential for it. Only the
+// primary role can prompt, so another one needs a secret of its own. The SIM settings
+// name one subscriber, who is the primary role.
+static int teap_role_allows(const AQTEAP*m,const AQEAPPlugin*p,unsigned role,unsigned method){
+    int listed=0;CFArrayRef types=eap_property(m->properties,"AcceptEAPTypes");
+    for(CFIndex i=0;types && i<CFArrayGetCount(types);i++){
+        CFTypeRef item=CFArrayGetValueAtIndex(types,i);int type=0;
+        if(CFNumberGetValue(item,kCFNumberIntType,&type) && type==(int)method)listed=1;
+    }
+    if(!listed)return 0;
+    if(method==13)return (role==1?m->user_identity:m->machine_identity) ||
+        (teap_uses_supplied(m,p,role) && (p->sec_identity || eap_property(p->properties,"TLSIdentityHandle")));
+    if(role==m->primary_role)return 1;
+    if(method==18 || method==23 || method==50)return 0;
+    if(role==2?m->machine_password:m->user_password)return 1;
+    return method>=46 && method<=53 && eap_property(p->properties,role==2?"TEAPMachineSharedSecret":"TEAPUserSharedSecret");
+}
+static int teap_allowed(const AQTEAP*m,const AQEAPPlugin*p,unsigned method){
+    return method==1 || method==2 || teap_role_allows(m,p,m->role,method);
+}
+// Whether the profile can authenticate a role: with an inner method, or with the password
+// that a server may request without one.
+static int teap_has_identity(const AQTEAP*m,const AQEAPPlugin*p,unsigned role){
+    if(role==m->primary_role || !(role==2?m->machine_user:m->user_name))return role==m->primary_role;
+    for(unsigned method=3;method<256;method++)if(teap_role_allows(m,p,role,method))return 1;
+    CFTypeRef basic=eap_property(p->properties,"TEAPAllowBasicPassword");
+    return (role==2?m->machine_password:m->user_password) && (!basic || eap_boolean_true(basic));
+}
+// The certificate for the outer handshake, which belongs to one role.
+static SecIdentityRef teap_outer_identity(const AQTEAP*m,const AQEAPPlugin*p){
+    SecIdentityRef own=m->certificate_role==1?m->user_identity:m->machine_identity;
+    return own?own:teap_uses_supplied(m,p,m->certificate_role)?p->sec_identity:NULL;
 }
 static int teap_select_identity(AQTEAP*m,AQEAPPlugin*p){
     m->native.username=p->username;m->native.username_length=p->username_length;
     m->native.password=p->password;m->native.password_length=p->password_length;
     m->native.sec_identity=m->role==1?m->user_identity:m->machine_identity;
-    if(!m->native.sec_identity && m->role==m->certificate_role)m->native.sec_identity=p->sec_identity;
+    if(!m->native.sec_identity && teap_uses_supplied(m,p,m->role))m->native.sec_identity=p->sec_identity;
     if(m->role==2 && m->primary_role!=2){
         if(!m->machine_user)return 0;
         m->native.username=(const uint8_t*)m->machine_user;m->native.username_length=(uint32_t)strlen(m->machine_user);
@@ -131,6 +167,9 @@ static int teap_refresh(AQTEAP*m,AQEAPPlugin*p){
         }
         if(m->user_identity)CFRelease(m->user_identity);if(m->machine_identity)CFRelease(m->machine_identity);
         m->user_identity=user;m->machine_identity=machine;
+        // A role that names its certificate by fingerprint uses no other, and the native
+        // plugin would look this one up by itself.
+        if(!teap_uses_supplied(m,p,m->certificate_role))teap_optional_property(properties,"TLSIdentityHandle",NULL);
         m->native.properties=properties;m->native.generation++;m->root_generation=p->generation;
     }
     return teap_select_identity(m,p);
@@ -177,11 +216,20 @@ static int teap_mac(Shadow*s,AQTEAP*m,const unsigned char binding[80],const unsi
         (!m->peer_outer_length || HMAC_Update(ctx,m->peer_outer,m->peer_outer_length)) && HMAC_Final(ctx,digest,&length) && length>=20;
     if(ok)memcpy(out,digest,20);HMAC_CTX_free(ctx);OPENSSL_cleanse(copy,sizeof copy);OPENSSL_cleanse(digest,sizeof digest);return ok;
 }
+// Each stage is bound with the key of its own inner method.
+static void teap_next_stage(Shadow*s,AQTEAP*m){
+    m->phase++;s->fastInnerType=0;s->fastISKReady=0;s->innerMSKLength=s->innerEMSKLength=0;
+    OPENSSL_cleanse(s->fastISK,sizeof s->fastISK);OPENSSL_cleanse(s->fastIMSK,sizeof s->fastIMSK);
+    OPENSSL_cleanse(s->innerMSK,sizeof s->innerMSK);OPENSSL_cleanse(s->innerEMSK,sizeof s->innerEMSK);
+}
 static int teap_binding(Shadow*s,AQTEAP*m,const unsigned char*binding){
     unsigned flags=binding[7]>>4;
     if(!m->binding_count){s->fastSeedReady=0;if(!eap_fast13_seed(s))return 0;}
-    if(!m->phase_started && !s->fastISKReady &&
-       ((s->eapClientCertificateSent && eap_boolean_true(eap_property(m->properties,"TEAPAllowOuterCertificateOnly"))) ||
+    // Without an inner method its key is zero. A resumed session stands for an earlier
+    // login that completed; otherwise the profile must allow this.
+    // A request for the identity alone does not start one.
+    if(!m->binding_count && !s->fastInnerType && !s->fastISKReady &&
+       (SSL_session_reused(s->ssl) || (s->eapClientCertificateSent && eap_boolean_true(eap_property(m->properties,"TEAPAllowOuterCertificateOnly"))) ||
         eap_boolean_true(eap_property(m->properties,"TEAPAllowUnauthenticatedClient")))){
         memset(s->fastISK,0,32);s->innerMSKLength=s->innerEMSKLength=0;s->fastISKReady=1;
         m->outer_only=1;m->phase_started=1;m->phase=1;
@@ -197,6 +245,8 @@ static int teap_binding(Shadow*s,AQTEAP*m,const unsigned char*binding){
     if(flags==1 && !emsk_valid)goto done;
     int require_emsk=eap_boolean_true(eap_property(m->properties,"TEAPRequireEMSK"));
     int prefer_emsk=eap_boolean_true(eap_property(m->properties,"TEAPUseEMSK"));
+    // A session resumed without an inner method has no EMSK. The login that created it did.
+    if(m->outer_only && SSL_session_reused(s->ssl))require_emsk=0;
     if((require_emsk && !emsk_valid) || (prefer_emsk && s->innerEMSKLength && (flags&1) && !emsk_valid))goto done;
     // RFC 9930 documents deployed servers with incompatible EMSK chaining.
     // Prefer the authenticated MSK path unless EMSK is required or requested.
@@ -217,16 +267,25 @@ static int teap_binding(Shadow*s,AQTEAP*m,const unsigned char*binding){
 done:
     OPENSSL_cleanse(msk,sizeof msk);OPENSSL_cleanse(emsk,sizeof emsk);OPENSSL_cleanse(mac,sizeof mac);return ok;
 }
-static int teap_allowed(AQTEAP*m,unsigned method){
-    if(method==1 || method==2)return 1;
-    if(method==13 && !m->native.sec_identity &&
-       (m->role!=m->certificate_role || !eap_property(m->properties,"TLSIdentityHandle")))return 0;
-    CFArrayRef types=eap_property(m->properties,"AcceptEAPTypes");
-    for(CFIndex i=0;types && i<CFArrayGetCount(types);i++){
-        CFTypeRef item=CFArrayGetValueAtIndex(types,i);int type=0;
-        if(CFNumberGetValue(item,kCFNumberIntType,&type) && type==(int)method)return 1;
-    }
-    return 0;
+// Whether a refused login can be blamed on what the user typed or chose. The client then
+// discards it and asks again. It must not when the server refused something else, or when
+// the profile supplies the credential and an answer would go unused.
+static int eap_credentials_refused(AQEAPState*state,Shadow*s){
+    AQTEAP*m=state->teap;int resumed=s && s->ssl && SSL_session_reused(s->ssl);
+    if(state->method==13)return !resumed;
+    // A bound TEAP stage was accepted, and only the primary role takes typed credentials.
+    if(m && (m->role!=m->primary_role || (m->phase && m->binding_phase==m->phase)))return 0;
+    // The inner method of the current stage, or 0 if none has started.
+    unsigned type=!s || s->fastNoInner?0:state->method==43 || state->method==55?s->fastInnerType:
+        state->peap_custom || state->ttls_eap?state->inner_type:state->method==25?s->peapInnerType:0;
+    // A method that fails by itself knows what was wrong, such as a PIN.
+    if(state->inner_status==1)return 1;
+    // Without one, a resumed session or an earlier stage was refused. Otherwise it was the
+    // user name, or the password that TTLS sends without an EAP method.
+    if(!type)return !resumed && !(m && m->binding_count);
+    if(type==18 || type==23 || type==50)return 0;
+    if(type==13 && m && !teap_uses_supplied(m,state->plugin,m->role))return 0;
+    return !(type>=46 && type<=53 && eap_property(eap_method_source(state)->properties,"EAPSharedSecret"));
 }
 static int eap_teap_read(Shadow*s,void*bytes,size_t*length,size_t capacity){
     if(s->eapMethod!=55)return 1;
@@ -253,7 +312,7 @@ static int eap_teap_read(Shadow*s,void*bytes,size_t*length,size_t capacity){
             unsigned role=teap_u16(p+offset+4);
             // Without the requested identity, answer with the type in use and let
             // the server decide whether to accept it.
-            if(role!=m->role && teap_has_identity(m,role)){if(m->phase_started && m->binding_phase!=m->phase && m->completed_phase!=m->phase)goto done;m->role=role;m->native.generation++;}
+            if(role!=m->role && teap_has_identity(m,state->plugin,role)){if(m->phase_started && m->binding_phase!=m->phase && m->completed_phase!=m->phase)goto done;m->role=role;m->native.generation++;}
             if(!teap_select_identity(m,state->plugin))goto done;m->identity_reply=1;
         }
         offset+=4+size;
@@ -266,32 +325,37 @@ static int eap_teap_read(Shadow*s,void*bytes,size_t*length,size_t capacity){
             // Identity selection was performed before processing method TLVs.
         }else if(type==12){
             // Already verified; the response is emitted by the TEAP adapter.
+        }else if((type==10 || type==3) && size==2 && teap_u16(p+offset+4)==2){
+            // The server refuses the login. The native parser acknowledges that and
+            // reports it as wrong credentials, for which the client asks again.
+            m->result_received=m->result_sent=0;
+            if(!eap_ttls_append(&out,&out_length,p+offset,4+size))goto done;
         }else if(type==10 || type==3){
             if(size!=2 || teap_u16(p+offset+4)!=1)goto done;
             if(type==3){m->result_received=1;control_result=1;}
             if(!eap_ttls_append(&control,&control_length,p+offset,4+size))goto done;
         }else if(type==13){
             CFTypeRef allow=eap_property(state->plugin->properties,"TEAPAllowBasicPassword");
-            if(allow && !eap_boolean_true(allow))goto done;
+            if((allow && !eap_boolean_true(allow)) || (m->role!=m->primary_role && !m->native.password))goto done;
             unsigned char request[]={0x80,9,0,5,1,state->current_identifier,0,5,6};
             if(!eap_ttls_append(&out,&out_length,request,sizeof request))goto done;
-            m->basic_pending=1;m->outer_only=0;m->result_received=m->result_sent=0;if(!m->phase_started)m->phase=1;else if(m->binding_phase==m->phase)m->phase++;m->phase_started=1;s->fastBindingUsed=0;
+            m->basic_pending=1;m->outer_only=0;m->result_received=m->result_sent=0;if(!m->phase_started)m->phase=1;else if(m->binding_phase==m->phase)teap_next_stage(s,m);m->phase_started=1;s->fastBindingUsed=0;
         }else if(type==11){
             if(raw_type&0x8000)goto done; // Ignore optional deprecated PACs; never install them.
         }else if(type==9 && size>=5 && p[offset+4]==1){
             unsigned method=p[offset+8];
             if(method!=2 && method!=3){
                 if(!m->phase_started){m->phase=1;m->result_received=m->result_sent=0;}
-                else if(m->binding_phase==m->phase){m->phase++;m->result_received=m->result_sent=0;}
+                else if(m->binding_phase==m->phase){teap_next_stage(s,m);m->result_received=m->result_sent=0;}
                 m->outer_only=0;m->phase_started=1;s->fastBindingUsed=m->completed_phase==m->phase;
             }
             if(method==1)m->identity_reply=1;
-            if(!teap_allowed(m,method)){
+            if(!teap_allowed(m,state->plugin,method)){
                 unsigned char nak[17]={0x80,9,0,0,2,p[offset+5],0,0,3};size_t count=0;
                 CFArrayRef allowed=eap_property(m->properties,"AcceptEAPTypes");
                 for(CFIndex i=0;allowed && i<CFArrayGetCount(allowed) && count<8;i++){
                     CFTypeRef value=CFArrayGetValueAtIndex(allowed,i);int v=0;
-                    if(CFNumberGetValue(value,kCFNumberIntType,&v) && teap_allowed(m,(unsigned)v))nak[9+count++]=(unsigned char)v;
+                    if(CFNumberGetValue(value,kCFNumberIntType,&v) && teap_allowed(m,state->plugin,(unsigned)v))nak[9+count++]=(unsigned char)v;
                 }
                 if(!count)nak[9+count++]=0;
                 teap_put16(nak+2,(unsigned)(5+count));teap_put16(nak+6,(unsigned)(5+count));
@@ -318,6 +382,8 @@ done:
     if(!ok && tf_debug())tf_log("TEAP rejected TLV type=%u phase=%u bound=%u complete=%u role=%u inner=%u ready=%d",inspected_type,m->phase,m->binding_phase,m->completed_phase,m->role,s->fastInnerType,s->fastISKReady);
     if(control){OPENSSL_cleanse(control,control_length);free(control);}if(out){OPENSSL_cleanse(out,out_length);free(out);}eap_state_release(state);return ok;
 }
+// Keeps the replies to a message queued until its inner method has its input.
+static void eap_teap_hold_control(AQEAPState*state,int hold){if(state->teap)state->teap->defer_write=hold;}
 static int eap_teap_write(Shadow*s,const void*bytes,size_t length,unsigned char**out,size_t*out_length){
     *out=NULL;*out_length=length;if(s->eapMethod!=55 || !length)return 0;
     AQEAPState*state=eap_state_get((AQEAPPlugin*)s->eapOwner);AQTEAP*m=state?state->teap:NULL;
@@ -368,12 +434,13 @@ static int eap_teap_queue_payload(AQEAPState*state,const void*bytes,size_t lengt
     return state->teap && eap_ttls_append(&state->teap->payload,&state->teap->payload_length,bytes,length);
 }
 static int eap_teap_append_control(AQEAPState*state,Shadow*s){
-    AQTEAP*m=state->teap;if(!m || (!m->control_length && !m->payload_length))return 1;
-    unsigned char*plain=NULL;size_t length=0;
-    if(!eap_ttls_append(&plain,&length,m->control,m->control_length) || !eap_ttls_append(&plain,&length,m->payload,m->payload_length)){if(plain){OPENSSL_cleanse(plain,length);free(plain);}return 0;}
+    AQTEAP*m=state->teap;if(!m || (!m->control_length && !m->payload_length && !m->identity_reply))return 1;
+    unsigned char*plain=NULL;size_t length=0;unsigned char identity[]={0x80,2,0,2,0,(unsigned char)m->role};
+    if(!eap_ttls_append(&plain,&length,m->control,m->control_length) || !eap_ttls_append(&plain,&length,m->payload,m->payload_length) ||
+        (m->identity_reply && !eap_ttls_append(&plain,&length,identity,sizeof identity))){if(plain){OPENSSL_cleanse(plain,length);free(plain);}return 0;}
     ERR_clear_error();sh_unblock_write(s);int count=SSL_write(s->ssl,plain,(int)length);
     OPENSSL_cleanse(plain,length);free(plain);if(count!=(int)length)return 0;
-    teap_control_committed(m,s);return 1;
+    m->identity_reply=0;teap_control_committed(m,s);return 1;
 }
 static int eap_teap_update_source(AQEAPState*state){return state->teap && teap_refresh(state->teap,state->plugin);}
 static uint32_t teap_type(void){return 55;}
@@ -402,12 +469,14 @@ static int32_t teap_init(AQEAPPlugin*p,CFArrayRef*required,int32_t*error){
     m->outer_certificate=eap_boolean_true(eap_property(p->properties,"TEAPOuterClientCertificate"));
     if(m->outer_certificate){
         if(p->mtu<74){free(m);return 17;}m->native.mtu=p->mtu-10;
-        unsigned char outer[]={0,2,0,2,0,(unsigned char)m->certificate_role};memcpy(m->peer_outer,outer,6);m->peer_outer_length=6;
     }
     if(!teap_refresh(m,p)){teap_destroy(m);return 17;}
+    // Log in without an outer certificate when the one that the profile names is missing.
+    int outer=m->outer_certificate && (teap_outer_identity(m,p) || teap_uses_supplied(m,p,m->certificate_role));
+    if(outer){unsigned char type[]={0,2,0,2,0,(unsigned char)m->certificate_role};memcpy(m->peer_outer,type,6);m->peer_outer_length=6;}
     CFMutableDictionaryRef initial=teap_properties(m->properties);if(!initial){teap_destroy(m);return 2;}
-    CFBooleanRef*required_cert=fishhook_resolve(tf_corefoundation_providers,m->outer_certificate?"kCFBooleanTrue":"kCFBooleanFalse");if(required_cert)eap_set_property(initial,"TLSCertificateIsRequired",*required_cert);
-    if(m->outer_certificate)m->native.sec_identity=p->sec_identity;
+    CFBooleanRef*required_cert=fishhook_resolve(tf_corefoundation_providers,outer?"kCFBooleanTrue":"kCFBooleanFalse");if(required_cert)eap_set_property(initial,"TLSCertificateIsRequired",*required_cert);
+    if(m->outer_certificate)m->native.sec_identity=teap_outer_identity(m,p);
     m->native.properties=initial;
     int32_t(*initialize)(AQEAPPlugin*,CFArrayRef*,int32_t*)=eap_introspect_original[43]("init");
     int32_t status=initialize(&m->native,required,error);m->native.properties=m->properties;CFRelease(initial);
@@ -430,7 +499,7 @@ static uint32_t teap_process(AQEAPPlugin*p,const AQEAPPacket*input,AQEAPPacket**
             if(m->control){OPENSSL_cleanse(m->control,m->control_length);free(m->control);m->control=NULL;m->control_length=0;}
             if(m->payload){OPENSSL_cleanse(m->payload,m->payload_length);free(m->payload);m->payload=NULL;m->payload_length=0;}
             m->control_binding=m->control_result=m->control_in_write=m->defer_write=0;
-            m->role=m->primary_role;if(!teap_select_identity(m,p)){*status=17;return 2;}if(m->outer_certificate)m->native.sec_identity=p->sec_identity;
+            m->role=m->primary_role;if(!teap_select_identity(m,p)){*status=17;return 2;}if(m->outer_certificate)m->native.sec_identity=teap_outer_identity(m,p);
             m->server_version=bytes[5]&7;if(!m->server_version || (bytes[5]&0xc0)){*status=17;return 2;}
             const unsigned char*aid=NULL;size_t aid_length=0;
             free(m->server_outer);m->server_outer=NULL;m->server_outer_length=0;
@@ -457,7 +526,7 @@ static uint32_t teap_process(AQEAPPlugin*p,const AQEAPPacket*input,AQEAPPacket**
     }
     uint32_t(*process)(AQEAPPlugin*,const AQEAPPacket*,AQEAPPacket**,int32_t*,int32_t*)=eap_introspect_original[43]("process");
     uint32_t result=process(&m->native,copy?(AQEAPPacket*)copy:input,output,status,error);free(copy);
-    if(result!=2 && *status!=3 && (m->control_length || m->payload_length)){
+    if(result!=2 && *status!=3 && !m->defer_write && (m->control_length || m->payload_length)){
         Shadow*s=eap_state_shadow(state);AQEAPMemory*io=s?(AQEAPMemory*)s->conn:NULL;
         if(!s || !io || !io->write || state->cipher_output || !eap_teap_append_control(state,s)){sh_release(s);*status=17;return 2;}
         state->cipher_output=io->write->data;state->cipher_size=io->write->length;state->cipher_offset=0;memset(io->write,0,sizeof *io->write);

@@ -115,8 +115,8 @@ static SSL_SESSION *sess_get(const unsigned char *key, size_t keyLen,int eap) {
     SSL_SESSION *r = NULL;
     pthread_mutex_lock(&gSessLock);
     for (int i = 0; i < MAXSESS; i++) {
-        if (gSess[i].sess && key_eq(&gSess[i], key, keyLen,eap) &&
-            SSL_SESSION_get_time(gSess[i].sess) + SSL_SESSION_get_timeout(gSess[i].sess) > time(NULL)) {
+        if (gSess[i].sess && key_eq(&gSess[i], key, keyLen,eap) && (!eap ||
+            SSL_SESSION_get_time(gSess[i].sess) + SSL_SESSION_get_timeout(gSess[i].sess) > time(NULL))) {
             gSess[i].lastUse = ++gSessClock;
             // A resumed EAP transport also ends without TLS close_notify.
             // Never lend out the cache's mutable session object itself.
@@ -170,6 +170,16 @@ static int new_session_cb(SSL *ssl, SSL_SESSION *sess) {
     if (tf_debug()) tf_log("session cached  host=%s", s->host);
     sess_put(s->peerID, s->peerIDLen, sess,0);
     return 1;
+}
+
+void sh_eap_session_forget(Shadow *s) {
+    if (!s->ssl || !s->sessionKeyLen || !SSL_session_reused(s->ssl)) return;
+    SSL_SESSION *drop = NULL;
+    pthread_mutex_lock(&gSessLock);
+    for (int i = 0; i < MAXSESS; i++)
+        if (gSess[i].sess && key_eq(&gSess[i], s->sessionKey, s->sessionKeyLen, 1)) { drop = gSess[i].sess; gSess[i].sess = NULL; break; }
+    pthread_mutex_unlock(&gSessLock);
+    if (drop) SSL_SESSION_free(drop);
 }
 
 void sh_eap_session_commit(Shadow *s) {
@@ -526,7 +536,7 @@ static int rsa_seckey_priv_enc(int flen, const unsigned char *from, unsigned cha
     } else {
         return -1;
     }
-    if (st != errSecSuccess) return -1;
+    if (st != errSecSuccess) { ERR_raise(ERR_LIB_USER, TF_KEY_REFUSED); return -1; }
     if (tlen == 0 || tlen > blk) return -1;
     // The result is m^d mod n, so it carries a leading zero byte about one time in 256, and a
     // CSP that hands back the minimal-length integer would return a short block. OpenSSL uses
@@ -547,7 +557,7 @@ static ECDSA_SIG *ec_seckey_sign_sig(const unsigned char *digest,int length,
     if(!key || !digest || length<=0 || length>64)return NULL;
     unsigned char encoded[256];size_t size=sizeof encoded;
     OSStatus status=SecKeyRawSign(key,kSecPaddingNone,digest,(size_t)length,encoded,&size);
-    if(status!=noErr || size>sizeof encoded){if(tf_debug())tf_log("EC keychain signature failed (%d)",(int)status);return NULL;}
+    if(status!=noErr || size>sizeof encoded){if(tf_debug())tf_log("EC keychain signature failed (%d)",(int)status);ERR_raise(ERR_LIB_USER,TF_KEY_REFUSED);return NULL;}
     const unsigned char *p=encoded;ECDSA_SIG *signature=d2i_ECDSA_SIG(NULL,&p,(long)size);
     if(signature && p!=encoded+size){ECDSA_SIG_free(signature);signature=NULL;}
     if(!signature){
@@ -591,7 +601,13 @@ void capture_identity(Shadow *s, CFArrayRef certRefs) {
     CFRelease(leaf);
     if (!x) { CFRelease(key); s->clientBypass = 1; return; }
     EVP_PKEY *pub = X509_get_pubkey(x);
-    int supported = pub && (EVP_PKEY_base_id(pub)==EVP_PKEY_RSA || EVP_PKEY_base_id(pub)==EVP_PKEY_EC);
+    int supported = pub && EVP_PKEY_base_id(pub)==EVP_PKEY_RSA;
+    if (pub && EVP_PKEY_base_id(pub)==EVP_PKEY_EC) {
+        EC_KEY *ec = EVP_PKEY_get1_EC_KEY(pub);
+        int curve = ec ? EC_GROUP_get_curve_name(EC_KEY_get0_group(ec)) : 0;
+        EC_KEY_free(ec);
+        supported = curve==NID_X9_62_prime256v1 || curve==NID_secp384r1 || curve==NID_secp521r1;
+    }
     if (pub) EVP_PKEY_free(pub);
     if (!supported) { X509_free(x); CFRelease(key); s->clientBypass = 1; return; }
     STACK_OF(X509) *chain = NULL;

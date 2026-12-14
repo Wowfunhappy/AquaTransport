@@ -76,6 +76,7 @@ static char *string_value(CFDictionaryRef p,CFStringRef key,const char *fallback
     CHECK(CFGetTypeID(s)==CFStringGetTypeID());CFIndex n=CFStringGetMaximumSizeForEncoding(CFStringGetLength(s),kCFStringEncodingUTF8)+1;
     char*b=malloc((size_t)n);CHECK(b && CFStringGetCString(s,b,n,kCFStringEncodingUTF8));return b;
 }
+extern CFTypeRef EAPSecIdentityHandleCreate(SecIdentityRef);
 int main(int argc,char **argv){
     CHECK(argc==6);atexit(cleanup);
     snprintf(keychain_path,sizeof keychain_path,"%s/eap-matrix-%d.keychain",argv[2],getpid());
@@ -107,7 +108,9 @@ int main(int argc,char **argv){
     void*eap=dlopen("/System/Library/PrivateFrameworks/EAP8021X.framework/EAP8021X",RTLD_NOW|RTLD_LOCAL);CHECK(eap);
     const char*names[]={"eaptls_introspect","peap_introspect","eapttls_introspect","eapfast_introspect","eapmschapv2_introspect","eapgtc_introspect","md5_introspect","leap_introspect","eapsim_introspect","eapaka_introspect",NULL};
     for(int i=0;names[i];i++){void*f=dlsym(eap,names[i]);CHECK(f);uint32_t r=EAPClientModuleAddBuiltinModule(f);CHECK(r==0);}
-    AQEAPPlugin plugin;memset(&plugin,0,sizeof plugin);void*module=NULL;
+    // eapolclient keeps a method only once it has started. One that needs input is started
+    // again, without being freed, after the user has answered.
+    AQEAPPlugin plugin;memset(&plugin,0,sizeof plugin);void*module=NULL;int waiting=0;
     CFMutableDictionaryRef props=NULL;char *username=NULL,*password=NULL;
     uint32_t size;
     while(read_full(&size,4)){
@@ -127,7 +130,7 @@ int main(int argc,char **argv){
             CFRelease(update);reply(0,0,0,NULL,NULL,0,0);continue;
         }
         if(size==0){
-            if(module){EAPClientModulePluginFree(module,&plugin);module=NULL;}
+            if(module && !waiting)EAPClientModulePluginFree(module,&plugin);module=NULL;waiting=0;
             if(props)CFRelease(props);free(username);free(password);
             CHECK(read_full(&size,4));size=ntohl(size);CHECK(size && size<1024*1024);
             unsigned char *buf=malloc(size);CHECK(buf && read_full(buf,size));
@@ -160,14 +163,26 @@ int main(int argc,char **argv){
             plugin.username=(const uint8_t*)username;plugin.username_length=(uint32_t)strlen(username);
             plugin.password=(const uint8_t*)password;plugin.password_length=password?(uint32_t)strlen(password):0;plugin.properties=props;
             if(method==13 || CFDictionaryGetValue(props,CFSTR("ClientCertificate"))==kCFBooleanTrue)plugin.sec_identity=chosen_identity;
+            if(CFDictionaryGetValue(props,CFSTR("TestIdentityHandle"))==kCFBooleanTrue){
+                // Name the certificate in the settings, without resolving it for the plugin.
+                CFTypeRef handle=EAPSecIdentityHandleCreate(chosen_identity);CHECK(handle);CFDictionarySetValue(props,CFSTR("TLSIdentityHandle"),handle);CFRelease(handle);plugin.sec_identity=NULL;
+            }
+            CFDictionaryRemoveValue(props,CFSTR("TestIdentityHandle"));
+            if(CFDictionaryGetValue(props,CFSTR("TestDenyKey"))==kCFBooleanTrue)setenv("AQ_EAP_TEST_DENY_KEY","1",1);else unsetenv("AQ_EAP_TEST_DENY_KEY");
+            CFDictionaryRemoveValue(props,CFSTR("TestDenyKey"));
             plugin.generation=1;module=EAPClientModuleLookup((uint32_t)method);CHECK(module);
             CFArrayRef required=NULL;int32_t error=0;
-            int32_t result=EAPClientModulePluginInit(module,&plugin,&required,&error);if(required)CFRelease(required);
+            int32_t result=EAPClientModulePluginInit(module,&plugin,&required,&error);if(required)CFRelease(required);waiting=result!=0;
             reply(0,result,error,NULL,NULL,0,0);continue;
         }
         CHECK(module && size>=4 && size<=65535);
         AQEAPPacket*input=malloc(size);CHECK(input && read_full(input,size));CHECK(aq_eap_packet_length(input)==size);
         AQEAPPacket*out=NULL;int32_t status=0,error=0;
+        if(waiting){
+            CFArrayRef required=NULL;plugin.private_data=NULL;int32_t result=EAPClientModulePluginInit(module,&plugin,&required,&error);if(required)CFRelease(required);
+            if(result){free(input);reply(0,result,error,NULL,NULL,0,0);continue;}
+            waiting=0;
+        }
         uint32_t state=EAPClientModulePluginProcess(module,&plugin,input,&out,&status,&error);
         free(input);unsigned char keys[64];size_t keylen=0;unsigned flags=0;
         if(state==1){int n=0;void*k=EAPClientModulePluginSessionKey(module,&plugin,&n);if(k && n==32){memcpy(keys,k,32);k=EAPClientModulePluginServerKey(module,&plugin,&n);if(k&&n==32){memcpy(keys+32,k,32);keylen=64;}}}
@@ -182,7 +197,7 @@ int main(int argc,char **argv){
         reply(state,status,error,out,keys,keylen,flags);memset(keys,0,sizeof keys);
         if(out)EAPClientModulePluginFreePacket(module,&plugin,out);
     }
-    if(module)EAPClientModulePluginFree(module,&plugin);
+    if(module && !waiting)EAPClientModulePluginFree(module,&plugin);
     if(props)CFRelease(props);free(username);free(password);CFRelease(anchor);CFRelease(pac_preferences);
     return 0;
 }

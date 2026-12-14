@@ -263,6 +263,7 @@ static OSStatus eap_tls13_finish(Shadow *s) {
     if (s->eapProtectedSuccess) return errSSLWouldBlock;
     int success=0;
     for(;;){
+        ERR_clear_error();                // see the note above my_SSLRead
         unsigned char byte[2];int count=SSL_read(s->ssl,byte,sizeof byte);
         if(count==1 && byte[0]==0 && !success){success=1;continue;}
         if(count<=0){
