@@ -21,6 +21,10 @@ def main():
             for name,case,expected in [('full',config,True),('reconnect',config,True),('wrong key',dict(config,EAPSIMMilenage='ff'+secret[2:]),False)]:
                 RecordingRadius.packets=[]
                 result=radius.run(client,'127.0.0.1',28162,case,expected=expected,duplicates=True)
+                # Status 1 would make the client discard a PIN that the card accepted.
+                assert expected or result['status']!=1,('a refused SIM is reported as a wrong password',result)
+                # The server learns why: Client-Error for SIM, Authentication-Reject for AKA.
+                assert expected or result['last_reply'][4:6]==bytes([method,14 if method==18 else 2]),('the server was not told',result['last_reply'])
                 print('PASS',args.arch,method,name,result,flush=True)
                 if name=='full':
                     captured=list(RecordingRadius.packets)
@@ -41,6 +45,12 @@ def main():
                                 assert rejected[0]!=1 and not rejected[4];seen=True;break
                         assert seen;print('PASS',args.arch,method,'cross-process replay rejected',flush=True)
                     finally:other.close()
+        # eapolclient replaces its user name with a temporary one after a login. The IMSI in the
+        # profile stays the permanent name.
+        for method,prefix in [(18,'1'),(23,'0'),(50,'6')]:
+            secret='000102030405060708090a0b0c0d0e0f:101112131415161718191a1b1c1d1e1f'+('' if method==18 else ':000000000000')
+            config=dict(Method=method,NoPassword=True,EAPSIMMilenage=secret,EAPSIMIMSI='001010123456789')
+            print('PASS',args.arch,method,'permanent name from the IMSI',radius.run(client,'127.0.0.1',28162,config,wire_identity=prefix+'001010123456789'),flush=True)
         for method in [18,23,50]:
             result=client.config(dict(Method=method,UserName='test',NoPassword=True,EAPSIMReader='AquaTransport nonexistent test reader'),allow_failure=True)
             assert result[1]!=0 and not result[4];print('PASS',args.arch,method,'missing smartcard reader fails closed',flush=True)

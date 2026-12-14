@@ -309,6 +309,9 @@ static OSStatus my_SSLHandshake(SSLContextRef c) {
     // A live legacy AirDrop request must keep Mavericks' original TLS contract.
     // Decide before any OpenSSL bytes are sent, and retain the choice per context.
     if (!s->serverSide && !s->inited && tf_airdrop_native_peer(s->host)) s->clientBypass=1;
+    // A bypassed connection runs on the system stack whatever an EAP profile asks of TLS,
+    // such as TLSMinimumVersion or 192-bit security. This is deliberate: a connection that
+    // works comes before one that satisfies a policy.
     OSStatus rv;
     if (!s->rf || !s->wf || !s->conn || s->clientBypass || (s->serverSide && (!server_tls_enabled() || s->serverBypass || !s->clientX509)) || s->state == SH_STATE_FAILED) { rv = o_SSLHandshake(c); goto done; }
     sh_unblock_write(s);   // an entry like any other; see bio_bwrite
@@ -348,11 +351,14 @@ static OSStatus my_SSLHandshake(SSLContextRef c) {
         // The OpenSSL reason alongside the SSL_get_error class: the class says only that the
         // connection failed, while the reason names which check refused it.
         char why[192]; why[0] = 0;
-        unsigned long oe = ERR_peek_last_error();
+        unsigned long oe = ERR_peek_last_error(), each;
         if (oe) ERR_error_string_n(oe, why, sizeof why);
         tf_log("handshake FAILED host=%s ssl_err=%d %s", s->host[0] ? s->host : "(none)", e, why);
         // A server's failures keep errSSLClosedAbort: the table is measured client side only.
         s->state = SH_STATE_FAILED; rv = s->serverSide ? ST_ClosedAbort : handshake_failure_status(oe);
+        // eapolclient offers another identity only for this status.
+        while ((each = ERR_get_error()))
+            if (s->eapTLS && ERR_GET_LIB(each)==ERR_LIB_USER && ERR_GET_REASON(each)==TF_KEY_REFUSED) rv = errSSLCrypto;
     }
 done:
     sh_release(s);

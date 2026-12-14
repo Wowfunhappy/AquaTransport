@@ -254,7 +254,8 @@ Known methods retain TLS 1.0/1.1 compatibility by default and honor explicit
 `TLSMinimumVersion`/`TLSMaximumVersion` profile constraints. A connection that falls back
 to Apple's TLS stack, because of `disable-mtls` or a client certificate this engine cannot
 use, runs TLS 1.0 and enforces neither those constraints nor the 192-bit and 128-bit
-requirements. Unclassified EAP
+requirements. This is deliberate: a connection that works comes before one that satisfies a
+policy. Unclassified EAP
 memory-I/O contexts remain capped at TLS 1.2, since they have no TLS 1.3 key
 adapter. Ordinary application TLS keeps its existing version policy.
 
@@ -263,8 +264,12 @@ resumption, and chained user/machine authentication. Each stage must complete
 before final success can release link keys. Client certificates are selected by
 role and exact SHA-256 fingerprint. Inner TLS starts a fresh authentication for
 each stage; inner TLS session resumption is disabled. When the server asks for a user
-or machine identity that the profile does not have, the reply names the identity type in
-use and the server decides whether to accept it. The default MSK binding
+or machine identity that the profile does not have, or has without a credential, the reply
+names the identity type in use and the server decides whether to accept it. A certificate
+fingerprint that matches nothing leaves its role without a certificate, so a machine can
+log in while the user's keychain is unavailable. No other certificate replaces it, and the
+outer handshake then runs without one. A resumed
+session may be bound without an inner method, whose key is then zero. The default MSK binding
 interoperates with deployed servers; profiles may prefer or require EMSK binding.
 TEAP PACs are deprecated and are not provisioned.
 
@@ -291,6 +296,7 @@ Additional profile properties live inside `EAPClientConfiguration`:
 | `TEAPMachineUserName`, `TEAPMachinePassword` | Machine-stage credentials. |
 | `TEAPUserCertificateSHA256`, `TEAPMachineCertificateSHA256` | Exact certificate fingerprints as 32-byte data values. |
 | `TEAPUserSharedSecret`, `TEAPMachineSharedSecret` | Role-specific binary shared keys. |
+| `EAPSIMReader`, `EAPSIMMilenage` | SIM credentials. In TEAP they belong to the primary role. The fixed `EAPSIMKcList`, `EAPSIMSRESList` and `EAPSIMSRANDList` answers that Apple's plugin takes from a profile, a laboratory feature, are not supported. |
 | `TEAPUseEMSK`, `TEAPRequireEMSK` | Prefer or require authenticated EMSK binding. |
 | `TEAPAllowBasicPassword` | Permit basic-password authentication (default true). |
 | `TEAPOuterClientCertificate` | Offer the selected certificate in outer TLS. |
@@ -305,7 +311,8 @@ Networks offering both WPA2 and WPA3 connect natively with WPA2.
 
 The native client sends `OuterIdentity` only when every type in `AcceptEAPTypes` is
 PEAP, TTLS or FAST. AquaTransport also allows TEAP and the SIM methods in that list. Any
-other type in it makes the client send the real name in the clear. The SIM methods derive
+other type in it makes the client send the real name in the clear, and so does an outer
+name longer than 253 bytes, which RADIUS cannot carry. The SIM methods derive
 their keys from whichever name was sent, and inside a tunnel from the real one.
 
 SIM, AKA and AKA-prime accept provisioned Milenage credentials or the system PCSC
@@ -314,11 +321,34 @@ user-mode counters live in private per-UID directories under
 `/usr/share/aquatransport/user-state`, provisioned before the stock supplicant drops
 privileges. Root counters remain under AquaTransport's protected system state.
 
+`eapolclient` forgets a wrong password, and asks for another, only when a running method
+reports status 1. Every method reports refused credentials that way, including inner
+methods and the failure result of TEAP. Otherwise the client repeats the wrong password,
+which can lock an account. Status 4 keeps the password. It reports a refusal that the
+user cannot answer: of a resumed session, of a shared secret from the profile, of a SIM
+whose card has accepted the PIN, and in TEAP of another role or after the primary login was
+accepted. `eap_credentials_refused` makes that decision for every tunnel.
+A login that fails for another reason, such as parameters that the client does not support,
+reports status 17.
+
+A key that the keychain does not sign with, for example because the user denied access, is
+reported as `errSSLCrypto`. That is the only TLS error for which `eapolclient` offers
+another identity.
+
+A typed PIN that a SIM card refuses is reported as status 1. A PIN from the profile is sent
+only while the card has all three attempts, because `eapolclient` runs anew for each attempt
+to join and would otherwise repeat a wrong one. Once the card has refused it, the user is
+asked. Within one run, a refused PIN is never sent again. The card's last
+attempt is never used. The number of attempts left comes from a query that USIM cards
+answer. A GSM-only card may not, and its PIN is then never sent, so such a card works only
+with its PIN disabled.
+
 EAP session caching is separate from ordinary application caching. Cache keys
 include profile properties, credentials, the actual client-certificate fingerprint
 and parent tunnel scope. Dictionary keys are sorted before hashing, so harmless
 property insertion/removal does not change the cache identity. Sessions enter the cache only after EAP authentication
-succeeds. Copies isolate cached sessions from later connection teardown. The native
+succeeds. A refused login removes the session that it resumed, so the next attempt runs a
+full handshake. Copies isolate cached sessions from later connection teardown. The native
 client decides whether to trust the server, at every TLS version. Stapled certificate
 status is optional, because most authentication servers send none and the Mac cannot
 fetch it before it has a network. With TLS 1.3, a status that is signed for the
@@ -1259,6 +1289,10 @@ the minimal-length integer would produce an intermittently malformed signature.
 One caveat this cannot test with a generated key: keychain ACLs distinguish *sign* from
 *decrypt* authorisation. An identity whose ACL grants signing but not decryption would fail
 the PSS path, and possibly prompt. Ordinary `.p12` imports grant both.
+
+RSA and elliptic-curve client identities (P-256, P-384 and P-521) both run on the engine,
+in every application. The key stays in the keychain, which makes the signature. Any other
+key type hands the connection to the system stack.
 
 No version cap on client-certificate connections. `tls_prepare_client_certificate()` is
 version agnostic in OpenSSL — it calls `client_cert_cb` for TLS 1.3 as well, and honours the

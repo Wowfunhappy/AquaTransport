@@ -19,16 +19,25 @@ static CFTypeRef property(CFDictionaryRef dictionary,const char*name){if(!dictio
 static char outer_identity[254];
 static void*(*native_attach)(const char*,void(*)(void*,Boolean,void*),void*,CFDictionaryRef*,int*);
 static int(*native_config)(void*,CFDictionaryRef*);
-static CFDictionaryRef(*native_profile_properties)(CFTypeRef);
+static CFDictionaryRef(*native_profile_properties)(CFTypeRef),(*native_default_properties)(CFTypeRef);
 static void*(*native_packet)(const void*,int,uint8_t,int,int,const void*,int,int*);
 extern int aq_eap_outer_identity_sent(CFDictionaryRef);
 static void note_properties(CFTypeRef properties){
- if(!properties || CFGetTypeID(properties)!=CFDictionaryGetTypeID() || !property(properties,"AcceptEAPTypes"))return;
  outer_identity[0]=0;
+ if(!properties || CFGetTypeID(properties)!=CFDictionaryGetTypeID())return;
  if(aq_eap_outer_identity_sent(properties) && !CFStringGetCString(property(properties,"OuterIdentity"),outer_identity,sizeof outer_identity,kCFStringEncodingUTF8))outer_identity[0]=0;
 }
-static void note_control(CFDictionaryRef dictionary){CFTypeRef configuration=property(dictionary,"Configuration");if(configuration && CFGetTypeID(configuration)==CFDictionaryGetTypeID())note_properties(property(configuration,"EAPClientConfiguration"));}
+// A configuration that names a profile or the default settings carries only the user's
+// credentials, and the hooks below see the settings themselves. Otherwise the settings are
+// its EAPClientConfiguration, or the configuration itself when it has none.
+static void note_control(CFDictionaryRef dictionary){
+ CFTypeRef configuration=property(dictionary,"Configuration");
+ if(!configuration || CFGetTypeID(configuration)!=CFDictionaryGetTypeID() || property(configuration,"ClientItemID"))return;
+ CFTypeRef settings=property(configuration,"EAPClientConfiguration");
+ note_properties(settings && CFGetTypeID(settings)==CFDictionaryGetTypeID()?settings:configuration);
+}
 static CFDictionaryRef identity_profile_properties(CFTypeRef profile){CFDictionaryRef properties=native_profile_properties(profile);note_properties(properties);return properties;}
+static CFDictionaryRef identity_default_properties(CFTypeRef configuration){CFDictionaryRef properties=native_default_properties(configuration);note_properties(properties);return properties;}
 static void*identity_packet(const void*buffer,int size,uint8_t code,int identifier,int type,const void*data,int length,int*result){
  if(code==2 && type==1 && outer_identity[0]){data=outer_identity;length=(int)strlen(outer_identity);}return native_packet(buffer,size,code,identifier,type,data,length,result);
 }
@@ -54,10 +63,16 @@ struct tf_hook_group tf_eap_client_hooks(void){
  char executable[1024];uint32_t size=sizeof executable;if(_NSGetExecutablePath(executable,&size) || strcmp(executable,"/System/Library/SystemConfiguration/EAPOLController.bundle/Contents/Resources/eapolclient"))return (struct tf_hook_group){NULL,0};
  eap_prepare_user_state();
  native_attach=fishhook_resolve(eap_client_providers,"EAPOLClientAttach");native_config=fishhook_resolve(eap_client_providers,"EAPOLClientGetConfig");native_profile_properties=fishhook_resolve(eap_client_providers,"EAPOLClientProfileGetAuthenticationProperties");native_packet=fishhook_resolve(eap_client_providers,"EAPPacketCreate");
- if(!native_attach || !native_config || !native_profile_properties || !native_packet)return (struct tf_hook_group){NULL,0};
- static const struct rebinding bindings[]={
-  {"EAPOLClientAttach",identity_attach,NULL,eap_client_providers},{"EAPOLClientGetConfig",identity_config,NULL,eap_client_providers},
-  {"EAPOLClientProfileGetAuthenticationProperties",identity_profile_properties,NULL,eap_client_providers},{"EAPPacketCreate",identity_packet,NULL,eap_client_providers}
- };
- return (struct tf_hook_group){bindings,sizeof bindings/sizeof bindings[0]};
+ native_default_properties=fishhook_resolve(eap_client_providers,"EAPOLClientConfigurationGetDefaultAuthenticationProperties");
+ if(!native_packet)return (struct tf_hook_group){NULL,0};
+ // Not every system has profiles and default settings. Hook what this one has.
+ static struct rebinding bindings[5];size_t count=0;
+#define HOOK(name,replacement,original) if(original)bindings[count++]=(struct rebinding){name,(void*)replacement,NULL,eap_client_providers}
+ HOOK("EAPPacketCreate",identity_packet,native_packet);
+ HOOK("EAPOLClientAttach",identity_attach,native_attach);
+ HOOK("EAPOLClientGetConfig",identity_config,native_config);
+ HOOK("EAPOLClientProfileGetAuthenticationProperties",identity_profile_properties,native_profile_properties);
+ HOOK("EAPOLClientConfigurationGetDefaultAuthenticationProperties",identity_default_properties,native_default_properties);
+#undef HOOK
+ return (struct tf_hook_group){bindings,count};
 }

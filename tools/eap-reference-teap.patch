@@ -145,7 +145,15 @@
  		data->state = FAILURE;
 --- a/src/eap_server/eap_server_teap.c
 +++ b/src/eap_server/eap_server_teap.c
-@@ -129,9 +129,10 @@
+@@ -62,6 +62,7 @@
+ 
+ 	enum teap_error_codes error_code;
+ 	enum teap_identity_types cur_id_type;
++	int fixture_expects_identity; /* for the AQ_TEAP_TWICE test switch */
+ 
+ 	bool check_crypto_binding;
+ };
+@@ -129,9 +130,10 @@
  	int res;
  
  	/* RFC 7170, Section 5.1 */
@@ -158,7 +166,7 @@
  	if (res)
  		return res;
  	wpa_hexdump_key(MSG_DEBUG,
-@@ -144,6 +145,27 @@
+@@ -144,6 +146,30 @@
  }
  
  
@@ -183,10 +191,13 @@
 +    forced_memzero(context, sizeof(context)); forced_memzero(imck, sizeof(imck)); return 0;
 +}
 +
++static u8 fixture_first_msk[64]; /* for the AQ_TEAP_EARLY test switch */
++static size_t fixture_first_msk_len;
++
  static int eap_teap_update_icmk(struct eap_sm *sm, struct eap_teap_data *data)
  {
  	u8 *msk = NULL, *emsk = NULL;
-@@ -177,10 +199,7 @@
+@@ -177,10 +203,10 @@
  	}
  
  out:
@@ -195,10 +206,13 @@
 -				   data->simck_msk, data->cmk_msk,
 -				   data->simck_emsk, data->cmk_emsk);
 +	res = fixture_teap_imck(sm, data, msk, msk_len, emsk, emsk_len);
++	fixture_first_msk_len = msk_len < 64 ? msk_len : 64;
++	if (msk)
++		os_memcpy(fixture_first_msk, msk, fixture_first_msk_len);
  	bin_clear_free(msk, msk_len);
  	bin_clear_free(emsk, emsk_len);
  	if (res == 0) {
-@@ -490,6 +509,9 @@
+@@ -490,6 +516,9 @@
  	wpa_hexdump(MSG_MSGDUMP, "EAP-TEAP: MSK Compound MAC",
  		    cb->msk_compound_mac, sizeof(cb->msk_compound_mac));
  
@@ -208,7 +222,148 @@
  	data->check_crypto_binding = true;
  
  	return buf;
-@@ -1397,11 +1419,7 @@
+@@ -570,6 +599,20 @@
+ 				wpa_printf(MSG_DEBUG,
+ 					   "EAP-TEAP: Try to start Phase 2");
+ 				res = eap_teap_process_phase2_start(sm, data);
++				if (res == 1 && getenv("AQ_TEAP_BIND_FIRST")) {
++					req = eap_teap_build_crypto_binding(
++						sm, data);
++					eap_teap_state(data, PHASE2_ID);
++					if (eap_teap_phase2_init(
++						    sm, data, EAP_VENDOR_IETF,
++						    EAP_TYPE_IDENTITY) < 0)
++						return NULL;
++					req = wpabuf_concat(
++						req, eap_teap_build_phase2_req(
++							sm, data, id));
++					piggyback = 1;
++					break;
++				}
+ 				if (res == 1) {
+ 					req = eap_teap_build_crypto_binding(
+ 						sm, data);
+@@ -597,6 +640,21 @@
+ 		    sm->cfg->eap_teap_method_sequence == 0) {
+ 			wpa_printf(MSG_DEBUG,
+ 				   "EAP-TEAP: Continue with inner EAP authentication for second credential (optimized)");
++			/* Test switch value 2: start the second method at once. */
++			if (getenv("AQ_TEAP_TWICE") &&
++			    atoi(getenv("AQ_TEAP_TWICE")) == 2) {
++				if (eap_user_get(sm, sm->identity,
++						 sm->identity_len, 1) != 0 ||
++				    eap_teap_phase2_init(
++					    sm, data, EAP_VENDOR_IETF,
++					    sm->user->methods[1].method) < 0)
++					return NULL;
++				data->cur_id_type = TEAP_IDENTITY_TYPE_USER;
++				data->fixture_expects_identity = 1;
++				req = wpabuf_concat(
++					req, eap_teap_tlv_identity_type(
++						data->cur_id_type));
++			} else {
+ 			eap_teap_state(data, PHASE2_ID);
+ 			if (eap_teap_phase2_init(sm, data, EAP_VENDOR_IETF,
+ 						 EAP_TYPE_IDENTITY) < 0) {
+@@ -605,6 +663,7 @@
+ 				return NULL;
+ 			}
+ 			move_to_method = false;
++			}
+ 		}
+ 		if (data->phase2_method) {
+ 			/*
+@@ -806,9 +865,34 @@
+ 			break;
+ 		}
+ 
++		if (getenv("AQ_TEAP_SKIP_RESUMED") &&
++		    tls_connection_resumed(sm->cfg->ssl_ctx, data->ssl.conn)) {
++			fixture_teap_imck(sm, data, NULL, 0, NULL, 0);
++			data->skipped_inner_auth = 1;
++			data->inner_eap_not_done = 0;
++			eap_teap_state(data, CRYPTO_BINDING);
++			next_vendor = EAP_VENDOR_IETF;
++			next_type = EAP_TYPE_NONE;
++			break;
++		}
++
++		/* Test switch: end the second stage early, with the keys of the first. */
++		if (getenv("AQ_TEAP_EARLY") && data->eap_seq) {
++			fixture_teap_imck(sm, data, fixture_first_msk,
++					  fixture_first_msk_len, NULL, 0);
++			data->inner_eap_not_done = 0;
++			data->eap_seq++;
++			eap_teap_state(data, CRYPTO_BINDING);
++			next_vendor = EAP_VENDOR_IETF;
++			next_type = EAP_TYPE_NONE;
++			break;
++		}
++
+ 		eap_teap_state(data, PHASE2_METHOD);
+ 		next_vendor = sm->user->methods[0].vendor;
+ 		next_type = sm->user->methods[0].method;
++		if (getenv("AQ_TEAP_TWICE") && data->eap_seq)
++			next_type = sm->user->methods[1].method;
+ 		sm->user_eap_method_index = 1;
+ 		wpa_printf(MSG_DEBUG, "EAP-TEAP: Try EAP type %u:%u",
+ 			   next_vendor, next_type);
+@@ -821,6 +905,9 @@
+ 		     EAP_TEAP_ID_REQUIRE_USER_AND_MACHINE ||
+ 		     data->cur_id_type == TEAP_IDENTITY_TYPE_MACHINE))
+ 			data->inner_eap_not_done = 0;
++		/* Test switch: run the user's second method for the same identity. */
++		if (getenv("AQ_TEAP_TWICE") && !data->eap_seq)
++			data->inner_eap_not_done = 1;
+ 		eap_teap_state(data, CRYPTO_BINDING);
+ 		data->eap_seq++;
+ 		next_vendor = EAP_VENDOR_IETF;
+@@ -1243,6 +1330,16 @@
+ 						 tlv.identity_type);
+ 	}
+ 
++	/* Test switch value 2: the first answer must name the identity type. */
++	if (getenv("AQ_TEAP_TWICE") && atoi(getenv("AQ_TEAP_TWICE")) == 2 &&
++	    data->fixture_expects_identity) {
++		data->fixture_expects_identity = 0;
++		if (tlv.identity_type != data->cur_id_type) {
++			eap_teap_state(data, FAILURE);
++			return;
++		}
++	}
++
+ 	if (tlv.eap_payload_tlv) {
+ 		if (sm->cfg->eap_teap_auth == 1) {
+ 			wpa_printf(MSG_DEBUG,
+@@ -1379,6 +1476,27 @@
+ 	int next_vendor;
+ 	enum eap_type next_type;
+ 
++	/* Test switch: bind the tunnel alone, then run the inner method. */
++	if (getenv("AQ_TEAP_BIND_FIRST")) {
++		data->inner_eap_not_done = 1;
++		if (fixture_teap_imck(sm, data, NULL, 0, NULL, 0))
++			return -1;
++		return 1;
++	}
++
++	/* Test switch: bind a resumed session without an inner method. With a
++	 * value of 2, ask for the identity first. */
++	if (getenv("AQ_TEAP_SKIP_RESUMED") &&
++	    atoi(getenv("AQ_TEAP_SKIP_RESUMED")) != 2 &&
++	    tls_connection_resumed(sm->cfg->ssl_ctx, data->ssl.conn)) {
++		data->skipped_inner_auth = 1;
++		data->inner_eap_not_done = 0;
++		if (fixture_teap_imck(sm, data, NULL, 0, NULL, 0))
++			return -1;
++		eap_teap_state(data, CRYPTO_BINDING);
++		return 1;
++	}
++
+ 	if (data->identity) {
+ 		/* Identity is from client certificate */
+ 		os_free(sm->identity);
+@@ -1397,11 +1515,7 @@
  			wpa_printf(MSG_DEBUG,
  				   "EAP-TEAP: Used client certificate and identity already known - skip inner auth");
  			data->skipped_inner_auth = 1;
@@ -221,7 +376,7 @@
  				return -1;
  			eap_teap_state(data, CRYPTO_BINDING);
  			return 1;
-@@ -1611,8 +1629,9 @@
+@@ -1611,8 +1725,9 @@
  	if (!eapKeyData)
  		return NULL;
  
@@ -233,7 +388,7 @@
  		os_free(eapKeyData);
  		return NULL;
  	}
-@@ -1634,8 +1653,9 @@
+@@ -1634,8 +1749,9 @@
  	if (!eapKeyData)
  		return NULL;
  
@@ -245,7 +400,7 @@
  		os_free(eapKeyData);
  		return NULL;
  	}
-@@ -1662,6 +1682,8 @@
+@@ -1662,6 +1778,8 @@
  
  	if (data->state != SUCCESS)
  		return NULL;

@@ -54,7 +54,7 @@ static int eap_fast_hold_binding(Shadow *s,void *bytes,size_t *length,size_t cap
     unsigned char *copy=malloc(*length);if(!copy)return 0;
     memcpy(copy,bytes,*length);s->fastHeld=copy;s->fastHeldLength=*length;
     OPENSSL_cleanse(bytes,*length);memcpy(bytes,placeholder,sizeof placeholder);
-    *length=sizeof placeholder;s->fastSuppressPayload=1;return 1;
+    *length=sizeof placeholder;s->fastSuppressPayload=1;s->fastNoInner=1;return 1;
 }
 static int eap_fast13_read(Shadow *s,void *bytes,size_t length) {
     if(s->eapMethod!=43)return 1;

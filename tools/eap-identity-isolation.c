@@ -27,8 +27,25 @@ static OSStatus fixture_trust(CFTypeRef certificates,CFTypeRef policies,SecTrust
     }
     CFRelease(keychain);return status;
 }
+static OSStatus fixture_identity(CFTypeRef search,SecCertificateRef certificate,SecIdentityRef *identity){
+    const char *path=getenv("AQ_EAP_TEST_KEYCHAIN");SecKeychainRef keychain=NULL;
+    if(search || !path || SecKeychainOpen(path,&keychain)!=noErr)return SecIdentityCreateWithCertificate(search,certificate,identity);
+    OSStatus status=SecIdentityCreateWithCertificate(keychain,certificate,identity);CFRelease(keychain);return status;
+}
+// A user who denies access to the key of an identity.
+extern OSStatus SecKeyRawSign(SecKeyRef,SecPadding,const uint8_t*,size_t,uint8_t*,size_t*);
+extern OSStatus SecKeyDecrypt(SecKeyRef,SecPadding,const uint8_t*,size_t,uint8_t*,size_t*);
+static OSStatus fixture_sign(SecKeyRef key,SecPadding padding,const uint8_t *data,size_t length,uint8_t *signature,size_t *size){
+    return getenv("AQ_EAP_TEST_DENY_KEY")?errSecAuthFailed:SecKeyRawSign(key,padding,data,length,signature,size);
+}
+static OSStatus fixture_decrypt(SecKeyRef key,SecPadding padding,const uint8_t *data,size_t length,uint8_t *plain,size_t *size){
+    return getenv("AQ_EAP_TEST_DENY_KEY")?errSecAuthFailed:SecKeyDecrypt(key,padding,data,length,plain,size);
+}
 __attribute__((used,section("__DATA,__interpose")))
 static const struct { const void *replacement,*original; } identity_interpose[]={
     {(const void*)fixture_matching,(const void*)SecItemCopyMatching},
-    {(const void*)fixture_trust,(const void*)SecTrustCreateWithCertificates}
+    {(const void*)fixture_trust,(const void*)SecTrustCreateWithCertificates},
+    {(const void*)fixture_identity,(const void*)SecIdentityCreateWithCertificate},
+    {(const void*)fixture_sign,(const void*)SecKeyRawSign},
+    {(const void*)fixture_decrypt,(const void*)SecKeyDecrypt}
 };

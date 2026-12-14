@@ -178,6 +178,18 @@
  	case SUCCESS_REQ:
  		data->ssl.tls_out = eap_peap_build_phase2_term(sm, data, id,
  							       1);
+@@ -1331,6 +1342,11 @@
+ 
+ 	wpa_printf(MSG_DEBUG,
+ 		   "EAP-PEAP: Resuming previous session - skip Phase2");
++	/* Test switch: resume the TLS session, then refuse the login. */
++	if (getenv("AQ_FAIL_RESUMED")) {
++		eap_peap_state(data, FAILURE);
++		return;
++	}
+ 	eap_peap_req_success(sm, data);
+ 	if (data->state == SUCCESS_REQ)
+ 		tls_connection_set_success_data_resumed(data->ssl.conn);
 --- a/src/eap_server/eap_server_tls_common.c
 +++ b/src/eap_server/eap_server_tls_common.c
 @@ -55,6 +55,7 @@
