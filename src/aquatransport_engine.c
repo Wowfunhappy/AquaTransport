@@ -978,6 +978,33 @@ static long attach_stapled_ocsp(Shadow *s, SecTrustRef t) {
     return n;
 }
 
+// Keep the authenticated leaf first for both SecTrust and application callers.
+// Discard the entire array if any certificate cannot be converted.
+static CFArrayRef peer_certificates(X509 *leaf, STACK_OF(X509) *chain) {
+    const CFArrayCallBacks *cb = cf_type_array_cb();
+    if (!leaf || !cb) return NULL;
+    CFMutableArrayRef arr = CFArrayCreateMutable(NULL, 0, cb);
+    if (!arr) return NULL;
+    int count = chain ? sk_X509_num(chain) : 0;
+    for (int i = -1; i < count; i++) {
+        X509 *cert = i < 0 ? leaf : sk_X509_value(chain, i);
+        if (i >= 0 && cert && X509_cmp(cert, leaf) == 0) continue;
+        unsigned char *der = NULL;
+        int length = cert ? i2d_X509(cert, &der) : 0;
+        CFDataRef data = length > 0 && der ? CFDataCreate(NULL, der, length) : NULL;
+        OPENSSL_free(der);
+        SecCertificateRef native = data ? SecCertificateCreateWithData(NULL, data) : NULL;
+        if (data) CFRelease(data);
+        if (!native) {
+            CFRelease(arr);
+            return NULL;
+        }
+        CFArrayAppendValue(arr, native);
+        CFRelease(native);
+    }
+    return arr;
+}
+
 // verification: the device's own system trust store
 static int verify_chain(X509_STORE_CTX *sctx, void *arg) {
     (void)arg;
@@ -985,7 +1012,8 @@ static int verify_chain(X509_STORE_CTX *sctx, void *arg) {
     Shadow *s = ssl ? (Shadow *)SSL_get_ex_data(ssl, gSslExIdx) : NULL;
     if (s && ((!s->serverSide && s->breakAuth) || s->noCertVerify)) return 1;
     STACK_OF(X509) *chain = X509_STORE_CTX_get0_untrusted(sctx);
-    if (!chain || sk_X509_num(chain) < 1) return 0;
+    X509 *leaf = X509_STORE_CTX_get0_cert(sctx);
+    if (!leaf || !chain || sk_X509_num(chain) < 1 || sk_X509_value(chain, 0) != leaf) return 0;
     unsigned char dg[SHA256_DIGEST_LENGTH];
     int haveDg = !(s && s->serverSide) && chain_ok_digest(chain, s && s->host[0] ? s->host : "", dg);
     if (haveDg && chain_ok_get(dg)) {
@@ -993,17 +1021,8 @@ static int verify_chain(X509_STORE_CTX *sctx, void *arg) {
         return 1;
     }
     double vt0 = tf_debug() ? tf_now_ms() : 0;
-    CFMutableArrayRef arr = CFArrayCreateMutable(NULL, 0, cf_type_array_cb());
-    for (int i = 0; i < sk_X509_num(chain); i++) {
-        unsigned char *der = NULL; int dl = i2d_X509(sk_X509_value(chain, i), &der);
-        if (dl > 0 && der) {
-            CFDataRef d = CFDataCreate(NULL, der, dl);
-            SecCertificateRef sc = d ? SecCertificateCreateWithData(NULL, d) : NULL;
-            if (sc) { CFArrayAppendValue(arr, sc); CFRelease(sc); }
-            if (d) CFRelease(d);
-        }
-        if (der) OPENSSL_free(der);
-    }
+    CFArrayRef arr = peer_certificates(leaf, chain);
+    if (!arr) return 0;
     CFStringRef host = (s && s->host[0]) ? CFStringCreateWithCString(NULL, s->host, kCFStringEncodingUTF8) : NULL;
     // Nested HTTPS issuer/revocation fetches may use OpenSSL on this same thread.
     // Keep their error queues from changing the outcome of the outer handshake.
@@ -1032,25 +1051,7 @@ static int verify_chain(X509_STORE_CTX *sctx, void *arg) {
 
 // peer chain handed back to the app
 CFArrayRef sh_cert_array(Shadow *s) {
-    STACK_OF(X509) *chain=SSL_get_peer_cert_chain(s->ssl);
-    X509 *leaf=SSL_get0_peer_certificate(s->ssl);
-    if(!leaf) return NULL;
-    CFMutableArrayRef arr=CFArrayCreateMutable(NULL,0,cf_type_array_cb());
-    if(!arr) return NULL;
-    int count=chain ? sk_X509_num(chain) : 0;
-    for(int i=-1;i<count;i++) {
-        X509 *certificate=i<0 ? leaf : sk_X509_value(chain,i);
-        if(i>=0 && X509_cmp(certificate,leaf)==0) continue;
-        unsigned char *der=NULL; int length=i2d_X509(certificate,&der);
-        if(length>0 && der) {
-            CFDataRef data=CFDataCreate(NULL,der,length);
-            SecCertificateRef native=data ? SecCertificateCreateWithData(NULL,data) : NULL;
-            if(native) { CFArrayAppendValue(arr,native); CFRelease(native); }
-            if(data) CFRelease(data);
-        }
-        OPENSSL_free(der);
-    }
-    return arr;
+    return peer_certificates(SSL_get0_peer_certificate(s->ssl), SSL_get_peer_cert_chain(s->ssl));
 }
 static double tf_now_ms(void){struct timeval t;gettimeofday(&t,NULL);return t.tv_sec*1000.0+t.tv_usec/1000.0;}
 
