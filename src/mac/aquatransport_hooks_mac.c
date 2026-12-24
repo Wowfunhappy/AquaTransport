@@ -182,14 +182,53 @@ static OSStatus my_SSLSetConnection(SSLContextRef c, SSLConnectionRef conn) {
     return r;
 }
 
+// The shadow host supplies SNI, both trust policies and the trust cache.
+// Never let a truncated prefix become the identity. Keep numeric addresses
+// and non-DNS service names verbatim.
+static size_t peer_dns_length(const char *name, size_t len) {
+    if (!name || !len) return 0;
+    if (len > sizeof(((Shadow *)0)->host)) return SIZE_MAX;
+    if (!name[len - 1]) --len;
+    if (!len || len >= sizeof(((Shadow *)0)->host) || memchr(name, 0, len)) return SIZE_MAX;
+    if (name[len - 1] != '.') return len;
+
+    size_t label = 0;
+    int numeric = 1;
+    for (size_t i = 0; i < len; ++i) {
+        char c = name[i];
+        if (c == '.') {
+            if (!label || label > 63) return SIZE_MAX;
+            if (name[i - 1] == '-') return len;
+            label = 0;
+        } else {
+            if (c < '0' || c > '9') {
+                if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+                    !(c == '-' && label)) return len;
+                numeric = 0;
+            }
+            ++label;
+        }
+    }
+    if (len > 254) return SIZE_MAX;
+    return numeric ? len : len - 1;
+}
+
 static OSStatus my_SSLSetPeerDomainName(SSLContextRef c, const char *name, size_t len) {
     if (!tf_on() || ensure_ready() != 1) return o_SSLSetPeerDomainName(c, name, len);
+    size_t n = peer_dns_length(name, len);
+    if (n == SIZE_MAX) {
+        // A caller may ignore the setter error and try the previous name.
+        Shadow *s = sh_create(c);
+        if (s) { s->invalidPeerName = 1; sh_release(s); }
+        return errSecParam;
+    }
     tf_gsa_prepare_mail(name, len);
     OSStatus r = o_SSLSetPeerDomainName(c, name, len);
     Shadow *s = sh_create(c);
     if (s) {
         if (name && len) {
-            size_t n = len < 255 ? len : 255; memcpy(s->host, name, n); s->host[n] = 0;
+            s->invalidPeerName = 0;
+            memcpy(s->host, name, n); s->host[n] = 0;
             // late SNI -> re-init; the cached trust goes too, since a new handshake means a
             // new peer chain, and so does everything the write side was holding for the old one.
             if (s->inited && s->state != SH_STATE_FAILED) { SSL_free(s->ssl); s->ssl = NULL; s->inited = 0; s->state = SH_STATE_NEW;
@@ -304,6 +343,7 @@ static OSStatus my_SSLHandshake(SSLContextRef c) {
     if (!tf_on()) return o_SSLHandshake(c);
     Shadow *s = sh_get(c);
     if (!s) return o_SSLHandshake(c);
+    if (s->invalidPeerName) { sh_release(s); return errSecParam; }
     if(s->eapConfigurationInvalid){sh_release(s);return errSSLNegotiation;}
     if(s->eapTLS && s->state==SH_STATE_FAILED){sh_release(s);return ST_ClosedAbort;}
     // A live legacy AirDrop request must keep Mavericks' original TLS contract.
