@@ -56,6 +56,7 @@ typedef struct {
     SSLWriteFunc     wf;
     SSLConnectionRef conn;
     char             host[256];
+    int              invalidPeerName;
     // The caller's SSLSetPeerID blob: opaque bytes that identify the endpoint, and the key
     // the session cache runs on. See the cache comment in aquatransport_engine.c. A peer id
     // longer than the buffer is recorded as absent (peerIDLen 0), which costs that connection

@@ -137,13 +137,18 @@ static OSStatus wr(SSLConnectionRef c, const void *buf, size_t *len) {
     return noErr;
 }
 
-static void connection(const char *host, int expected, int app_verified) {
+static void connection_bytes(const char *host, size_t length, const char *wire_name,
+                             int malformed, int expected, int app_verified) {
     int pair[2]; CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
     pid_t child = fork(); CHECK(child >= 0);
     if (!child) {
         close(pair[0]); alarm(15);
         SSL *ssl = SSL_new(server); CHECK(ssl && SSL_set_fd(ssl, pair[1]) == 1);
         int accepted = SSL_accept(ssl);
+        if (wire_name) {
+            const char *sni = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+            CHECK(sni && !strcmp(sni, wire_name));
+        }
         if (expected) {
             CHECK(accepted == 1 && SSL_version(ssl) == TLS1_3_VERSION);
             char ch;
@@ -157,20 +162,30 @@ static void connection(const char *host, int expected, int app_verified) {
     CHECK(SSLNewContext(false, &context) == noErr);
     CHECK(SSLSetIOFuncs(context, rd, wr) == noErr);
     CHECK(SSLSetConnection(context, &pair[0]) == noErr);
-    CHECK(SSLSetPeerDomainName(context, host, strlen(host)) == noErr);
+    if (malformed)
+        CHECK(SSLSetPeerDomainName(context, "localhost", 9) == noErr);
+    CHECK(SSLSetPeerDomainName(context, host, length) == (malformed ? errSecParam : noErr));
     if (app_verified)
         CHECK(SSLSetSessionOption(context, kSSLSessionOptionBreakOnServerAuth, true) == noErr);
+    int before = trust_calls;
     OSStatus status;
     do { status = SSLHandshake(context); } while (status == errSSLWouldBlock);
-    if (app_verified && status == errSSLPeerAuthCompleted) {
+    if (malformed) {
+        CHECK(status == errSecParam && trust_calls == before);
+    } else if (app_verified) {
+        CHECK(status == errSSLPeerAuthCompleted);
         SecTrustRef trust = NULL; SecTrustResultType result;
         CHECK(SSLCopyPeerTrust(context, &trust) == noErr && trust);
         CHECK(SecTrustEvaluate(trust, &result) == noErr);
         CFRelease(trust);
-        if (result == kSecTrustResultProceed || result == kSecTrustResultUnspecified) {
+        int trusted = result == kSecTrustResultProceed || result == kSecTrustResultUnspecified;
+        CHECK(trusted == expected);
+        if (trusted) {
             do { status = SSLHandshake(context); } while (status == errSSLWouldBlock);
         } else status = errSSLXCertChainInvalid;
     }
+    if (!app_verified && !expected && !malformed && wire_name)
+        CHECK(trust_calls > before && status == errSSLXCertChainInvalid);
     if (expected ? status != noErr : status == noErr)
         fprintf(stderr, "connection host=%s app=%d status=%d trust_calls=%d process=%s\n",
                 host, app_verified, (int)status, trust_calls, getprogname());
@@ -185,6 +200,48 @@ static void connection(const char *host, int expected, int app_verified) {
     CHECK(waitpid(child, &result, 0) == child);
     CHECK(WIFEXITED(result) && WEXITSTATUS(result) == 0);
     alarm(0);
+}
+
+static void connection(const char *host, int expected, int app_verified) {
+    connection_bytes(host, strlen(host), NULL, 0, expected, app_verified);
+}
+
+static void peer_name_cases(void) {
+    char long_name[257];
+    memset(long_name, 'a', 256);
+    long_name[256] = 0;
+    // 63, 63, 63 and 61 bytes plus four dots fill a rooted DNS name.
+    char rooted[256], wire[254];
+    memset(rooted, 'a', sizeof(rooted));
+    rooted[63] = rooted[127] = rooted[191] = rooted[253] = '.';
+    rooted[254] = 0;
+    memcpy(wire, rooted, 253);
+    wire[253] = 0;
+    connection_bytes(rooted, 254, wire, 0, 0, 0);
+    rooted[253] = 'a';
+    rooted[254] = '.';
+    rooted[255] = 0;
+    connection_bytes(rooted, 255, NULL, 1, 0, 0);
+    rooted[63] = 'a';
+    rooted[64] = '.';
+    rooted[65] = 0;
+    connection_bytes(rooted, 65, NULL, 1, 0, 0);
+
+    const struct { const char *name; size_t length; const char *wire_name; } cases[] = {
+        { "localhost\0.invalid", 18, NULL },
+        { ".", 1, NULL },
+        { "rooted..localhost.", 18, NULL },
+        { long_name, 256, NULL },
+        { "_service.local.", 15, "_service.local." },
+        { "127.0.0.1", 9, "127.0.0.1" },
+        { "127.0.0.1.", 10, "127.0.0.1." },
+        { "::1", 3, "::1" },
+        { "::1.", 4, "::1." },
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i)
+        connection_bytes(cases[i].name, cases[i].length, cases[i].wire_name,
+                         !cases[i].wire_name, 0, 0);
+    connection_bytes("localhost.", sizeof("localhost."), "localhost", 0, 1, 0);
 }
 
 static EVP_PKEY *key(void) {
@@ -220,7 +277,7 @@ static X509 *certificate(EVP_PKEY *public_key, X509 *issuer, EVP_PKEY *issuer_ke
     extension(cert, issuer ? issuer : cert, NID_key_usage,
               issuer ? "critical,digitalSignature,keyEncipherment" : "critical,keyCertSign,cRLSign");
     if (issuer) {
-        extension(cert, issuer, NID_subject_alt_name, "DNS:localhost,DNS:nested.localhost");
+        extension(cert, issuer, NID_subject_alt_name, "DNS:localhost,DNS:nested.localhost,DNS:rooted.localhost");
         extension(cert, issuer, NID_ext_key_usage, "serverAuth");
     }
     CHECK(X509_sign(cert, issuer_key, EVP_sha256()) > 0);
@@ -276,6 +333,16 @@ int main(int argc, char **argv) {
         connection("localhost", 1, 1);
         connection("wrong.invalid", 0, 0);
         connection("wrong.invalid", 0, 1);
+        int before = trust_calls;
+        connection_bytes("rooted.localhost.", 17, "rooted.localhost", 0, 1, 0);
+        CHECK(trust_calls > before);
+        for (int app = 0; app <= 1; ++app) {
+            connection_bytes("localhost.", 10, "localhost", 0, 1, app);
+            connection_bytes("localhost", 9, "localhost", 0, 1, app);
+            connection_bytes("wrong.invalid.", 14, "wrong.invalid", 0, 0, app);
+            connection_bytes("localhost..", 11, NULL, 1, 0, app);
+        }
+        peer_name_cases();
         use_anchor = 0;
         // Use a distinct name to avoid the successful-chain cache.
         connection("untrusted.invalid", 0, 0);
