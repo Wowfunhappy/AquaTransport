@@ -22,6 +22,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 static SSL_CTX *server;
 static CFArrayRef anchors;
+static CFDataRef leaf_der;
 static int use_anchor = 1, nested = 0, trust_calls = 0;
 static int (*guard_active)(void);
 static OSStatus (*original_create)(CFTypeRef, CFTypeRef, SecTrustRef *);
@@ -30,10 +31,17 @@ static OSStatus (*original_only)(SecTrustRef, Boolean);
 static void connection(const char *host, int expected, int app_verified);
 static OSStatus create_trust(CFTypeRef certificates, CFTypeRef policies, SecTrustRef *trust);
 
-// Production links Security as a lazy framework. Its __lazy_symbol section
-// uses S_LAZY_DYLIB_SYMBOL_POINTERS, which ordinary fishhook intentionally does
-// not visit. Supply the per-trust fixture anchor at that import as well.
-static void hook_engine_trust(const char *path) {
+static SecCertificateRef (*original_certificate)(CFAllocatorRef, CFDataRef);
+static int fail_at, conversions;
+
+static SecCertificateRef create_certificate(CFAllocatorRef allocator, CFDataRef data) {
+    if (fail_at && ++conversions == fail_at) return NULL;
+    return original_certificate(allocator, data);
+}
+
+// The engine links Security lazily. Ordinary fishhook skips its
+// S_LAZY_DYLIB_SYMBOL_POINTERS section, so replace these imports directly.
+static void hook_engine_import(const char *path, const char *name, void *replacement) {
 #ifdef __LP64__
     typedef struct mach_header_64 Header;
     typedef struct segment_command_64 Segment;
@@ -87,8 +95,8 @@ static void hook_engine_trust(const char *path) {
                     for (size_t n = 0; n < section->size / sizeof(void *); ++n) {
                         uint32_t index = indices[section->reserved1 + n];
                         if (index < symtab->nsyms && !strcmp(strings + symbols[index].n_un.n_strx,
-                                                          "_SecTrustCreateWithCertificates")) {
-                            slots[n] = (void *)create_trust;
+                                                          name)) {
+                            slots[n] = replacement;
                             return;
                         }
                     }
@@ -97,11 +105,15 @@ static void hook_engine_trust(const char *path) {
             cursor += command->cmdsize;
         }
     }
-    CHECK(!"engine trust import not found");
+    CHECK(!"engine import not found");
 }
 
 static OSStatus create_trust(CFTypeRef certificates, CFTypeRef policies, SecTrustRef *trust) {
     ++trust_calls;
+    CHECK(CFArrayGetCount(certificates) == 2);
+    CFDataRef actual = SecCertificateCopyData((SecCertificateRef)CFArrayGetValueAtIndex(certificates, 0));
+    CHECK(actual && CFEqual(actual, leaf_der));
+    CFRelease(actual);
     CHECK(guard_active && guard_active());
     if (nested) {
         int reject = nested == 2;
@@ -162,7 +174,15 @@ static void connection(const char *host, int expected, int app_verified) {
         CHECK(SSLSetSessionOption(context, kSSLSessionOptionBreakOnServerAuth, true) == noErr);
     OSStatus status;
     do { status = SSLHandshake(context); } while (status == errSSLWouldBlock);
-    if (app_verified && status == errSSLPeerAuthCompleted) {
+    if (app_verified && fail_at) {
+        CHECK(status == errSSLPeerAuthCompleted);
+        SecTrustRef trust = (SecTrustRef)kCFNull;
+        CFArrayRef certificates = (CFArrayRef)kCFNull;
+        CHECK(SSLCopyPeerTrust(context, &trust) == errSSLXCertChainInvalid && !trust);
+        CHECK(conversions == fail_at);
+        conversions = 0;
+        CHECK(SSLCopyPeerCertificates(context, &certificates) == errSSLXCertChainInvalid && !certificates);
+    } else if (app_verified && status == errSSLPeerAuthCompleted) {
         SecTrustRef trust = NULL; SecTrustResultType result;
         CHECK(SSLCopyPeerTrust(context, &trust) == noErr && trust);
         CHECK(SecTrustEvaluate(trust, &result) == noErr);
@@ -242,7 +262,10 @@ int main(int argc, char **argv) {
     struct rebinding hook = { "SecTrustCreateWithCertificates", (void *)create_trust,
                              NULL, tf_security_providers };
     CHECK(rebind_symbols(&hook, 1) == 0);
-    hook_engine_trust(argv[1]);
+    original_certificate = fishhook_resolve(tf_security_providers, "SecCertificateCreateWithData");
+    CHECK(original_certificate);
+    hook_engine_import(argv[1], "_SecTrustCreateWithCertificates", (void *)create_trust);
+    hook_engine_import(argv[1], "_SecCertificateCreateWithData", (void *)create_certificate);
 
     EVP_PKEY *root_key = key(), *leaf_key = key();
     X509 *root = certificate(root_key, NULL, root_key);
@@ -253,11 +276,15 @@ int main(int argc, char **argv) {
     const void *values[] = { native_root };
     anchors = CFArrayCreate(NULL, values, 1, &kCFTypeArrayCallBacks); CHECK(anchors);
     CFRelease(native_root); CFRelease(data);
+    der = NULL;
+    length = i2d_X509(leaf, &der); CHECK(length > 0);
+    leaf_der = CFDataCreate(NULL, der, length); OPENSSL_free(der); CHECK(leaf_der);
     server = SSL_CTX_new(TLS_server_method()); CHECK(server);
     CHECK(SSL_CTX_set_min_proto_version(server, TLS1_3_VERSION) == 1);
     CHECK(SSL_CTX_set_max_proto_version(server, TLS1_3_VERSION) == 1);
     CHECK(SSL_CTX_use_certificate(server, leaf) == 1);
     CHECK(SSL_CTX_use_PrivateKey(server, leaf_key) == 1);
+    CHECK(SSL_CTX_add1_chain_cert(server, root) == 1);
     X509_free(root); X509_free(leaf); EVP_PKEY_free(root_key); EVP_PKEY_free(leaf_key);
 
     if (argc == 5) {
@@ -265,6 +292,16 @@ int main(int argc, char **argv) {
         CHECK(trust_calls == 0);
         puts("PASS disabled.txt still excludes trust-service TLS");
     } else {
+        // Fail conversion of the leaf, then the second certificate, before any cache hits.
+        for (fail_at = 1; fail_at <= 2; ++fail_at) {
+            for (int app = 0; app <= 1; ++app) {
+                conversions = 0;
+                connection("localhost", 0, app);
+                CHECK(conversions == fail_at && trust_calls == 0);
+            }
+        }
+        fail_at = 0;
+        puts("PASS native and app trust reject incomplete certificate arrays");
         nested = 1;
         connection("localhost", 1, 0);
         CHECK(!nested && trust_calls >= 2);
@@ -282,6 +319,6 @@ int main(int argc, char **argv) {
         connection("localhost", 0, 1);
         printf("PASS %s: TLS 1.3, native and app trust, hostname/untrusted rejection\n", argv[3]);
     }
-    SSL_CTX_free(server); CFRelease(anchors);
+    SSL_CTX_free(server); CFRelease(anchors); CFRelease(leaf_der);
     return 0;
 }
