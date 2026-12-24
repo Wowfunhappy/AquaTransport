@@ -9,6 +9,7 @@ extern char **environ;
 struct IPCFixture {
     int socket; const void *bytes; size_t length; uint32_t advertised;
     unsigned char operation; const void *request; size_t requestLength;
+    size_t replyLengthBytes;
 };
 static void receiveFixture(int fd, void *bytes, size_t length) {
     while (length) { ssize_t n = recv(fd, bytes, length, 0); assert(n > 0); bytes = (char *)bytes+n; length -= n; }
@@ -18,6 +19,7 @@ static void *serveFixture(void *context) {
     int client = accept(f->socket, NULL, NULL); assert(client >= 0);
     int one = 1; setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
     unsigned char op; ssize_t n = recv(client, &op, 1, 0);
+    if (f->replyLengthBytes < sizeof(uint32_t)) assert(n == 1);
     if (n == 1) {
         assert(op == f->operation);
         if (op != 1) {
@@ -34,8 +36,10 @@ static void *serveFixture(void *context) {
             assert(!memcmp(request, f->request, requestLength)); free(request);
         }
         uint32_t size = htonl(f->advertised);
-        send(client, &size, sizeof size, 0);
-        if (f->length) send(client, f->bytes, f->length, 0);
+        assert(f->replyLengthBytes <= sizeof size);
+        if (f->replyLengthBytes)
+            assert(send(client, &size, f->replyLengthBytes, 0) == (ssize_t)f->replyLengthBytes);
+        if (f->replyLengthBytes == sizeof size && f->length) send(client, f->bytes, f->length, 0);
     }
     close(client); return NULL;
 }
@@ -89,7 +93,7 @@ int main(int argc, char **argv) {
     for (int mode = 0; mode < 8; mode++) {
         NSData *data = aq_encode(mode == 1 ? @{@"error":@17, @"message":@"fixture cooldown"} : @{@"headers":@{@"X-Apple-MD":@"otp"}});
         if (mode == 2) data = [@"malformed" dataUsingEncoding:NSUTF8StringEncoding];
-        struct IPCFixture f = { socket(AF_UNIX, SOCK_STREAM, 0), [data bytes], [data length], (uint32_t)[data length], 1, NULL, 0 };
+        struct IPCFixture f = { socket(AF_UNIX, SOCK_STREAM, 0), [data bytes], [data length], (uint32_t)[data length], 1, NULL, 0, sizeof(uint32_t) };
         if (mode == 3) f.advertised = 65537;
         if (mode == 4) f.length = 2;
         assert(f.socket >= 0);
@@ -104,8 +108,32 @@ int main(int argc, char **argv) {
         NSDictionary *headers = aq_dict([reply objectForKey:@"headers"]);
         if (!mode) assert(headers && !error && [[headers objectForKey:@"X-Apple-MD"] isEqual:@"otp"]);
         else assert(!headers && [error code] == (mode == 1 ? 17 : mode == 5 ? NSUserCancelledError : mode >= 6 ? 10 : 19));
+        if (mode == 2) assert([[error localizedDescription] isEqualToString:@"Local device authentication failed."]);
+        if (mode == 4) assert([[error localizedDescription] isEqualToString:@"Incomplete local device authentication response."]);
         if (mode != 6) { pthread_join(thread, NULL); close(f.socket); }
         unlink(address.sun_path);
+    }
+    enum { empty_length = 0, short_length = 2 };
+    const size_t prefixes[] = { empty_length, short_length };
+    for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
+        NSData *data = aq_encode(@{@"headers":@{@"X-Apple-MD":@"otp"}});
+        for (int recovery = 0; recovery <= 1; recovery++) {
+            struct IPCFixture f = { socket(AF_UNIX, SOCK_STREAM, 0), [data bytes], [data length],
+                (uint32_t)[data length], 1, NULL, 0, recovery ? sizeof(uint32_t) : prefixes[i] };
+            assert(f.socket >= 0 && !bind(f.socket, (struct sockaddr *)&address, sizeof address) && !listen(f.socket, 1));
+            pthread_t thread; assert(!pthread_create(&thread, NULL, serveFixture, &f));
+            NSError *error = nil;
+            NSDictionary *reply = aq_adi_client(nil, &error, address.sun_path, geteuid(), 1, nil);
+            if (recovery) {
+                assert(!error && [[[reply objectForKey:@"headers"] objectForKey:@"X-Apple-MD"] isEqual:@"otp"]);
+            } else {
+                assert(reply == nil && [error code] == 19);
+                assert([[error localizedDescription] isEqualToString:
+                    @"Local device authentication was cancelled or could not complete."]);
+            }
+            assert(!pthread_join(thread, NULL));
+            close(f.socket); unlink(address.sun_path);
+        }
     }
     for (unsigned char operation = 2; operation <= 3; operation++) {
         NSData *request = operation == 2 ? [@"server-sync" dataUsingEncoding:NSUTF8StringEncoding] : [@"67890" dataUsingEncoding:NSASCIIStringEncoding];
@@ -113,7 +141,7 @@ int main(int argc, char **argv) {
             @"srm":[@"srm" dataUsingEncoding:NSUTF8StringEncoding] } } : @{ @"stored":@YES };
         NSData *data = aq_encode(fixture);
         struct IPCFixture f = { socket(AF_UNIX, SOCK_STREAM, 0), [data bytes], [data length], (uint32_t)[data length],
-            operation, [request bytes], [request length] };
+            operation, [request bytes], [request length], sizeof(uint32_t) };
         assert(f.socket >= 0 && !bind(f.socket, (struct sockaddr *)&address, sizeof address) && !listen(f.socket, 1));
         pthread_t thread; assert(!pthread_create(&thread, NULL, serveFixture, &f));
         NSError *error = nil; NSDictionary *reply = aq_adi_client(nil, &error, address.sun_path, geteuid(), operation, request);
@@ -129,7 +157,7 @@ int main(int argc, char **argv) {
         NSMutableData *response = [NSMutableData dataWithBytes:"\1" length:1];
         if (operation == 5) [response appendData:pendingPayload];
         struct IPCFixture f = { socket(AF_UNIX, SOCK_STREAM, 0), [response bytes], [response length],
-            (uint32_t)[response length], operation, [request bytes], [request length] };
+            (uint32_t)[response length], operation, [request bytes], [request length], sizeof(uint32_t) };
         assert(f.socket >= 0 && !bind(f.socket, (struct sockaddr *)&address, sizeof address) && !listen(f.socket, 1));
         pthread_t thread; assert(!pthread_create(&thread, NULL, serveFixture, &f));
         NSError *error = nil;
@@ -138,6 +166,6 @@ int main(int argc, char **argv) {
         pthread_join(thread, NULL); close(f.socket); unlink(address.sun_path);
     }
     rmdir(directory);
-    puts("PASS: local IPC operations, pending-session framing, errors, malformed/oversized/truncated replies, cancellation, unavailable service and wrong peer identity (13 cases)");
+    puts("PASS: local IPC operations, pending-session framing, errors, malformed/oversized/truncated replies, missing/partial reply lengths and recovery, cancellation, unavailable service and wrong peer identity (17 requests)");
     [pool drain]; return 0;
 }
