@@ -17,3 +17,7 @@ https://twb.preloading.dev/
 Safari
 https://extensions.apple.com/*/
 https://mavericksforever.com/safari-extensions-gallery/
+
+iTunes
+https://s.mzstatic.com./
+https://s.mzstatic.com/
