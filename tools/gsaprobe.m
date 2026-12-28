@@ -25,6 +25,7 @@ static int pendingStores, pendingLoads, pendingRemoves;
 static NSData *serverB, *serverKey, *serverProof;
 static NSString *grandSlamRequestUUID;
 static BOOL verified, changedPassword;
+static NSString *refusedOperation;
 static NSMutableDictionary *pendingSessions;
 static const char *pendingSocket;
 static BOOL fixture(NSString *name) { return [mode isEqual:name] || [mode isEqual:[@"ids-" stringByAppendingString:name]]; }
@@ -321,11 +322,21 @@ static NSData *encrypted_session(void) {
         assert([requestUUID length] == 36 && [requestUUID characterAtIndex:8] == '-' && [requestUUID characterAtIndex:13] == '-' &&
             [requestUUID characterAtIndex:18] == '-' && [requestUUID characterAtIndex:23] == '-' && [requestUUID characterAtIndex:14] == '4' &&
             [requestUUID isEqual:[requestUUID uppercaseString]]);
+        if ([operation isEqual:refusedOperation]) {
+            NSHTTPURLResponse *busy = [[[NSHTTPURLResponse alloc] initWithURL:[req URL] statusCode:503 HTTPVersion:@"HTTP/1.1"
+                headerFields:@{@"Content-Type":@"text/html"}] autorelease];
+            [[self client] URLProtocol:self didReceiveResponse:busy cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+            [[self client] URLProtocol:self didLoadData:bytes(@"<html>503 Service Temporarily Unavailable</html>")];
+            [[self client] URLProtocolDidFinishLoading:self]; return;
+        }
         BOOL initOperation = [operation isEqual:@"init"];
         if (!grandSlamRequestUUID || (initOperation && !([mode hasPrefix:@"resync"] && syncCalls)))
             grandSlamRequestUUID = [requestUUID copy];
         else assert([requestUUID isEqual:grandSlamRequestUUID]);
         assert([[cpd objectForKey:@"svct"] isEqual:@"iCloud"] && [[cpd objectForKey:@"prkgen"] boolValue]);
+        /* Apple rejects init and complete requests that name no application. */
+        assert([[cpd objectForKey:@"capp"] isEqual:@"Setup"]);
+        assert([[req valueForHTTPHeaderField:@"X-Apple-Client-App-Name"] isEqual:@"Setup"]);
         assert([[cpd objectForKey:@"X-MMe-Client-Info"] isEqual:expectedClient()]);
         assert([[req valueForHTTPHeaderField:@"X-Mme-Client-Info"] isEqual:[cpd objectForKey:@"X-MMe-Client-Info"]]);
         if (initOperation) {
@@ -482,7 +493,47 @@ static NSMutableURLRequest *idsLogin(NSString *password) {
     }
     return req;
 }
+/* Moves the waiting sessions past the interval in which a repeated IDS password
+ * is answered locally, still well inside their lifetime. */
+static void ageSessions(void) {
+    assert([pendingSessions count]);
+    for (NSData *key in [pendingSessions allKeys]) {
+        NSMutableDictionary *session = [[parse([pendingSessions objectForKey:key]) mutableCopy] autorelease];
+        [session setObject:[NSDate dateWithTimeIntervalSinceNow:AQ_PENDING_LIFETIME-60] forKey:@"expires"];
+        [pendingSessions setObject:plist(session) forKey:key];
+    }
+}
 static NSData *finishTwoFactor(BOOL ids, NSURLResponse **response, NSError **error) {
+    if (ids && !fixture(@"2fa-missing-token") && !scopedTwoFactor()) {
+        /* Each IDS service repeats the password. Every repeat must report that a
+         * code is needed without another exchange, prompt or replacement session. */
+        int stores = pendingStores, removes = pendingRemoves;
+        for (int repeat = 0; repeat < 3; repeat++) {
+            *response = nil; *error = nil;
+            NSData *repeated = [NSURLConnection sendSynchronousRequest:idsLogin(testPassword()) returningResponse:response error:error];
+            assert(!*error && [[parse(repeated) objectForKey:@"status"] integerValue] == 5000);
+        }
+        assert(initCalls == 1 && completeCalls == 1 && codeCalls == 1 && !accountCalls);
+        assert(pendingStores == stores && pendingRemoves == removes);
+        ageSessions();
+    }
+    if (fixture(@"2fa-unavailable")) {
+        /* Apple refusing a fresh exchange must not discard the waiting session. */
+        for (NSString *operation in @[@"init", @"complete"]) {
+            refusedOperation = operation;
+            *response = nil; *error = nil;
+            NSData *refused = [NSURLConnection sendSynchronousRequest:ids ? idsLogin(testPassword()) : login(testPassword())
+                returningResponse:response error:error];
+            assert(!refused && *error && [*error code] == 20);
+        }
+        refusedOperation = nil;
+        assert(initCalls == 2 && completeCalls == 1 && codeCalls == 1 && !accountCalls && !pendingRemoves);
+        *response = nil; *error = nil;
+        NSString *input = [testPassword() stringByAppendingString:@"123456"];
+        NSData *result = [NSURLConnection sendSynchronousRequest:ids ? idsLogin(input) : login(input) returningResponse:response error:error];
+        assert(!*error && verified && codeCalls == 2 && initCalls == 2 && completeCalls == 1 && pendingRemoves == 1);
+        return result;
+    }
     if (fixture(@"2fa-missing-token")) {
         *response = nil; *error = nil;
         NSString *input = [testPassword() stringByAppendingString:@"123456"];
@@ -744,18 +795,19 @@ int main(int argc, char **argv) {
         r = login(@"Synthetic:PassWord"); [r setHTTPBody:nil];
         [r setValue:@"Basic !!!=" forHTTPHeaderField:@"Authorization"];
         assert(![protocol canInitWithRequest:r]);
-        AQCancelClient *client = [AQCancelClient new];
-        NSURLProtocol *cancel = [[protocol alloc] initWithRequest:login(@"Synthetic:PassWord") cachedResponse:nil client:client];
-        [cancel startLoading]; [cancel stopLoading];
-        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:0.2];
-        while ([limit timeIntervalSinceNow] > 0) [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:limit];
-        assert(client->callbacks == 0); [cancel release]; [client release];
+        /* Counted before the cancellation below, whose worker may start on its own login. */
         if (resyncSuccess) {
             assert(syncCalls == 1 && syncHTTPCalls == 1 && anisetteCalls == 3);
             assert(initCalls == ([mode isEqual:@"resync-complete"] ? 1 : 2));
             assert(completeCalls == ([mode isEqual:@"resync-complete"] ? 2 : 1));
             assert(routingCalls == ([mode isEqual:@"resync-routing"] ? 1 : 0));
         }
+        AQCancelClient *client = [AQCancelClient new];
+        NSURLProtocol *cancel = [[protocol alloc] initWithRequest:login(@"Synthetic:PassWord") cachedResponse:nil client:client];
+        [cancel startLoading]; [cancel stopLoading];
+        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:0.2];
+        while ([limit timeIntervalSinceNow] > 0) [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:limit];
+        assert(client->callbacks == 0); [cancel release]; [client release];
     } else {
         assert(error && accountCalls == 0);
         if ([mode hasPrefix:@"resync"]) {

@@ -19,6 +19,7 @@ struct tf_hook_group tf_trust_hooks(void);
 struct tf_hook_group tf_maps_hooks(void);
 struct tf_hook_group tf_airdrop_hooks(void);
 struct tf_hook_group tf_eap_client_hooks(void);
+struct tf_hook_group tf_lookup_hooks(void);
 
 #define TF_PROVIDERS(name, ...) \
     static const char *const name[] __attribute__((unused)) = { __VA_ARGS__, NULL }
@@ -38,6 +39,8 @@ TF_PROVIDERS(tf_socket_providers,
 TF_PROVIDERS(tf_dnssd_providers,
     "/usr/lib/libSystem.B.dylib", "/usr/lib/system/libsystem_dnssd.dylib",
     "/usr/lib/libdns_sd.dylib");
+TF_PROVIDERS(tf_sandbox_providers,
+    "/usr/lib/libSystem.B.dylib", "/usr/lib/system/libsystem_sandbox.dylib");
 TF_PROVIDERS(tf_bom_providers,
     "/System/Library/PrivateFrameworks/Bom.framework/Versions/A/Bom");
 

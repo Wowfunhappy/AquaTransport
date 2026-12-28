@@ -155,7 +155,7 @@ static NSDictionary *aq_adi_request(AQGSAProtocol *owner, NSString *url, NSDicti
     if (!aq_adi_url(url)) { *error = aq_error(15, @"Apple returned an invalid device provisioning URL."); return nil; }
     NSMutableURLRequest *req = aq_apple_request(url, [NSDictionary dictionaryWithObjectsAndKeys:
         device, @"X-Mme-Device-Id", aq_base64([device dataUsingEncoding:NSUTF8StringEncoding]), @"X-Apple-I-MD-LU",
-        @"Setup", @"X-Apple-Client-App-Name", nil]);
+        AQClientAppName, @"X-Apple-Client-App-Name", nil]);
     [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
     if (payload) {
         [req setHTTPMethod:@"POST"];

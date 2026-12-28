@@ -380,7 +380,7 @@ static BOOL aq_resynchronize(AQGSAProtocol *owner, NSDictionary *status, NSHTTPU
     if (![identity objectForKey:@"X-Mme-Device-Id"] || ![identity objectForKey:@"X-Apple-I-MD-LU"]) {
         *error = aq_error(28, @"Local device identity is incomplete during resynchronization."); return NO;
     }
-    [identity setObject:@"Setup" forKey:@"X-Apple-Client-App-Name"];
+    [identity setObject:AQClientAppName forKey:@"X-Apple-Client-App-Name"];
     NSMutableURLRequest *lookup = aq_apple_request(@"https://gsa.apple.com/grandslam/GsService2/lookup", identity);
     [lookup setValue:@"*/*" forHTTPHeaderField:@"Accept"];
     NSHTTPURLResponse *wire = nil; NSData *data = aq_send(owner, lookup, &wire, error);
@@ -469,13 +469,16 @@ static NSDictionary *aq_exchange(AQGSAProtocol *owner, NSMutableDictionary *payl
         [cpd setObject:[NSNumber numberWithBool:YES] forKey:@"prkgen"];
         [cpd setObject:@"iCloud" forKey:@"svct"];
         [cpd setObject:@"en_US" forKey:@"loc"];
+        [cpd setObject:AQClientAppName forKey:@"capp"];
         [payload setObject:cpd forKey:@"cpd"];
         NSDictionary *outer = [NSDictionary dictionaryWithObjectsAndKeys:
             [NSDictionary dictionaryWithObject:@"1.0.1" forKey:@"Version"], @"Header", payload, @"Request", nil];
-        /* One request profile: OTP in cpd, machine identity in the envelope. */
+        /* One request profile: OTP in cpd, machine identity in the envelope,
+         * application name in both. */
         NSMutableDictionary *httpHeaders = [NSMutableDictionary dictionary];
         for (NSString *k in @[@"X-Apple-I-MD-M", @"X-Mme-Device-Id", @"X-MMe-Client-Info"])
             if ([active objectForKey:k]) [httpHeaders setObject:[active objectForKey:k] forKey:k];
+        [httpHeaders setObject:AQClientAppName forKey:@"X-Apple-Client-App-Name"];
         NSMutableURLRequest *req = aq_apple_request(@"https://gsa.apple.com/grandslam/GsService2", httpHeaders);
         [req setValue:@"*/*" forHTTPHeaderField:@"Accept"];
         [req setHTTPMethod:@"POST"]; [req setHTTPBody:aq_encode(outer)];
@@ -609,6 +612,12 @@ static NSData *aq_pending_key(NSString *account, NSURLRequest *request, BOOL ids
     SHA256([input bytes], [input length], digest);
     return [NSData dataWithBytes:digest length:sizeof digest];
 }
+/* identityservicesd signs in separately for each IDS service, so one sign-in in
+ * Messages arrives here several times within seconds. */
+#define AQ_PENDING_REPEAT_INTERVAL 30.0
+static NSError *aq_code_required(void) {
+    return aq_error(401, @"Enter the six-digit verification code, either by itself or immediately after your password.");
+}
 static BOOL aq_pending_valid(NSDictionary *pending) {
     NSString *identity = aq_string([pending objectForKey:@"identity"]);
     NSString *device = aq_device_field([pending objectForKey:@"device"]);
@@ -681,8 +690,15 @@ static NSDictionary *aq_login(AQGSAProtocol *owner, NSString *user, NSString *pa
             if (!aq_pending_forget(owner, pendingKey, error)) return nil;
             return session;
         }
-        /* The original password or changed input starts a fresh exchange. */
-        if (!aq_pending_forget(owner, pendingKey, error)) return nil;
+        /* A prompt repeat of an IDS password asks for the code of the session
+         * already waiting. Apple limits how often an account can sign in, and a
+         * newer session would strand the code the user is about to type. */
+        if (ids && originalLength && length == [originalLength unsignedIntegerValue] &&
+            AQ_PENDING_LIFETIME - [[pending objectForKey:@"expires"] timeIntervalSinceNow] < AQ_PENDING_REPEAT_INTERVAL) {
+            syslog(LOG_NOTICE, "AquaTransport iMessage repeated its password while a verification session waits for a code (adapter 20)");
+            *error = aq_code_required(); return nil;
+        }
+        /* Any other input starts a fresh exchange. */
     }
     NSDictionary *headers = aq_anisette(owner, error);
     if (!headers) return nil;
@@ -715,6 +731,9 @@ static NSDictionary *aq_login(AQGSAProtocol *owner, NSString *user, NSString *pa
             [protocol isEqual:@"s2k_fo"] ? "s2k_fo" : "s2k");
         NSDictionary *reply = aq_exchange(owner, complete, &headers, error);
         if (!reply) return nil;
+        /* Apple's answer supersedes the waiting session. Until it arrives the
+         * session stays, so a refused or unreachable sign-in leaves its code usable. */
+        if (pending && !aq_pending_forget(owner, pendingKey, error)) return nil;
         NSData *M2 = aq_data([reply objectForKey:@"M2"]);
         if (!aq_srp_verify(srp, [M2 bytes], [M2 length], key)) {
             *error = aq_error(24, @"GrandSlam server proof did not verify."); return nil;
@@ -751,7 +770,7 @@ static NSDictionary *aq_login(AQGSAProtocol *owner, NSString *user, NSString *pa
                 [NSNumber numberWithUnsignedInteger:[password length]], @"passwordLength",
                 [NSDate dateWithTimeIntervalSinceNow:AQ_PENDING_LIFETIME], @"expires", nil];
             if (!aq_pending_store(owner, pendingKey, pendingSession, error)) return nil;
-            *error = aq_error(401, @"Enter the six-digit verification code, either by itself or immediately after your password."); return nil;
+            *error = aq_code_required(); return nil;
         }
         if (secondary || hsc != 200) {
             *error = aq_error(27, @"This account requires an unsupported verification method (such as SMS)."); return nil;

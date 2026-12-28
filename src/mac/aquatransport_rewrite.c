@@ -42,12 +42,6 @@
 // the request can go out with no User-Agent at all, which some servers answer with an error
 // instead of results.
 //
-// The message is taken at creation rather than at CFReadStreamCreateForHTTPRequest because that
-// function is one applications replace for themselves: Dictionary bundles a ProxyFix.dylib that
-// interposes it to route requests through the system proxy. Two hooks on one symbol each call
-// what they take to be the original, which is the other, and the pair recurses until the stack
-// is gone. Creation is uncontended.
-//
 // The setter is hooked because a caller may set headers after creating the message --
 // DictionaryServices stamps User-Agent: AppleDictionaryService/208 over whatever is there. A
 // write to a header a rule owns is dropped, leaving the rule's value; every other header is set
@@ -55,6 +49,7 @@
 
 #include "aquatransport_config.h"
 #include "aquatransport_gsa_mail.h"
+#include "aquatransport_lookup.h"
 #include "aquatransport_maps.h"
 #include "aquatransport_symbols.h"
 #include <CoreFoundation/CoreFoundation.h>
@@ -216,6 +211,16 @@ static int gsa_reserved_url(const char *url) {
            !strncasecmp(url, "https://setup.icloud.com:443/", 29);
 }
 
+// The built-in Lookup fix, then the redirect rules on its result. Returns a new URL or NULL,
+// as tf_apply_redirect does.
+static char *fixed_and_redirected(const char *url) {
+    char *fixed = tf_lookup_rewrite_url(url);
+    char *redirected = tf_apply_redirect(fixed ? fixed : url);
+    if (!redirected) return fixed;
+    free(fixed);
+    return redirected;
+}
+
 static const tf_headerrule *match_headers(const char *url) {
     const tf_headerrule *rules = NULL;
     int n = tf_headerrules(&rules);
@@ -273,7 +278,7 @@ static int apply_rules(void *m) {
 
     char *after = tf_maps_rewrite_url(before);
     int maps = after != NULL;
-    if (!after) after = tf_apply_redirect(before);
+    if (!after) after = fixed_and_redirected(before);
     const char *effective = after ? after : before;
     const tf_headerrule *hr = match_headers(effective);
     if (!after && !hr) { free(before); return 0; }
@@ -363,7 +368,7 @@ static void *my_MsgCreate(void *alloc, void *method, void *url, void *version, v
 
     char *after = tf_maps_rewrite_url(before);
     int maps = after != NULL;
-    if (!after) after = tf_apply_redirect(before);
+    if (!after) after = fixed_and_redirected(before);
     const tf_headerrule *hr = match_headers(after ? after : before);
 
     CFURLRef use = (CFURLRef)url;
@@ -402,10 +407,6 @@ static int rule_sets_header(const tf_headerrule *hr, const char *name) {
 // User-Agent: AppleDictionaryService/208 over the rule -- and that User-Agent is the whole
 // reason the request needs rewriting. Dropping the caller's value for a header the rule
 // controls leaves the rule's value, set at creation, in place.
-//
-// This is the setter, not the stream, deliberately: hooking CFReadStreamCreateForHTTPRequest
-// would be the natural place to have the last word, and it is the one function another library
-// here already interposes. Nothing contends for this one.
 static void my_MsgSetHeader(void *msg, void *name, void *value, void *d, void *e, void *f) {
     if (!msg_resolved() || !msg || !name) { o_MsgSetHeader(msg, name, value, d, e, f); return; }
 

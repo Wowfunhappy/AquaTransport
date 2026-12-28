@@ -92,6 +92,7 @@ static void send_mode_heartbeat(void) {
 }
 - (void)dealloc { [_timer invalidate]; }
 - (NSView *)hitTest:(NSPoint)point {
+    if(_finder && [_anchor isHiddenOrHasHiddenAncestor]) return nil;
     NSView *hit=[super hitTest:point];
     return hit==self ? nil : hit;
 }
@@ -127,7 +128,6 @@ static void send_mode_heartbeat(void) {
     BOOL off=bluetooth_off();
     if(!off) bluetooth_request_deadline=0;
     BOOL show=_finder && !finder_native && wifi_on() && off && _anchor.window;
-    for(NSView *view=_anchor;view;view=view.superview) if([view isHidden]) show=NO;
     if(!show) {
         [[_bluetoothController view] removeFromSuperview];
         _helpButton.hidden=NO;
@@ -166,9 +166,19 @@ static void send_mode_heartbeat(void) {
     _helpButton.hidden=YES;
 }
 - (void)refresh {
-    if(_finder && _anchor.window && self.superview)
+    if(_finder && _anchor.window && self.superview) {
+        // The controls and Bluetooth prompt sit above the window content,
+        // outside the AirDrop pane. Follow the pane's visibility explicitly.
+        self.hidden=[_anchor isHiddenOrHasHiddenAncestor];
+        if([self isHidden]) {
+            [[_bluetoothController view] removeFromSuperview];
+            [_olderPopover close];
+            reset_finder_mode(self);
+            return;
+        }
         self.frame=[_anchor convertRect:_anchor.bounds toView:self.superview];
-    [self refreshBluetoothView];
+    }
+    if(_anchor.window) [self refreshBluetoothView];
     _olderButton.hidden=NO;
     _olderButton.enabled=!finder_native && !finder_requested;
     if(_olderButton) _olderButton.title=AQText(finder_native ? @"Searching for older Macs…" : @"Search for an Older Mac");
@@ -183,11 +193,8 @@ static void send_mode_heartbeat(void) {
         [self removeFromSuperview];
         return;
     }
-    if(_finder && finder_owner==self)
-        for(NSView *view=self.superview;view;view=view.superview)
-            if([view isHidden]) { reset_finder_mode(self); break; }
-    if(_finder && finder_owner==self && (finder_native || finder_requested)) send_mode_heartbeat();
     [self refresh];
+    if(_finder && finder_owner==self && (finder_native || finder_requested)) send_mode_heartbeat();
 }
 - (void)turnOnBluetooth:(id)sender {
     (void)sender;
@@ -272,15 +279,23 @@ static void share_airdrop_view_loaded(id controller,SEL selector) {
     attach_share_controller(controller);
 }
 static void scan_views(NSView *view,BOOL finder) {
+    // A restored AirDrop pane can predate the viewDidMoveToWindow hook.
+    // It never lives in Finder's sidebar (an outline view).
+    if(finder && [view isKindOfClass:[NSOutlineView class]]) return;
     Class target=objc_getClass(finder ? "TMeetingRoomInfoView" : "FIAirDropView");
     if(target && [view isKindOfClass:target]) {
         if(finder) attach_controls(view,YES);
         else attach_share_controller([(id)view controller]);
+        return;
     }
     for(NSView *child in [view.subviews copy]) scan_views(child,finder);
 }
 static void scan_existing_windows(BOOL finder) {
-    for(NSWindow *window in [NSApp windows]) scan_views(window.contentView,finder);
+    Class browser=finder ? objc_getClass("TBrowserWindow") : Nil;
+    for(NSWindow *window in [NSApp windows]) {
+        if(finder && (!browser || ![window isKindOfClass:browser])) continue;
+        scan_views(window.contentView,finder);
+    }
 }
 static BOOL path_matches(const char *actual,const char *expected) {
     char resolved[PATH_MAX];

@@ -602,7 +602,8 @@ User-Agent: Something Else
 
 Scope matches the process that **issues** the request, which is not always the app you have
 in mind. WebKit1 apps load in-process, so `Dictionary`, `HelpViewer`, the iWork apps and
-`Twitter` all work. A **WebKit2 app hands its loads to the shared
+`Twitter` all work. The Lookup popover's Wikipedia section is fetched by `com.apple.lookupd`,
+not by the app showing the popover ([LOOKUP.md](LOOKUP.md)). A **WebKit2 app hands its loads to the shared
 `com.apple.WebKit.Networking` service**, so a rule scoped to `Safari` will never match —
 use `*` for those, or scope nothing and accept system-wide application.
 
@@ -667,12 +668,6 @@ The last two carry the raw-stream path: a client that builds a `CFHTTPMessage` a
 stream on it reaches none of the `CFURLRequest` entry points. Such a message also carries only
 the headers its author set, so the request can go out with no `User-Agent`, which Wikipedia
 answers with an error rather than results.
-
-The message is taken at creation rather than at `CFReadStreamCreateForHTTPRequest`, because
-that function is one applications replace for themselves: Dictionary bundles a `ProxyFix.dylib`
-that interposes it to route requests through the system proxy. Two hooks on one symbol each
-call what they take to be the original, which is the other, and the pair recurses until the
-stack is gone. Creation is uncontended.
 
 The setter is hooked because a caller may set headers after the message exists:
 DictionaryServices stamps `User-Agent: AppleDictionaryService/208` over whatever is there. A

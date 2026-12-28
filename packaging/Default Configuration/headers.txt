@@ -1,4 +1,4 @@
-Dictionary
+Dictionary, com.apple.lookupd
 http*://lookup-api.apple.com
 User-Agent: Legacy Mac OS X via AquaTransport (https://mavericksforever.com)
 

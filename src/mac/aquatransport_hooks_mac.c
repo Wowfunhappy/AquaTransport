@@ -831,7 +831,7 @@ static void install_hooks(int tls_only) {
         ssl[i].providers   = tf_security_providers;
     }
 
-    struct tf_hook_group groups[] = { { ssl, NHOOKS }, {0}, {0}, {0}, {0}, {0}, {0} };
+    struct tf_hook_group groups[] = { { ssl, NHOOKS }, {0}, {0}, {0}, {0}, {0}, {0}, {0} };
     if (!tls_only) {
         groups[1] = tf_airdrop_hooks();
         groups[2] = tf_maps_hooks();
@@ -839,6 +839,7 @@ static void install_hooks(int tls_only) {
         groups[4] = tf_trust_hooks();
         groups[5] = eap_dispatch_hooks();
         groups[6] = tf_eap_client_hooks();
+        groups[7] = tf_lookup_hooks();
     }
     size_t count = 0;
     for (size_t i = 0; i < sizeof groups / sizeof groups[0]; i++) count += groups[i].count;

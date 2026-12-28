@@ -1,6 +1,11 @@
 #include "../src/mac/airdrop/AQUI.m"
 #include <assert.h>
 
+@interface TBrowserWindow : NSWindow @end
+@implementation TBrowserWindow @end
+@interface TMeetingRoomInfoView : NSView @end
+@implementation TMeetingRoomInfoView @end
+
 @interface ShareFixture : NSObject
 @property(strong) NSButton *button;
 @end
@@ -67,14 +72,27 @@ int main(int argc,const char **argv) { @autoreleasepool {
         assert([first.string isEqualToString:sentences[i]]);
         assert([[first attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] isEqual:[NSColor grayColor]]);
     }
-    NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,770,400)
+    NSWindow *window=[[TBrowserWindow alloc] initWithContentRect:NSMakeRect(0,0,770,400)
         styleMask:NSBorderlessWindowMask backing:NSBackingStoreBuffered defer:NO];
     NSView *root=window.contentView;
     NSView *pane=[[NSView alloc] initWithFrame:NSMakeRect(193,0,577,400)];
     [root addSubview:pane];
-    NSView *info=[[NSView alloc] initWithFrame:NSMakeRect(0,0,577,146)];
+    NSView *info=[[TMeetingRoomInfoView alloc] initWithFrame:NSMakeRect(0,0,577,146)];
     [pane addSubview:info];
-    attach_controls(info,YES);
+    // Put matching views in the two places the restoration scan must skip.
+    NSWindow *preferences=[[NSWindow alloc] initWithContentRect:window.frame
+        styleMask:NSBorderlessWindowMask backing:NSBackingStoreBuffered defer:NO];
+    NSView *prefMarker=[TMeetingRoomInfoView new], *rowMarker=[TMeetingRoomInfoView new];
+    [preferences.contentView addSubview:prefMarker];
+    NSView *sidebar=[[NSView alloc] initWithFrame:NSMakeRect(0,0,193,400)];
+    [root addSubview:sidebar];
+    NSOutlineView *outline=[[NSOutlineView alloc] initWithFrame:sidebar.bounds];
+    [sidebar addSubview:outline];
+    [outline addSubview:rowMarker];
+    scan_existing_windows(YES);
+    assert(!objc_getAssociatedObject(prefMarker,&controls_key));
+    assert(!objc_getAssociatedObject(rowMarker,&controls_key));
+    [outline removeFromSuperview];
     AQAirDropControls *controls=objc_getAssociatedObject(info,&controls_key);
     assert(controls && controls.superview==root && !info.subviews.count);
     assert(NSMinX(controls.frame)==193 && NSWidth(controls.frame)==577);
@@ -83,8 +101,27 @@ int main(int argc,const char **argv) { @autoreleasepool {
     assert(controls.helpButton.superview==controls && NSWidth(controls.helpButton.frame)>0);
     assert(!controls.bluetoothController);
     assert([root.subviews lastObject]==controls);
+
+    // The overlay is a sibling of the pane. Hiding the pane alone doesn't
+    // hide the overlay or stop its timer from polling the radios.
+    NSPoint link=[controls.helpButton convertPoint:NSMakePoint(5,5) toView:root];
+    assert([root hitTest:link]==controls.helpButton);
+    pane.hidden=YES;
+    assert([root hitTest:link]!=controls.helpButton);
+    finder_owner=controls;
+    ui_bluetooth_off=NO;
+    bluetooth_request_deadline=42;
+    [controls tick:nil];
+    assert([controls isHidden] && !finder_owner);
+    assert(bluetooth_request_deadline==42);
+    assert([root hitTest:NSMakePoint(90,120)]==sidebar);
+    pane.hidden=NO;
+    [controls tick:nil];
+    assert(![controls isHidden] && !bluetooth_request_deadline);
+    assert([root hitTest:link]==controls.helpButton);
+    assert([root hitTest:NSMakePoint(90,120)]==sidebar);
     [info removeFromSuperview]; [controls tick:nil];
-    assert(!controls.superview);
+    assert(!controls.superview && !controls.timer);
 
     ShareFixture *share=[ShareFixture new]; share.button=[NSButton new];
     share_button_ivar=class_getInstanceVariable([ShareFixture class],"_button");
@@ -97,6 +134,6 @@ int main(int argc,const char **argv) { @autoreleasepool {
     assert(nativeActions==0 && [share.button.title isEqualToString:@"Send"]);
     share_button_pressed(share,@selector(okButtonPressed:),share.button);
     assert(nativeActions==1);
-    puts("PASS: eight UI locales, regional/English fallback, plain popover text and translated button sizes; native sentences, Finder layout/navigation and Share action race");
+    puts("PASS: eight UI locales, translations, native sentences, Finder restoration, sidebar isolation, hidden AirDrop panes and Share action race");
     return 0;
 } }

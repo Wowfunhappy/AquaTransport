@@ -324,6 +324,16 @@ through its local broker. Code validation must return explicit success and a usa
 exchange. A code alone also works unless the original password was itself six
 digits long; in that ambiguous case always append the code to the password.
 
+`identityservicesd` signs in separately for each IDS service, so one sign-in in Messages
+submits the same password several times within seconds. For 30 seconds after an iMessage
+verification session is retained, a password of the same length is answered with the
+native "authentication needed" status without contacting Apple. This keeps the session
+that the user's code belongs to and avoids Apple's limit on repeated sign-ins, which
+answers HTTP 503 for a few minutes. After that interval, or with other input, the
+password starts a fresh exchange. A waiting session is replaced only once Apple has
+answered that exchange's proof; a refused or unreachable sign-in leaves it usable for
+the rest of its lifetime.
+
 Pending state contains only the Apple verification identity token, numeric account
 identifier, device identity, original password length and expiry; the rest of the
 decrypted GrandSlam session is discarded. It contains no plaintext password,
@@ -589,6 +599,14 @@ client-data plist, not duplicated in that exchange's HTTP headers. Secret
 exponents and C key buffers are cleared when released. Foundation strings/data used
 during an attempt are transient, but their storage cannot be guaranteed erased.
 
+Every `init` and `complete` request names its client application, `Setup`, as `capp`
+in the client-data plist and as the `X-Apple-Client-App-Name` HTTP header. Device
+provisioning and resynchronization requests send the same header. Apple answers an
+`init` that names no application with HTTP 200, `hsc 200` and `ec -20970` ("Your account
+information was entered incorrectly"), whatever the account or password. An `init` with
+an empty username tests this without an account: `-80002` ("Username is invalid") means
+the client was accepted, `-20970` that it was not. Apple accepts either field alone.
+
 The resulting password-equivalent token authenticates with iCloud; the legacy
 login-or-create route then fetches account settings using the returned DSID and
 `mmeAuthToken`. The delegate route substitutes the token into its original plist.
@@ -613,7 +631,8 @@ any attempt to use it fails the tests. Coverage includes independent Python SRP
 server vectors for `s2k`, `s2k_fo`, leading-zero salts, short public keys and short
 shared secrets; invalid public values and
 iteration counts; short/incorrect/repeated proofs; full token conversion; malformed
-responses; missing anisette; refused redirects; device resynchronization during
+responses; missing anisette; refused redirects; repeated iMessage passwords; HTTP 503
+during `init` and `complete` while a session waits; device resynchronization during
 both `init` and `complete`; body- and header-carried server messages; fresh OTP
 generation; optional routing updates; one-retry enforcement; malformed/missing
 messages; native and Apple-side sync failures; trusted-device retry (including

@@ -8,6 +8,10 @@
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 
+/* The application named to GrandSlam. Apple answers an SRP request that names
+ * none with ec -20970, before it looks at the account. */
+static NSString *const AQClientAppName = @"Setup";
+
 static BOOL aq_client_component(NSString *value, NSString *allowed, NSUInteger maximum) {
     return [value isKindOfClass:[NSString class]] && [value length] && [value length] <= maximum &&
         [value rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:allowed] invertedSet]].location == NSNotFound;
