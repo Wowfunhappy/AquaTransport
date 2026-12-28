@@ -667,7 +667,7 @@ static OSStatus my_SSLCopyPeerTrust(SSLContextRef c, SecTrustRef *trust) {
     OSStatus rv;
     if (!s || (s->state != SH_STATE_CONNECTED && s->state != SH_STATE_PEER_AUTH) || !trust) rv = o_SSLCopyPeerTrust(c, trust);
     else if (sh_build_trust(s, trust)) rv = noErr;
-    else rv = o_SSLCopyPeerTrust(c, trust);
+    else { *trust = NULL; rv = errSSLXCertChainInvalid; }
     sh_release(s);
     return rv;
 }
@@ -677,7 +677,10 @@ static OSStatus my_SSLCopyPeerCertificates(SSLContextRef c, CFArrayRef *certs) {
     Shadow *s = sh_get(c);
     OSStatus rv;
     if (!s || (s->state != SH_STATE_CONNECTED && s->state != SH_STATE_PEER_AUTH) || !certs) rv = o_SSLCopyPeerCertificates(c, certs);
-    else { CFArrayRef arr = sh_cert_array(s); if (!arr) rv = o_SSLCopyPeerCertificates(c, certs); else { *certs = arr; rv = noErr; } }
+    else {
+        *certs = sh_cert_array(s);
+        rv = *certs ? noErr : errSSLXCertChainInvalid;
+    }
     sh_release(s);
     return rv;
 }
