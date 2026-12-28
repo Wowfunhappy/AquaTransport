@@ -23,6 +23,7 @@
 static SSL_CTX *server;
 static CFArrayRef anchors;
 static CFDataRef leaf_der;
+static CFArrayRef server_identity;
 static int use_anchor = 1, nested = 0, trust_calls = 0;
 static int (*guard_active)(void);
 static OSStatus (*original_create)(CFTypeRef, CFTypeRef, SecTrustRef *);
@@ -207,6 +208,66 @@ static void connection(const char *host, int expected, int app_verified) {
     alarm(0);
 }
 
+// A Secure Transport server that requests a client certificate without requiring one. The
+// client sends none, and the peer-copy APIs must report that as the stock stack does.
+static void certificateless_client(void) {
+    int pair[2]; CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    pid_t child = fork(); CHECK(child >= 0);
+    if (!child) {
+        close(pair[0]); alarm(15);
+        SSL_CTX *client = SSL_CTX_new(TLS_client_method()); CHECK(client);
+        SSL *ssl = SSL_new(client); CHECK(ssl && SSL_set_fd(ssl, pair[1]) == 1);
+        // The stock stack stops at TLS 1.2, so TLS 1.3 shows the engine served this.
+        CHECK(SSL_connect(ssl) == 1 && SSL_version(ssl) == TLS1_3_VERSION);
+        char ch;
+        CHECK(SSL_read(ssl, &ch, 1) == 1 && ch == 'S');
+        SSL_free(ssl); SSL_CTX_free(client); close(pair[1]); _exit(0);
+    }
+    close(pair[1]); alarm(20);
+    SSLContextRef context;
+    CHECK(SSLNewContext(true, &context) == noErr);
+    CHECK(SSLSetIOFuncs(context, rd, wr) == noErr);
+    CHECK(SSLSetConnection(context, &pair[0]) == noErr);
+    CHECK(SSLSetCertificate(context, server_identity) == noErr);
+    CHECK(SSLSetClientSideAuthenticate(context, kTryAuthenticate) == noErr);
+    OSStatus status;
+    do { status = SSLHandshake(context); } while (status == errSSLWouldBlock);
+    CHECK(status == noErr);
+    SecTrustRef trust = (SecTrustRef)kCFNull;
+    CFArrayRef certificates = (CFArrayRef)kCFNull;
+    CHECK(SSLCopyPeerTrust(context, &trust) == noErr && !trust);
+    CHECK(SSLCopyPeerCertificates(context, &certificates) == errSecBadReq && !certificates);
+    size_t n;
+    CHECK(SSLWrite(context, "S", 1, &n) == noErr && n == 1);
+    SSLClose(context); SSLDisposeContext(context); close(pair[0]);
+    int result;
+    CHECK(waitpid(child, &result, 0) == child);
+    CHECK(WIFEXITED(result) && WEXITSTATUS(result) == 0);
+    alarm(0);
+}
+
+// Pairs leaf_der with its key in memory, leaving every keychain untouched.
+extern SecIdentityRef SecIdentityCreate(CFAllocatorRef, SecCertificateRef, SecKeyRef);
+static CFArrayRef identity(EVP_PKEY *private_key) {
+    BIO *pem = BIO_new(BIO_s_mem()); CHECK(pem);
+    CHECK(PEM_write_bio_PrivateKey_traditional(pem, private_key, NULL, NULL, 0, NULL, NULL) == 1);
+    char *bytes; long length = BIO_get_mem_data(pem, &bytes); CHECK(length > 0);
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)bytes, length); BIO_free(pem); CHECK(data);
+    SecExternalFormat format = kSecFormatUnknown;
+    SecExternalItemType type = kSecItemTypePrivateKey;
+    CFArrayRef keys = NULL;
+    CHECK(SecItemImport(data, NULL, &format, &type, 0, NULL, NULL, &keys) == noErr);
+    CHECK(keys && CFArrayGetCount(keys) == 1);
+    SecCertificateRef native = SecCertificateCreateWithData(NULL, leaf_der); CHECK(native);
+    SecIdentityRef pairing = SecIdentityCreate(NULL, native,
+                                               (SecKeyRef)CFArrayGetValueAtIndex(keys, 0));
+    CHECK(pairing);
+    const void *values[] = { pairing };
+    CFArrayRef result = CFArrayCreate(NULL, values, 1, &kCFTypeArrayCallBacks); CHECK(result);
+    CFRelease(pairing); CFRelease(native); CFRelease(keys); CFRelease(data);
+    return result;
+}
+
 static EVP_PKEY *key(void) {
     EVP_PKEY_CTX *context = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
     EVP_PKEY *result = NULL;
@@ -279,6 +340,7 @@ int main(int argc, char **argv) {
     der = NULL;
     length = i2d_X509(leaf, &der); CHECK(length > 0);
     leaf_der = CFDataCreate(NULL, der, length); OPENSSL_free(der); CHECK(leaf_der);
+    server_identity = identity(leaf_key);
     server = SSL_CTX_new(TLS_server_method()); CHECK(server);
     CHECK(SSL_CTX_set_min_proto_version(server, TLS1_3_VERSION) == 1);
     CHECK(SSL_CTX_set_max_proto_version(server, TLS1_3_VERSION) == 1);
@@ -302,6 +364,8 @@ int main(int argc, char **argv) {
         }
         fail_at = 0;
         puts("PASS native and app trust reject incomplete certificate arrays");
+        certificateless_client();
+        puts("PASS server reports a client without a certificate as the stock stack does");
         nested = 1;
         connection("localhost", 1, 0);
         CHECK(!nested && trust_calls >= 2);
@@ -319,6 +383,6 @@ int main(int argc, char **argv) {
         connection("localhost", 0, 1);
         printf("PASS %s: TLS 1.3, native and app trust, hostname/untrusted rejection\n", argv[3]);
     }
-    SSL_CTX_free(server); CFRelease(anchors); CFRelease(leaf_der);
+    SSL_CTX_free(server); CFRelease(anchors); CFRelease(leaf_der); CFRelease(server_identity);
     return 0;
 }

@@ -705,7 +705,8 @@ they do not contaminate the outer handshake's error reporting.
 and x86_64, using each trust-service process name and an ordinary application
 name. It covers a connection started inside another connection's trust evaluation,
 native and application-directed verification, rejection of wrong-host and untrusted
-certificates, and the `disabled.txt` exclusion. Anchors are attached only to test
+certificates and of chains that cannot be fully converted, a server whose client sends
+no certificate, and the `disabled.txt` exclusion. Anchors are attached only to test
 trust objects; no certificate is installed. The test requires access to the local
 Security services and has been run on 10.9.5; it does not launch or replace the
 real daemons, or establish compatibility on 10.6–10.8.

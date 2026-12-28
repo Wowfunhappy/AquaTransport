@@ -8,7 +8,7 @@ ENGINE="${1:-$DIR/build/stage/usr/share/aquatransport/aquatransport_engine.dylib
 mkdir -p "$OUT/startup" "$OUT/runtime" "$OUT/disabled"
 printf 'trust-transport-test\n' > "$OUT/startup/disabled.txt"
 printf 'ocspd\n' > "$OUT/disabled/disabled.txt"
-printf 'disable-modern-airdrop\ndisable-maps-fixes\n' > "$OUT/runtime/flags.txt"
+printf 'disable-modern-airdrop\ndisable-maps-fixes\nenable-server-tls\n' > "$OUT/runtime/flags.txt"
 : > "$OUT/exports.txt"
 clang -arch x86_64 -arch i386 -mmacosx-version-min=10.6 \
     -Wall -Wextra -Wno-deprecated-declarations -I"$DIR/build/openssl/include" \

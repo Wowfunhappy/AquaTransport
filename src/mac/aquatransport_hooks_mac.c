@@ -661,11 +661,15 @@ static OSStatus my_SSLGetBufferedReadSize(SSLContextRef c, size_t *sz) {
     return rv;
 }
 
+// A peer that sent no certificate, such as a client declining a server's optional request, is
+// not a failed conversion. The system stack holds no certificate either, so it answers with the
+// stock result for that case.
 static OSStatus my_SSLCopyPeerTrust(SSLContextRef c, SecTrustRef *trust) {
     if (!tf_on()) return o_SSLCopyPeerTrust(c, trust);
     Shadow *s = sh_get(c);
     OSStatus rv;
     if (!s || (s->state != SH_STATE_CONNECTED && s->state != SH_STATE_PEER_AUTH) || !trust) rv = o_SSLCopyPeerTrust(c, trust);
+    else if (!SSL_get0_peer_certificate(s->ssl)) rv = o_SSLCopyPeerTrust(c, trust);
     else if (sh_build_trust(s, trust)) rv = noErr;
     else { *trust = NULL; rv = errSSLXCertChainInvalid; }
     sh_release(s);
@@ -677,6 +681,7 @@ static OSStatus my_SSLCopyPeerCertificates(SSLContextRef c, CFArrayRef *certs) {
     Shadow *s = sh_get(c);
     OSStatus rv;
     if (!s || (s->state != SH_STATE_CONNECTED && s->state != SH_STATE_PEER_AUTH) || !certs) rv = o_SSLCopyPeerCertificates(c, certs);
+    else if (!SSL_get0_peer_certificate(s->ssl)) rv = o_SSLCopyPeerCertificates(c, certs);
     else {
         *certs = sh_cert_array(s);
         rv = *certs ? noErr : errSSLXCertChainInvalid;
