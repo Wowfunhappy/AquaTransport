@@ -127,7 +127,7 @@ if [ -f "$SRC/aquatransport-bootstrap" ]; then
   install -o root -g wheel -m 755 "$SRC/aquatransport-bootstrap" "$LIBDIR/"
   install -o root -g wheel -m 644 "$DIR/build/stage/Library/LaunchDaemons/org.aquatransport.bootstrap.plist" /Library/LaunchDaemons/
 fi
-AQ_SECURITY_PATH="$SEC" AQ_INSERT_DYLIB="$INSERT" bash "$DIR/packaging/postinstall.sh"
+(cd "$DIR/packaging" && AQ_SECURITY_PATH="$SEC" AQ_INSERT_DYLIB="$INSERT" bash ./postinstall.sh)
 
 # Safari's worker runs in the signed-in user's session. Setup creates its
 # private state under that user's Library directory.

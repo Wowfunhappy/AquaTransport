@@ -137,11 +137,13 @@ for a in "${ARCHS[@]}"; do
 
   # The loader is what Security.framework's load command names, so it is mapped into every
   # process on the system. It links nothing but libc: see the header of the source for why
-  # the engine must not be reachable through a load command.
+  # the engine must not be reachable through a load command. Mavericks ld emits
+  # split-segment info for /usr/lib install names. Keep the physical file beside
+  # the engine and the weak load path unchanged (see docs/TECHNICAL.md).
   lout="$OBJDIR/aquatransport-$a.dylib"
   clang -arch "$a" -mmacosx-version-min="$MIN" -O2 -fPIC -fvisibility=hidden \
     -Wall -Wno-deprecated-declarations -dynamiclib -o "$lout" \
-    -install_name /usr/share/aquatransport/aquatransport.dylib \
+    -install_name /usr/lib/../share/aquatransport/aquatransport.dylib \
     "$DIR/src/mac/aquatransport_loader.c" \
     -Wl,-exported_symbols_list,"$BUILD/nothing.exp"
   loader_slices+=("$lout")
@@ -294,6 +296,20 @@ otool -arch x86_64 -ov "$ST/aquatransport_maps.dylib" | grep -q 'OBJC_IMAGE_SUPP
 echo "    Maps: GC-compatible, deployment target 10.9"
 
 ls -lh "$ST/aquatransport.dylib" "$ST/aquatransport_engine.dylib" | awk '{print "    "$9": "$5}'
+# An uncacheable loader also evicts Security and its dependents (issue #21).
+loader="$ST/aquatransport.dylib"
+for a in "${ARCHS[@]}"; do
+  name=$(otool -arch "$a" -D "$loader" | tail -1)
+  [ "$name" = /usr/lib/../share/aquatransport/aquatransport.dylib ] || {
+    echo "FATAL: unexpected loader install name ($a): $name"; exit 1;
+  }
+  otool -arch "$a" -l "$loader" | awk '
+    $1 == "cmd" { splitInfo = ($2 == "LC_SEGMENT_SPLIT_INFO") }
+    splitInfo && $1 == "datasize" && $2 > 0 { found = 1 }
+    END { exit !found }
+  ' || { echo "FATAL: loader missing dyld shared cache split-segment info ($a)"; exit 1; }
+done
+echo "    loader: shared cache install name and split-segment info in both slices"
 # The loader must stay small: its whole purpose is to be harmless to map.
 lsz=$(stat -f%z "$ST/aquatransport.dylib")
 [ "$lsz" -lt 200000 ] || { echo "FATAL: loader is $lsz bytes; it is meant to be a stub"; exit 1; }

@@ -29,7 +29,7 @@ see [ICLOUD.md](ICLOUD.md) for toolchain setup, configuration, and its experimen
 validation status. It is a separate image loaded at request time, not a Foundation
 dependency of the TLS engine. Once the toolchain is present, builds need no network.
 
-The build enforces three invariants, each guarding a failure that is silent at link time:
+The build checks several properties that affect loading:
 
 1. **Both slices present.** The library needs an `i386` and an `x86_64` slice to load in
    processes of either architecture; the build refuses without both. A weak load command naming
@@ -42,6 +42,8 @@ The build enforces three invariants, each guarding a failure that is silent at l
    `getdelim` are 10.7+. They bind *lazily*, so the dylib loads fine and then kills the
    process on first use. OpenSSL is configured `--with-rand-seed=devrandom` to keep seeding
    off `getentropy`; the check below is what catches any other such import.
+4. **Shared cache eligibility.** Both loader slices must have the expected install name
+   and a nonempty `LC_SEGMENT_SPLIT_INFO`. See *The dyld shared cache* below.
 
 ## Install
 
@@ -111,40 +113,30 @@ Three details make the difference between a load command that works and one that
 - **Weak, not strong.** A missing dylib is then skipped and every process still starts. That
   covers deletion and a sandbox denial; it does not cover a library that crashes in its
   constructor, which takes down everything that loads Security.
-- **The dependency is circular** — the library links Security, and Security now names the
-  library — and dyld handles it. Loading does not recurse, because an image is registered
-  before its own dependencies are walked; binding happens for the whole launch batch before any
-  initialiser runs, and needs Security mapped rather than initialised. Initialisation is where a
-  cycle could bite, since dyld returns on re-entering an in-progress image, and here it cannot:
-  Security has no initialiser at all on 10.9.5 (no `__mod_init_func`, no `LC_ROUTINES`, in
-  either slice), and the library's constructor calls nothing in Security. It rebinds by name,
-  and resolves the original entry points lazily on the first hooked call — see *How the hooks
-  are installed*.
+- **Only the loader is a dependency.** It links only libSystem and opens the engine with
+  `dlopen` when enabled. The engine stays outside Security's shared cache dependency graph.
 
-### Loading from disk instead of the shared cache
+### The dyld shared cache
 
-Security.framework lives in the dyld shared cache, and dyld uses the cached copy only while the
-file on disk still matches the inode and mtime the cache recorded. Patching the file breaks
-that match, so every process loads Security from disk instead. Demonstrated by touching the
-mtime alone, with no edit: the image moves from `0x7fff94de9000`, inside the shared region, to
-`0x10bb92000`.
+On Mavericks, `update_dyld_shared_cache` checks even a weak dependency when it exists.
+If the loader is ineligible, dyld excludes Security and then its dependents, including
+AppKit, CoreGraphics and CoreUI ([issue #21](https://github.com/Wowfunhappy/AquaTransport/issues/21)).
+These libraries can still load from disk.
 
-That is the standing cost of this approach. Measured on 10.9.5 over 40 launches of a program
-linking Security and CoreFoundation and nothing else: **+0.8 ms per launch**. Treat that as a
-floor rather than the figure for a real application — an image outside the cache loses the
-prebound cross-image pointers dyld ships in it, and that loss grows with the number of loaded
-images importing Security, which was two here.
+Mavericks checks the prefix of the loader's `LC_ID_DYLIB` and requires split-segment
+information. Linking with the install name `/usr/lib/../share/aquatransport/aquatransport.dylib`
+selects the linker's shared cache support and resolves to the existing file. Security's
+weak load command uses the canonical `/usr/share/aquatransport/aquatransport.dylib`.
+The cache builder reports `warning mismatched install path` when it matches those paths
+by realpath. Both names appear in the cache map for the same image.
 
-It is also why the installer preserves the original as a **hard link** beside it rather than a
-copy. A hard link keeps the original inode and mtime, so re-linking it at the framework's path
-puts Security back on the shared cache exactly as it was.
+The cache records inode and modification time. Replacing the loader changes its inode
+even when Security stays the same. Both the package and the development installer run
+`update_dyld_shared_cache` through `postinstall.sh` on fresh installs and upgrades.
 
-Both halves of that matter, and the inode is the one worth demonstrating, since a restore that
-gets the content right is easy to assume is complete. A byte-identical copy carrying the
-original's exact mtime, differing only in inode, loads from disk at `0x103acb000`; re-linking
-the original inode puts it back at `0x7fff94de9000`. So restoring a *copy* leaves every process
-loading Security from disk forever after an uninstall. Verified: after `uninstall`, inode, mtime
-and bytes all match the original.
+On Mavericks, run `bash tools/test-shared-cache.sh` after installation. It checks
+both cache maps and launches a TLS probe with a private mapping of each new cache,
+so the check also works before a restart.
 
 ### Every slice, including ppc
 

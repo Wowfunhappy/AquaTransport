@@ -5,7 +5,8 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 LOADER="${1:-$DIR/build/stage/usr/share/aquatransport/aquatransport.dylib}"
 case "$LOADER" in /*) ;; *) LOADER="$(cd "$(dirname "$LOADER")" && pwd)/$(basename "$LOADER")" ;; esac
-ENGINE="$(dirname "$LOADER")/aquatransport_engine.dylib"
+LIBDIR="$(dirname "$LOADER")"
+ENGINE="$LIBDIR/aquatransport_engine.dylib"
 OUT="$DIR/build/openssl-exit-test"
 CONF="$OUT/config"
 TEST="$OUT/exitcontract"
@@ -30,7 +31,9 @@ for architecture in x86_64 i386; do
         echo "FAIL: $architecture staged engine imports atexit"
         exit 1
     fi
-    output=$(AQUATRANSPORT_DIR="$CONF" DYLD_INSERT_LIBRARIES="$LOADER" \
+    # Security's weak load path can differ from the loader's cache install
+    # name. Resolve that dependency to the same staged copy as the insertion.
+    output=$(AQUATRANSPORT_DIR="$CONF" DYLD_INSERT_LIBRARIES="$LOADER" DYLD_LIBRARY_PATH="$LIBDIR" \
         /usr/bin/arch -"$architecture" "$TEST" "$LOADER" "$ENGINE" 2>&1) || {
         status=$?
         echo "$output"

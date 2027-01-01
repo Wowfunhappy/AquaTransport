@@ -13,6 +13,6 @@ chmod 0755 "$SECURITY_BIN.new"
 # Save the original (hard link), then swap atomically.
 ln "$SECURITY_BIN" "$SECURITY_BIN.original"
 mv -f "$SECURITY_BIN.new" "$SECURITY_BIN"
+fi
 
 update_dyld_shared_cache
-fi
